@@ -1,0 +1,84 @@
+{
+  "description": "任务 01 单店单仓单商品补货模拟数据快照（仅包含输入事实，不含预设结果）",
+  "snapshots": [
+    {
+      "snapshot_id": "white_tshirt_m",
+      "sku_key": "store-A_T恤_白_M",
+      "product_name": "白色 M 码 T 恤",
+      "store_id": "store-A",
+      "warehouse_id": "US-FBA-01",
+      "as_of": "2026-09-16",
+      "description": "验收样例 1：含 1 条有效在途（F01）与 1 条晚到排除在途（F02），用于演示在途抵扣与预算停止校验。",
+      "sales": {
+        "net_sales_30d": 300,
+        "window_days": 30
+      },
+      "inventory": {
+        "on_hand_available": 20,
+        "fba_available": 10,
+        "reserved": null,
+        "unavailable": null
+      },
+      "in_transit_shipments": [
+        {
+          "shipment_id": "F01",
+          "sku_key": "store-A_T恤_白_M",
+          "quantity": 20,
+          "status": "confirmed",
+          "available_date": "2026-09-20",
+          "store_id": "store-A",
+          "warehouse_id": "US-FBA-01",
+          "note": "已确认在途货件，示例假定到货当天即可售"
+        },
+        {
+          "shipment_id": "F02",
+          "sku_key": "store-A_T恤_白_M",
+          "quantity": 40,
+          "status": "confirmed",
+          "available_date": "2026-10-10",
+          "store_id": "store-A",
+          "warehouse_id": "US-FBA-01",
+          "note": "已确认在途货件，预计可售日晚于默认目标到仓日"
+        }
+      ],
+      "rule": {
+        "lead_time_days": 21,
+        "safety_days": 7,
+        "moq": 120,
+        "carton_qty": 12,
+        "unit_cost_cny": "20.00",
+        "budget_cny": "10000.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "snapshot_id": "red_tshirt_s",
+      "sku_key": "TEE-RD-S",
+      "product_name": "红色小码 T 恤",
+      "store_id": "store-A",
+      "warehouse_id": "US-FBA-01",
+      "as_of": "2026-03-31",
+      "description": "验收样例 2：无在途货件，含预留（90）与不可用（114）库存参照，用于验证不重复扣减非可售库存。",
+      "sales": {
+        "net_sales_30d": 120,
+        "window_days": 30
+      },
+      "inventory": {
+        "on_hand_available": 15,
+        "fba_available": 70,
+        "reserved": 90,
+        "unavailable": 114
+      },
+      "in_transit_shipments": [],
+      "rule": {
+        "lead_time_days": 20,
+        "safety_days": 14,
+        "moq": 24,
+        "carton_qty": 24,
+        "unit_cost_cny": "39.00",
+        "budget_cny": "10000.00",
+        "currency": "CNY"
+      }
+    }
+  ]
+}

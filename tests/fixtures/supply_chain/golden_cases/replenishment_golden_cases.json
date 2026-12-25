@@ -1,0 +1,112 @@
+{
+  "description": "任务 01 补货试算金样验收数据集（与业务计算代码完全分离）",
+  "cases": [
+    {
+      "case_name": "white_tshirt_m_golden",
+      "snapshot": {
+        "snapshot_id": "white_tshirt_m",
+        "sku_key": "store-A_T恤_白_M",
+        "product_name": "白色 M 码 T 恤",
+        "store_id": "store-A",
+        "warehouse_id": "US-FBA-01",
+        "as_of": "2026-09-16",
+        "sales": {
+          "net_sales_30d": 300,
+          "window_days": 30
+        },
+        "inventory": {
+          "on_hand_available": 20,
+          "fba_available": 10,
+          "reserved": null,
+          "unavailable": null
+        },
+        "in_transit_shipments": [
+          {
+            "shipment_id": "F01",
+            "sku_key": "store-A_T恤_白_M",
+            "quantity": 20,
+            "status": "confirmed",
+            "available_date": "2026-09-20",
+            "store_id": "store-A",
+            "warehouse_id": "US-FBA-01"
+          },
+          {
+            "shipment_id": "F02",
+            "sku_key": "store-A_T恤_白_M",
+            "quantity": 40,
+            "status": "confirmed",
+            "available_date": "2026-10-10",
+            "store_id": "store-A",
+            "warehouse_id": "US-FBA-01"
+          }
+        ],
+        "rule": {
+          "lead_time_days": 21,
+          "safety_days": 7,
+          "moq": 120,
+          "carton_qty": 12,
+          "unit_cost_cny": "20.00",
+          "budget_cny": "10000.00",
+          "currency": "CNY"
+        }
+      },
+      "expected": {
+        "status": "ok",
+        "daily_avg_sales": "10",
+        "target_arrival_date": "2026-10-07",
+        "target_inventory": "280",
+        "effective_in_transit": 20,
+        "net_gap": "230",
+        "suggested_cartons": 20,
+        "suggested_qty": 240,
+        "cargo_value_cny": "4800.00",
+        "draft_created": true,
+        "draft_count": 1
+      }
+    },
+    {
+      "case_name": "red_tshirt_s_golden",
+      "snapshot": {
+        "snapshot_id": "red_tshirt_s",
+        "sku_key": "TEE-RD-S",
+        "product_name": "红色小码 T 恤",
+        "store_id": "store-A",
+        "warehouse_id": "US-FBA-01",
+        "as_of": "2026-03-31",
+        "sales": {
+          "net_sales_30d": 120,
+          "window_days": 30
+        },
+        "inventory": {
+          "on_hand_available": 15,
+          "fba_available": 70,
+          "reserved": 90,
+          "unavailable": 114
+        },
+        "in_transit_shipments": [],
+        "rule": {
+          "lead_time_days": 20,
+          "safety_days": 14,
+          "moq": 24,
+          "carton_qty": 24,
+          "unit_cost_cny": "39.00",
+          "budget_cny": "10000.00",
+          "currency": "CNY"
+        }
+      },
+      "expected": {
+        "status": "ok",
+        "daily_avg_sales": "4",
+        "target_arrival_date": "2026-04-20",
+        "target_inventory": "136",
+        "effective_in_transit": 0,
+        "net_gap": "51",
+        "suggested_cartons": 3,
+        "suggested_qty": 72,
+        "cargo_value_cny": "2808.00",
+        "draft_created": true,
+        "draft_count": 1
+      }
+    }
+  ]
+}
