@@ -1,0 +1,688 @@
+"""ERP 通用只读客户端（三期 erp_data｜复用 03-H-R1 认证，供全模块共享）。
+
+安全与契约边界：
+- 仅允许对明确白名单内的 GET 只读路径发起请求；禁止任何 POST/PUT/PATCH/DELETE 及采购写入接口
+  （认证 POST /api/auth-server/oauth/access-token 仅委托既有 ErpAuthClient 执行）；
+- 强制 HTTPS、证书与主机名验证（可选 ERP_CA_BUNDLE）、超时、禁重定向、响应大小上限；
+- 所有网络/TLS/HTTP 协议异常均使用 from None 转为脱敏消息，绝不泄露凭据、令牌或原始响应；
+- JSON 小数直接解析为 Decimal，拒绝 NaN / Infinity 常量，金额对外交换使用十进制字符串；
+- sales-orders（实测约 115 万条）强制携带至少一个收窄筛选条件并限制单次读取条数；
+- 分页未完整读取时显式标记 completeness="partial"，绝不冒充完整数据。
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import socket
+import ssl
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Any, Callable
+
+from ecommerce_agent_platform.infrastructure.erp.auth_client import (
+    DEFAULT_TIMEOUT_SECONDS,
+    ErpAuthClient,
+    ErpAuthConfig,
+    ErpAuthConfigError,
+    ErpAuthError,
+    HttpSender,
+    _build_ssl_context,
+    _validate_base_url,
+    _validate_timeout,
+)
+
+MAX_READ_RESPONSE_BYTES = 2 * 1024 * 1024
+DEFAULT_PAGE_SIZE = 100
+DEFAULT_MAX_PAGES = 10
+DEFAULT_MAX_RECORDS = 1000
+DEFAULT_SALES_ORDERS_MAX_RECORDS = 500
+HARD_SALES_ORDERS_MAX_RECORDS = 5000
+
+_SALES_ORDERS_NARROW_KEYS = frozenset(
+    {
+        "sku",
+        "q",
+        "ids",
+        "store_id",
+        "store_name",
+        "date_from",
+        "date_to",
+        "order_sn",
+        "platform_order_sn",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ErpEndpointSpec:
+    """单个只读 ERP 接口白名单定义。"""
+
+    dataset: str
+    path: str
+    paginated: bool
+    requires_auth: bool
+    tested_in_xlsx: bool
+    owner: str
+
+
+# 基于《ERP接口测试记录.xlsx》及三期任务书的 25 个只读 GET 端点（不含认证 POST）。
+ERP_READ_ENDPOINTS: dict[str, ErpEndpointSpec] = {
+    # Antigravity · 优先
+    "health": ErpEndpointSpec("health", "/api/health", False, False, True, "erp_data"),
+    "me": ErpEndpointSpec("me", "/api/v1/me", False, True, True, "erp_data"),
+    "products": ErpEndpointSpec("products", "/api/v1/products", True, True, True, "erp_data"),
+    "inventory": ErpEndpointSpec("inventory", "/api/v1/inventory", True, True, True, "erp_data"),
+    "stock_balances": ErpEndpointSpec("stock_balances", "/api/v1/stock/balances", True, True, True, "erp_data"),
+    "stock_transfers": ErpEndpointSpec("stock_transfers", "/api/v1/stock/transfers", True, True, True, "erp_data"),
+    "shipments": ErpEndpointSpec("shipments", "/api/v1/shipments", True, True, True, "erp_data"),
+    "suppliers": ErpEndpointSpec("suppliers", "/api/v1/suppliers", True, True, True, "erp_data"),
+    "supplier_quotes": ErpEndpointSpec("supplier_quotes", "/api/v1/supplier-quotes", True, True, True, "erp_data"),
+    "sales_orders": ErpEndpointSpec("sales_orders", "/api/v1/sales-orders", True, True, True, "erp_data"),
+    # Antigravity · 后续
+    "replenishment": ErpEndpointSpec("replenishment", "/api/v1/replenishment", True, True, True, "erp_data"),
+    "purchase_orders": ErpEndpointSpec("purchase_orders", "/api/v1/purchase-orders", True, True, True, "erp_data"),
+    "approvals": ErpEndpointSpec("approvals", "/api/v1/approvals", True, True, True, "erp_data"),
+    "audit_logs": ErpEndpointSpec("audit_logs", "/api/v1/audit-logs", True, True, True, "erp_data"),
+    "inventory_aging": ErpEndpointSpec("inventory_aging", "/api/v1/inventory-aging", True, True, False, "erp_data"),
+    "dashboard": ErpEndpointSpec("dashboard", "/api/v1/dashboard", False, True, True, "erp_data"),
+    # SWE 财务 / 广告 / 退货（共用本只读客户端）
+    "sales_report": ErpEndpointSpec("sales_report", "/api/v1/sales-report", False, True, True, "module_data"),
+    "exchange_rates": ErpEndpointSpec("exchange_rates", "/api/v1/exchange-rates", True, True, False, "module_data"),
+    "exchange_rates_history": ErpEndpointSpec("exchange_rates_history", "/api/v1/exchange-rates/history", True, True, False, "module_data"),
+    "commercial_invoices": ErpEndpointSpec("commercial_invoices", "/api/v1/commercial-invoices", True, True, False, "module_data"),
+    "accounts_receivable": ErpEndpointSpec("accounts_receivable", "/api/v1/accounts-receivable", True, True, False, "module_data"),
+    "accounts_payable": ErpEndpointSpec("accounts_payable", "/api/v1/accounts-payable", True, True, False, "module_data"),
+    "ad_traffic": ErpEndpointSpec("ad_traffic", "/api/v1/ad-traffic", True, True, False, "module_data"),
+    "ad_report": ErpEndpointSpec("ad_report", "/api/v1/ad-report", False, True, False, "module_data"),
+    "sales_returns": ErpEndpointSpec("sales_returns", "/api/v1/sales-returns", True, True, False, "module_data"),
+}
+
+_ENDPOINTS_BY_PATH: dict[str, ErpEndpointSpec] = {
+    spec.path: spec for spec in ERP_READ_ENDPOINTS.values()
+}
+
+
+class ErpReadOnlyError(RuntimeError):
+    """通用只读 ERP 客户端异常基类（消息严格脱敏）。"""
+
+    reason_code: str = "erp_error"
+
+
+class ErpReadOnlyForbiddenError(ErpReadOnlyError):
+    """尝试访问非白名单路径或写接口。"""
+
+    reason_code = "erp_forbidden_path"
+
+
+class ErpReadOnlyConfigError(ErpReadOnlyError):
+    """配置缺失、CA 证书无效或筛选/分页参数非法。"""
+
+    reason_code = "erp_config_error"
+
+
+class ErpReadOnlyAuthError(ErpReadOnlyError):
+    """认证失败或权限不足（401 / 403）。"""
+
+    reason_code = "erp_auth_error"
+
+
+class ErpReadOnlyNetworkError(ErpReadOnlyError):
+    """TLS 校验失败、超时、重定向拦截、HTTP 协议异常或网络连接失败。"""
+
+    reason_code = "erp_network_error"
+
+
+class ErpReadOnlyResponseError(ErpReadOnlyError):
+    """非 200 HTTP 状态、响应超限、非法 JSON 或响应结构非法。"""
+
+    reason_code = "erp_response_error"
+
+
+@dataclass(frozen=True)
+class ErpPaginatedResponse:
+    """分页读取结果（显式区分 complete / partial / missing 与来源时间）。"""
+
+    dataset: str
+    path: str
+    items: tuple[dict[str, Any], ...]
+    total: int | None
+    limit: int
+    start_offset: int
+    pages_fetched: int
+    completeness: str  # complete / partial / missing
+    updated_at: str | None
+    message: str | None = None
+
+
+class _ReadOnlyNoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁止跟随任何 HTTP 重定向，防止 Bearer 令牌转发泄露。"""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise ErpReadOnlyNetworkError(f"ERP 只读请求收到重定向（HTTP {code}），已禁止跟随") from None
+
+
+def _default_send(
+    request: urllib.request.Request,
+    *,
+    timeout: float,
+    ssl_context: ssl.SSLContext,
+) -> tuple[int, bytes]:
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ssl_context),
+        _ReadOnlyNoRedirectHandler(),
+    )
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            status = getattr(response, "status", response.getcode())
+            if 300 <= status < 400:
+                raise ErpReadOnlyNetworkError(
+                    f"ERP 只读请求收到重定向（HTTP {status}），已禁止跟随"
+                ) from None
+            raw = response.read(MAX_READ_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_READ_RESPONSE_BYTES:
+                raise ErpReadOnlyResponseError("ERP 只读响应体超过允许大小上限") from None
+            return int(status), raw
+    except ErpReadOnlyError:
+        raise
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        if 300 <= code < 400:
+            raise ErpReadOnlyNetworkError(
+                f"ERP 只读请求收到重定向（HTTP {code}），已禁止跟随"
+            ) from None
+        if code in (401, 403):
+            raise ErpReadOnlyAuthError(f"ERP 只读请求认证或权限失败：HTTP {code}") from None
+        raise ErpReadOnlyResponseError(f"ERP 只读请求失败：HTTP {code}") from None
+    except (ssl.SSLCertVerificationError, ssl.SSLError):
+        raise ErpReadOnlyNetworkError("ERP 只读请求 TLS 证书或主机名校验失败") from None
+    except (TimeoutError, socket.timeout):
+        raise ErpReadOnlyNetworkError("ERP 只读请求超时") from None
+    except http.client.HTTPException:
+        raise ErpReadOnlyNetworkError("ERP 只读请求 HTTP 协议响应异常") from None
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        if isinstance(reason, (ssl.SSLCertVerificationError, ssl.SSLError)):
+            raise ErpReadOnlyNetworkError("ERP 只读请求 TLS 证书或主机名校验失败") from None
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            raise ErpReadOnlyNetworkError("ERP 只读请求超时") from None
+        raise ErpReadOnlyNetworkError("ERP 只读请求网络连接失败") from None
+
+
+def _reject_json_constant(constant: str) -> Any:
+    raise ErpReadOnlyResponseError("ERP 响应包含非法 JSON 数值常量") from None
+
+
+def _serialize_json_safe(value: Any) -> Any:
+    """将 Decimal 转为十进制字符串，禁止出现 float（NaN/Infinity 已在解析层拦截）。"""
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    if isinstance(value, dict):
+        return {str(k): _serialize_json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_serialize_json_safe(v) for v in value]
+    return value
+
+
+def _normalize_iso_timestamp(raw: Any) -> str | None:
+    """仅接受合法 ISO 8601 时间字符串；无时区信息时按缺失时区保留或拒绝猜测。"""
+    if type(raw) is not str or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        # 不擅自猜本地时区；返回 None 并保留原始字段在数据行内供核实。
+        return None
+    return dt.isoformat()
+
+
+def _extract_latest_updated_at(payload: Mapping[str, Any], items: list[dict[str, Any]]) -> str | None:
+    for key in ("generated_at", "updated_at"):
+        ts = _normalize_iso_timestamp(payload.get(key))
+        if ts is not None:
+            return ts
+    candidates: list[tuple[datetime, str]] = []
+    for item in items:
+        for key in ("updated_at", "generated_at", "decided_at", "created_at"):
+            raw = item.get(key)
+            ts = _normalize_iso_timestamp(raw)
+            if ts is not None:
+                candidates.append((datetime.fromisoformat(ts), ts))
+                break
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    return candidates[0][1]
+
+
+def _resolve_endpoint(dataset_or_path: str) -> ErpEndpointSpec:
+    if type(dataset_or_path) is not str or not dataset_or_path.strip():
+        raise ErpReadOnlyForbiddenError("ERP dataset 或路径不能为空")
+    raw = dataset_or_path.strip()
+    # 拒绝包含查询参数、片段或目录穿越的路径
+    if "?" in raw or "#" in raw or ".." in raw or "://" in raw:
+        raise ErpReadOnlyForbiddenError(f"禁止非规范 ERP 路径：{raw!r}")
+    if raw in _ENDPOINTS_BY_PATH:
+        return _ENDPOINTS_BY_PATH[raw]
+    normalized_key = raw.lstrip("/").replace("-", "_").replace("/", "_")
+    if raw in ERP_READ_ENDPOINTS:
+        return ERP_READ_ENDPOINTS[raw]
+    if normalized_key in ERP_READ_ENDPOINTS:
+        return ERP_READ_ENDPOINTS[normalized_key]
+    raise ErpReadOnlyForbiddenError(
+        f"禁止访问非只读白名单 ERP 接口：{raw!r}（仅允许 25 个只读 GET 路径，禁止写入/下单接口）"
+    )
+
+
+def _translate_filters_to_erp_params(
+    spec: ErpEndpointSpec,
+    filters: Mapping[str, Any] | None,
+) -> dict[str, str]:
+    """将统一契约 filters 映射为老师 ERP 查询参数（保留大小写和前导零）。"""
+    if not filters:
+        return {}
+    params: dict[str, str] = {}
+    for key, value in filters.items():
+        if value is None:
+            continue
+        if key == "sku_key":
+            text = str(value)
+            if text:
+                params["sku"] = text
+                if spec.dataset in ("products", "inventory", "suppliers", "replenishment"):
+                    params.setdefault("match", "exact")
+        elif key == "store_id":
+            text = str(value)
+            if text:
+                # 教学 ERP 多数接口用 store_name 过滤（inventory 同时支持 store_id）
+                target_key = "store_id" if spec.dataset == "inventory" else "store_name"
+                params[target_key] = text
+        elif key == "warehouse_id":
+            text = str(value)
+            if text:
+                params["warehouse_name"] = text
+        elif key == "start_date":
+            params["date_from"] = str(value)
+        elif key == "end_date":
+            params["date_to"] = str(value)
+        elif key in ("limit", "offset"):
+            if type(value) is not int or value < 0:
+                raise ErpReadOnlyConfigError(f"分页参数 {key} 必须为非负整数（实际：{value!r}）")
+            params[key] = str(value)
+        else:
+            params[str(key)] = str(value)
+    return params
+
+
+class ErpReadOnlyClient:
+    """通用只读教学 ERP 客户端（复用 ErpAuthClient，严格 GET 白名单）。"""
+
+    def __init__(
+        self,
+        *,
+        base_url: str | None = None,
+        auth_config: ErpAuthConfig | None = None,
+        auth_client: ErpAuthClient | None = None,
+        access_token: str | None = None,
+        ca_bundle: str | None = None,
+        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        http_sender: HttpSender | None = None,
+    ) -> None:
+        if auth_config is not None and not isinstance(auth_config, ErpAuthConfig):
+            raise ErpReadOnlyConfigError("auth_config 必须为 ErpAuthConfig 实例")
+        if auth_client is not None and not isinstance(auth_client, ErpAuthClient):
+            raise ErpReadOnlyConfigError("auth_client 必须为 ErpAuthClient 实例")
+
+        resolved_url = base_url if base_url is not None else (auth_config.base_url if auth_config else None)
+        if resolved_url is None:
+            raise ErpReadOnlyConfigError("必须提供 base_url 或 auth_config")
+
+        resolved_ca = ca_bundle if ca_bundle is not None else (auth_config.ca_bundle if auth_config else None)
+        resolved_timeout = auth_config.timeout_seconds if auth_config is not None else timeout_seconds
+
+        try:
+            self._base_url = _validate_base_url(resolved_url)
+            self._timeout_seconds = _validate_timeout(resolved_timeout)
+            self._ca_bundle = resolved_ca
+            if self._ca_bundle is not None:
+                _build_ssl_context(self._ca_bundle)
+        except ErpAuthConfigError as exc:
+            raise ErpReadOnlyConfigError(str(exc)) from None
+
+        if access_token is not None and (type(access_token) is not str or not access_token.strip()):
+            raise ErpReadOnlyConfigError("access_token 必须为非空白字符串或 None")
+
+        self._http_sender: HttpSender = _default_send if http_sender is None else http_sender
+        self._auth_client: ErpAuthClient | None = (
+            auth_client
+            if auth_client is not None
+            else (ErpAuthClient(auth_config, http_sender=self._http_sender) if auth_config is not None else None)
+        )
+        self._access_token: str | None = access_token
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
+    def __repr__(self) -> str:
+        return (
+            f"ErpReadOnlyClient(base_url={self._base_url!r}, "
+            f"ca_bundle={self._ca_bundle!r}, "
+            f"timeout_seconds={self._timeout_seconds!r}, "
+            "access_token='<redacted>')"
+        )
+
+    def _get_bearer_token(self) -> str:
+        if self._access_token is not None:
+            return self._access_token
+        if self._auth_client is None:
+            raise ErpReadOnlyConfigError("未提供 access_token 或 ERP 认证配置，无法发起受保护请求")
+        try:
+            token = self._auth_client.fetch_access_token()
+        except ErpAuthError as exc:
+            raise ErpReadOnlyAuthError(f"ERP 认证失败：{exc}") from None
+        self._access_token = token
+        return token
+
+    def _request_json(
+        self,
+        spec: ErpEndpointSpec,
+        params: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            ssl_context = _build_ssl_context(self._ca_bundle)
+        except ErpAuthConfigError as exc:
+            raise ErpReadOnlyConfigError(str(exc)) from None
+
+        headers = {"Accept": "application/json"}
+        if spec.requires_auth:
+            headers["Authorization"] = f"Bearer {self._get_bearer_token()}"
+
+        url = f"{self._base_url}{spec.path}"
+        if params:
+            query_string = urllib.parse.urlencode(
+                [(k, v) for k, v in params.items()],
+                quote_via=urllib.parse.quote,
+            )
+            url = f"{url}?{query_string}"
+
+        request = urllib.request.Request(url, headers=headers, method="GET")
+        status_code, raw_body = self._http_sender(
+            request,
+            timeout=self._timeout_seconds,
+            ssl_context=ssl_context,
+        )
+        if 300 <= status_code < 400:
+            raise ErpReadOnlyNetworkError(f"ERP 只读请求收到重定向（HTTP {status_code}），已禁止跟随")
+        if status_code in (401, 403):
+            raise ErpReadOnlyAuthError(f"ERP 只读请求认证或权限失败：HTTP {status_code}")
+        if status_code != 200:
+            raise ErpReadOnlyResponseError(f"ERP 只读请求失败：HTTP {status_code}")
+        if len(raw_body) > MAX_READ_RESPONSE_BYTES:
+            raise ErpReadOnlyResponseError("ERP 只读响应体超过允许大小上限")
+
+        try:
+            payload = json.loads(
+                raw_body.decode("utf-8"),
+                parse_float=Decimal,
+                parse_constant=_reject_json_constant,
+            )
+        except ErpReadOnlyResponseError:
+            raise
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ErpReadOnlyResponseError("ERP 只读响应不是合法 JSON") from None
+
+        if not isinstance(payload, dict):
+            raise ErpReadOnlyResponseError("ERP 只读响应根节点必须为 JSON 对象")
+        return payload
+
+    def get_json(
+        self,
+        dataset_or_path: str,
+        params: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """执行单次只读 GET 并返回 JSON 对象（Decimal 保留精度，禁 float）。"""
+        spec = _resolve_endpoint(dataset_or_path)
+        query_params = _translate_filters_to_erp_params(spec, params)
+        return self._request_json(spec, query_params)
+
+    def check_health(self) -> dict[str, Any]:
+        """调用无需认证的 GET /api/health。"""
+        return self.get_json("health")
+
+    def get_me(self) -> dict[str, Any]:
+        """调用 GET /api/v1/me 并校验业务 code == 0（排除 bool）。"""
+        payload = self.get_json("me")
+        code = payload.get("code")
+        if type(code) is not int or code != 0:
+            raise ErpReadOnlyResponseError("ERP /api/v1/me 业务状态失败：code 不为数字 0")
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise ErpReadOnlyResponseError("ERP /api/v1/me 缺少有效的 data 对象")
+        return data
+
+    def fetch_paginated(
+        self,
+        dataset_or_path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        limit: int = DEFAULT_PAGE_SIZE,
+        offset: int = 0,
+        max_pages: int = DEFAULT_MAX_PAGES,
+        max_records: int = DEFAULT_MAX_RECORDS,
+    ) -> ErpPaginatedResponse:
+        """按 limit/offset 循环拉取分页数据，未完整拉取时显式标记 partial。"""
+        spec = _resolve_endpoint(dataset_or_path)
+        if not spec.paginated:
+            raise ErpReadOnlyConfigError(f"接口 {spec.path} 不是分页列表接口，请使用 get_json()")
+        if type(limit) is not int or limit <= 0:
+            raise ErpReadOnlyConfigError("limit 必须为正整数")
+        if type(offset) is not int or offset < 0:
+            raise ErpReadOnlyConfigError("offset 必须为非负整数")
+        if type(max_pages) is not int or max_pages <= 0:
+            raise ErpReadOnlyConfigError("max_pages 必须为正整数")
+        if type(max_records) is not int or max_records <= 0:
+            raise ErpReadOnlyConfigError("max_records 必须为正整数")
+
+        base_params = _translate_filters_to_erp_params(spec, params)
+        base_params.pop("limit", None)
+        base_params.pop("offset", None)
+
+        # sales-orders 实测约 115 万条：强制携带收窄条件并限制单次读取上限
+        if spec.dataset == "sales_orders":
+            has_narrow_filter = any(
+                k in base_params and str(base_params[k]).strip()
+                for k in _SALES_ORDERS_NARROW_KEYS
+            )
+            if not has_narrow_filter:
+                raise ErpReadOnlyConfigError(
+                    "sales_orders 数据量约 115 万条，必须提供至少一项筛选条件"
+                    "（store_id / store_name / sku / q / date_from / date_to / order_sn）"
+                )
+            if max_records > HARD_SALES_ORDERS_MAX_RECORDS:
+                raise ErpReadOnlyConfigError(
+                    f"sales_orders 单次 max_records 不得超过 {HARD_SALES_ORDERS_MAX_RECORDS}"
+                )
+
+        collected: list[dict[str, Any]] = []
+        total: int | None = None
+        pages_fetched = 0
+        current_offset = offset
+        last_payload: dict[str, Any] = {}
+        partial_reason: str | None = None
+
+        for _ in range(max_pages):
+            remaining = max_records - len(collected)
+            if remaining <= 0:
+                partial_reason = f"已达到单次读取上限 max_records={max_records}"
+                break
+            page_limit = min(limit, remaining)
+            req_params = dict(base_params)
+            req_params["limit"] = str(page_limit)
+            req_params["offset"] = str(current_offset)
+
+            payload = self._request_json(spec, req_params)
+            last_payload = payload
+            pages_fetched += 1
+
+            raw_items = payload.get("items")
+            if not isinstance(raw_items, list):
+                raise ErpReadOnlyResponseError(f"ERP 接口 {spec.path} 响应缺少有效的 items 列表")
+            for idx, entry in enumerate(raw_items):
+                if not isinstance(entry, dict):
+                    raise ErpReadOnlyResponseError(
+                        f"ERP 接口 {spec.path} items[{idx}] 必须为对象（dict）"
+                    )
+
+            raw_total = payload.get("total")
+            if type(raw_total) is int and raw_total >= 0:
+                if total is not None and raw_total != total:
+                    partial_reason = "分页期间 total 发生变化，结果一致性待核实"
+                total = raw_total
+            elif total is None:
+                partial_reason = "响应缺少有效的 integer total 字段，无法确认分页完整性"
+
+            raw_page = payload.get("page")
+            raw_pages = payload.get("pages")
+            if (
+                type(raw_page) is int
+                and type(raw_pages) is int
+                and raw_pages > 0
+                and raw_page > raw_pages
+            ):
+                partial_reason = "响应 page 大于 pages，分页元数据矛盾"
+                break
+
+            collected.extend(raw_items)
+            if not raw_items:
+                break
+            current_offset += len(raw_items)
+            if total is not None and current_offset >= total:
+                break
+            if len(raw_items) < page_limit:
+                # 返回条数小于请求页大小且 total 未覆盖时，视为不完整
+                if total is None or current_offset < total:
+                    partial_reason = "返回条数少于请求页大小但尚未达到 total"
+                break
+        else:
+            if total is None or current_offset < total:
+                partial_reason = f"已达到分页上限 max_pages={max_pages}，仍有未拉取数据"
+
+        if offset > 0 and (total is None or total > len(collected)):
+            partial_reason = partial_reason or f"从非零偏移 offset={offset} 开始读取，仅含部分数据"
+        if total is not None and len(collected) < total and partial_reason is None:
+            partial_reason = f"仅拉取 {len(collected)}/{total} 条记录，分页未完成"
+        if total is None and partial_reason is None:
+            partial_reason = "响应缺少 total，无法确认完整性"
+
+        completeness = "partial" if partial_reason is not None else "complete"
+        if total == 0 and offset == 0 and not collected and partial_reason is None:
+            completeness = "complete"
+
+        updated_at = _extract_latest_updated_at(last_payload, collected)
+        return ErpPaginatedResponse(
+            dataset=spec.dataset,
+            path=spec.path,
+            items=tuple(collected),
+            total=total,
+            limit=limit,
+            start_offset=offset,
+            pages_fetched=pages_fetched,
+            completeness=completeness,
+            updated_at=updated_at,
+            message=partial_reason,
+        )
+
+    def read_dataset(
+        self,
+        dataset: str,
+        filters: Mapping[str, Any] | None = None,
+        *,
+        max_pages: int = DEFAULT_MAX_PAGES,
+        max_records: int | None = None,
+    ) -> dict[str, Any]:
+        """按三期跨模块统一信封返回教学 ERP 只读读取结果（mode='erp', is_mock=False）。"""
+        spec = _resolve_endpoint(dataset)
+        filters_dict = dict(filters or {})
+        source = f"erp:{spec.path}"
+        limit_val = filters_dict.get("limit", DEFAULT_PAGE_SIZE)
+        offset_val = filters_dict.get("offset", 0)
+        resolved_max_records = (
+            max_records
+            if max_records is not None
+            else (
+                DEFAULT_SALES_ORDERS_MAX_RECORDS
+                if spec.dataset == "sales_orders"
+                else DEFAULT_MAX_RECORDS
+            )
+        )
+
+        if not spec.paginated:
+            payload = self.get_json(spec.dataset, filters_dict)
+            if spec.dataset == "me":
+                code = payload.get("code")
+                if type(code) is not int or code != 0 or not isinstance(payload.get("data"), dict):
+                    raise ErpReadOnlyResponseError("ERP /api/v1/me 业务响应非法")
+                data_obj: Any = payload["data"]
+                updated_at = None
+            else:
+                data_obj = payload
+                updated_at = _normalize_iso_timestamp(payload.get("generated_at"))
+            return {
+                "status": "ok",
+                "data": _serialize_json_safe(data_obj),
+                "meta": {
+                    "mode": "erp",
+                    "source": source,
+                    "updated_at": updated_at,
+                    "completeness": "complete",
+                    "is_mock": False,
+                    "missing_fields": [],
+                },
+                "reason_code": None,
+                "message": None,
+            }
+
+        page_res = self.fetch_paginated(
+            spec.dataset,
+            params=filters_dict,
+            limit=limit_val,
+            offset=offset_val,
+            max_pages=max_pages,
+            max_records=resolved_max_records,
+        )
+        return {
+            "status": "ok" if page_res.completeness == "complete" else "pending_verification",
+            "data": _serialize_json_safe(list(page_res.items)),
+            "meta": {
+                "mode": "erp",
+                "source": source,
+                "updated_at": page_res.updated_at,
+                "completeness": page_res.completeness,
+                "is_mock": False,
+                "missing_fields": [],
+                "total": page_res.total,
+                "pages_fetched": page_res.pages_fetched,
+                "returned_count": len(page_res.items),
+            },
+            "reason_code": "partial_pagination" if page_res.completeness == "partial" else None,
+            "message": page_res.message,
+        }

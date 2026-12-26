@@ -1,0 +1,307 @@
+{
+  "meta": {
+    "notice": "全部为脱敏虚构离线测试夹具，字段名严格对齐《ERP接口测试记录.xlsx》，不含真实 IP、凭据或买家 PII。",
+    "sku_complete": "DEMO-SKU-001",
+    "sku_real_schema": "DEMO-SKU-RAW",
+    "store_id": "001",
+    "warehouse_id": "WH-CN-01",
+    "as_of": "2026-09-30"
+  },
+  "health": {
+    "status": "ok",
+    "service": "lingxing-erp-demo",
+    "version": "1.0.0",
+    "schema_version": "2026-12",
+    "demo_mode": true
+  },
+  "me": {
+    "code": 0,
+    "data": {
+      "id": 101,
+      "username": "demo_reader",
+      "name": "只读演示账号",
+      "role": "viewer",
+      "role_name": "只读观察者",
+      "tenant_id": "T-DEMO-01",
+      "permissions": ["read:products", "read:inventory"]
+    }
+  },
+  "products_real_schema": {
+    "items": [
+      {
+        "sku": "DEMO-SKU-RAW",
+        "product_name": "示例商品（缺币种原貌）",
+        "cost": 20.5,
+        "price": 99.9,
+        "moq": 120,
+        "procurement_lead_days": 21,
+        "default_carton_qty": 12,
+        "supplier_name": "示例供应商A",
+        "official_attributes": {},
+        "updated_at": "2026-09-30T08:00:00+08:00"
+      }
+    ],
+    "total": 1,
+    "limit": 100,
+    "offset": 0,
+    "page": 1,
+    "pages": 1
+  },
+  "products_complete_cny": {
+    "items": [
+      {
+        "sku": "DEMO-SKU-001",
+        "product_name": "示例白T恤 M码",
+        "currency": "CNY",
+        "cost": 20.0,
+        "price": 89.0,
+        "moq": 120,
+        "procurement_lead_days": 21,
+        "default_carton_qty": 12,
+        "listed_on": "2026-06-01",
+        "supplier_name": "示例供应商A",
+        "official_attributes": {"currency": "CNY"},
+        "updated_at": "2026-09-30T09:00:00+08:00"
+      }
+    ],
+    "total": 1,
+    "limit": 100,
+    "offset": 0,
+    "page": 1,
+    "pages": 1
+  },
+  "inventory_local": {
+    "items": [
+      {
+        "id": 1,
+        "tenant_id": "T-DEMO-01",
+        "batch_no": "B-LOCAL-01",
+        "wid": 11,
+        "warehouse_name": "WH-CN-01",
+        "product_id": 501,
+        "sku": "DEMO-SKU-001",
+        "fnsku": "FN-DEMO-001",
+        "store_id": "001",
+        "store_name": "Demo-Store-A",
+        "quantity": 25,
+        "available": 20,
+        "source_batch_no": "SB-01",
+        "order_sn": "PO-INIT-01",
+        "created_at": "2026-09-01T00:00:00+08:00",
+        "updated_at": "2026-09-30T09:05:00+08:00"
+      }
+    ],
+    "total": 1,
+    "limit": 100,
+    "offset": 0,
+    "page": 1,
+    "pages": 1
+  },
+  "inventory_fba": {
+    "items": [
+      {
+        "id": 2,
+        "tenant_id": "T-DEMO-01",
+        "batch_no": "B-FBA-01",
+        "wid": 22,
+        "warehouse_name": "WH-CN-01",
+        "product_id": 501,
+        "sku": "DEMO-SKU-001",
+        "fnsku": "FN-DEMO-001",
+        "store_id": "001",
+        "store_name": "Demo-Store-A",
+        "quantity": 18,
+        "available": 10,
+        "source_batch_no": "SB-02",
+        "order_sn": "PO-INIT-02",
+        "created_at": "2026-09-01T00:00:00+08:00",
+        "updated_at": "2026-09-30T09:10:00+08:00"
+      }
+    ],
+    "total": 1,
+    "limit": 100,
+    "offset": 0,
+    "page": 1,
+    "pages": 1
+  },
+  "stock_balances": {
+    "items": [
+      {
+        "id": 10,
+        "batch_no": "B-LOCAL-01",
+        "sku": "DEMO-SKU-001",
+        "warehouse_name": "WH-CN-01",
+        "quantity": 30,
+        "available": 20,
+        "defective": 6,
+        "unavailable_other": 4
+      }
+    ],
+    "total": 1,
+    "limit": 100,
+    "offset": 0,
+    "page": 1,
+    "pages": 1
+  },
+  "shipments_real_schema": {
+    "items": [
+      {
+        "shipment_id": "SHP-RAW-01",
+        "sku": "DEMO-SKU-RAW",
+        "store_id": "001",
+        "warehouse_name": "WH-CN-01",
+        "shipment_type": "FBA",
+        "destination": "US-WEST",
+        "carrier": "DemoCarrier",
+        "status_text": "已发货",
+        "amazon_status": "SHIPPED",
+        "expected_ship_date": "2026-09-10",
+        "expected_arrival_date": "2026-10-10",
+        "received_qty": 0,
+        "updated_at": "2026-09-29T12:00:00+08:00"
+      }
+    ],
+    "total": 1,
+    "limit": 100,
+    "offset": 0,
+    "page": 1,
+    "pages": 1
+  },
+  "shipments_complete": {
+    "items": [
+      {
+        "shipment_id": "SHP-01",
+        "sku": "DEMO-SKU-001",
+        "store_id": "001",
+        "warehouse_name": "WH-CN-01",
+        "quantity": 25,
+        "received_qty": 5,
+        "status": "confirmed",
+        "expected_arrival_date": "2026-10-18",
+        "available_date": "2026-10-20",
+        "updated_at": "2026-09-30T08:30:00+08:00"
+      },
+      {
+        "shipment_id": "SHP-02",
+        "sku": "DEMO-SKU-001",
+        "store_id": "001",
+        "warehouse_name": "WH-CN-01",
+        "quantity": 40,
+        "received_qty": 0,
+        "status": "confirmed",
+        "expected_arrival_date": "2026-10-25",
+        "available_date": "2026-10-27",
+        "updated_at": "2026-09-30T08:35:00+08:00"
+      }
+    ],
+    "total": 2,
+    "limit": 100,
+    "offset": 0,
+    "page": 1,
+    "pages": 1
+  },
+  "supplier_quotes": {
+    "items": [
+      {
+        "id": 1,
+        "quote_no": "Q-A-1",
+        "supplier_id": 10,
+        "product_id": 501,
+        "supplier_code": "SUP-001",
+        "supplier_name": "示例供应商A",
+        "sku": "DEMO-SKU-001",
+        "product_name": "示例白T恤 M码",
+        "currency": "CNY",
+        "unit_price": 22.5,
+        "minimum_quantity": 120,
+        "lead_days": 25,
+        "valid_from": "2026-01-01",
+        "valid_to": "2026-12-31",
+        "enabled": true,
+        "version": 1,
+        "actor": "buyer_demo",
+        "created_at": "2026-01-05T10:00:00+08:00",
+        "status": "active",
+        "minimum_amount": 2700.0
+      },
+      {
+        "id": 2,
+        "quote_no": "Q-A-2",
+        "supplier_id": 10,
+        "product_id": 501,
+        "supplier_code": "SUP-001",
+        "supplier_name": "示例供应商A",
+        "sku": "DEMO-SKU-001",
+        "product_name": "示例白T恤 M码",
+        "currency": "CNY",
+        "unit_price": 20.0,
+        "minimum_quantity": 120,
+        "lead_days": 21,
+        "valid_from": "2026-07-01",
+        "valid_to": "2026-12-31",
+        "enabled": true,
+        "version": 2,
+        "actor": "buyer_demo",
+        "created_at": "2026-07-01T10:00:00+08:00",
+        "status": "active",
+        "minimum_amount": 2400.0
+      },
+      {
+        "id": 3,
+        "quote_no": "Q-A-3-OFF",
+        "supplier_id": 10,
+        "product_id": 501,
+        "supplier_code": "SUP-001",
+        "supplier_name": "示例供应商A",
+        "sku": "DEMO-SKU-001",
+        "product_name": "示例白T恤 M码",
+        "currency": "CNY",
+        "unit_price": 18.0,
+        "minimum_quantity": 120,
+        "lead_days": 20,
+        "valid_from": "2026-09-01",
+        "valid_to": "2026-12-31",
+        "enabled": false,
+        "version": 3,
+        "actor": "buyer_demo",
+        "created_at": "2026-09-01T10:00:00+08:00",
+        "status": "disabled",
+        "minimum_amount": 2160.0
+      }
+    ],
+    "total": 3,
+    "limit": 100,
+    "offset": 0,
+    "page": 1,
+    "pages": 1
+  },
+  "sales_orders_real_schema": {
+    "items": [
+      {
+        "id": 9001,
+        "order_sn": "ORD-RAW-001",
+        "platform": "Amazon",
+        "store_name": "001",
+        "buyer": "REDACTED_BUYER",
+        "status_text": "已完成",
+        "order_time": "2026-09-20T10:00:00+08:00",
+        "currency": "USD",
+        "amount": 199.8,
+        "item_list": [
+          {
+            "sku": "DEMO-SKU-RAW",
+            "quantity": 2,
+            "unit_price": 99.9,
+            "fnsku": "FN-RAW-01"
+          }
+        ],
+        "updated_at": "2026-09-21T08:00:00+08:00"
+      }
+    ],
+    "total": 1,
+    "limit": 100,
+    "offset": 0,
+    "page": 1,
+    "pages": 1
+  }
+}
