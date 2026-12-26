@@ -50,30 +50,82 @@ _ASIN_RE = re.compile(r"^[A-Z0-9]{10}$")
 _MAX_REVIEWS = 8
 _MAX_REVIEW_CHARS = 280
 
-_PAIN_KEYWORDS: tuple[tuple[str, str], ...] = (
-    ("leak", "漏水/渗水反馈"),
-    ("noisy", "噪音/异响反馈"),
-    ("noise", "噪音/异响反馈"),
-    ("loud", "噪音偏大反馈"),
-    ("pump", "水泵故障/寿命反馈"),
-    ("motor", "电机/泵体反馈"),
-    ("clean", "清洗不便反馈"),
-    ("filter", "滤芯更换/适配反馈"),
-    ("mold", "发霉/卫生问题反馈"),
-    ("broke", "损坏/耐用性反馈"),
-    ("stopped working", "停机/失效反馈"),
-    ("rust", "生锈/材质反馈"),
-    ("cord", "线材/电源反馈"),
-    ("splash", "溅水反馈"),
+_CLAUSE_SPLIT_RE = re.compile(r"[.!?;,\n]+|\b(?:but|however|though|although|yet)\b", re.IGNORECASE)
+_NEG_PREFIX_RE = re.compile(
+    r"\b(?:no|not|never|zero|without|hardly|barely|does\s+not|doesn'?t|do\s+not|don'?t|did\s+not|didn'?t|won'?t|wouldn'?t|isn'?t|aren'?t|wasn'?t|weren'?t)\b",
+    re.IGNORECASE,
 )
-_PRAISE_KEYWORDS: tuple[tuple[str, str], ...] = (
-    ("quiet", "静音表现正向反馈"),
-    ("easy to clean", "易清洗正向反馈"),
-    ("stainless", "不锈钢材质正向反馈"),
-    ("love", "宠物接受度高"),
-    ("drink more", "有助于增加饮水"),
-    ("sturdy", "结构稳固正向反馈"),
+
+# 仅在具有明确语义倾向时判定痛点/正向；中性名词绝不凭星级判为故障。
+_NEGATIVE_RULES: tuple[tuple[str, re.Pattern[str], bool], ...] = (
+    # (label, pattern, respect_leading_negation)
+    ("漏水/渗水反馈", re.compile(r"\b(?:leaks?|leaking|leaked)\b", re.IGNORECASE), True),
+    ("噪音/异响反馈", re.compile(r"\b(?:noisy|loud|buzzing|humming|rattling|whining)\b", re.IGNORECASE), True),
+    ("噪音/异响反馈", re.compile(r"\b(?:not|never|hardly|isn'?t|wasn'?t)\s+(?:very\s+)?(?:quiet|silent)\b", re.IGNORECASE), False),
+    ("水泵故障/失效反馈", re.compile(r"\bpump\b.{0,24}\b(?:broke|broken|failed|fails|dead|died|stopped|stopped\s+working|quit|weak|malfunction\w*|clogged)\b", re.IGNORECASE), False),
+    ("水泵故障/失效反馈", re.compile(r"\b(?:stopped|quit)\s+working\b|\bdead\s+on\s+arrival\b", re.IGNORECASE), True),
+    ("清洗不便反馈", re.compile(r"\b(?:hard|difficult|tough|annoying|pain|nightmare|impossible)\s+to\s+clean\b", re.IGNORECASE), True),
+    ("清洗不便反馈", re.compile(r"\b(?:not|isn'?t|wasn'?t|never)\s+(?:very\s+)?easy\s+to\s+clean\b", re.IGNORECASE), False),
+    ("发霉/卫生问题反馈", re.compile(r"\b(?:mold|moldy|mildew|slime|slimy|algae)\b", re.IGNORECASE), True),
+    ("生锈/材质问题反馈", re.compile(r"\b(?:rust|rusty|rusted|rusting|corrosion|cheap\s+plastic)\b", re.IGNORECASE), True),
+    ("损坏/耐用性反馈", re.compile(r"\b(?:broke|broken|cracked|damaged|fell\s+apart|defective|malfunction\w*)\b", re.IGNORECASE), True),
+    ("配送/物流延迟反馈", re.compile(r"\b(?:delivery|shipping|package|parcel|arrival|arrived)\b.{0,24}\b(?:late|delayed|delay|slow|damaged|lost|missing)\b", re.IGNORECASE), False),
+    ("滤芯更换/适配反馈", re.compile(r"\bfilters?\b.{0,24}\b(?:expensive|hard\s+to\s+find|don'?t\s+fit|doesn'?t\s+fit|clog\w*|missing|wrong\s+size)\b", re.IGNORECASE), False),
+    ("溅水反馈", re.compile(r"\b(?:splashes|splashing|splashed)\b", re.IGNORECASE), True),
 )
+_POSITIVE_RULES: tuple[tuple[str, re.Pattern[str], bool], ...] = (
+    ("静音表现正向反馈", re.compile(r"\b(?:quiet|silent|whisper[- ]quiet)\b", re.IGNORECASE), True),
+    ("静音表现正向反馈", re.compile(r"\b(?:no|not|zero|without|never|hardly)\s+(?:noisy|loud|noise)\b", re.IGNORECASE), False),
+    ("易清洗正向反馈", re.compile(r"\beasy\s+to\s+clean\b", re.IGNORECASE), True),
+    ("易清洗正向反馈", re.compile(r"\b(?:not|isn'?t|wasn'?t)\s+(?:hard|difficult)\s+to\s+clean\b", re.IGNORECASE), False),
+    ("无漏水正向反馈", re.compile(r"\b(?:no|never|zero|without|does\s+not|doesn'?t|do\s+not|don'?t|did\s+not|didn'?t|won'?t)\s+(?:leak|leaks|leaking|leaked)\b|\bleak[- ]?(?:free|proof)\b", re.IGNORECASE), False),
+    ("宠物接受度高", re.compile(r"\b(?:loves?|loved|likes?|liked|enjoys?|enjoyed)\s+(?:it|this|the\s+fountain|drinking)\b|\bdrink(?:s|ing)?\s+more\b", re.IGNORECASE), True),
+    ("结构稳固正向反馈", re.compile(r"\b(?:sturdy|well[- ]made|solid|durable)\b", re.IGNORECASE), True),
+    ("不生锈正向反馈", re.compile(r"\b(?:no|never|zero|without|won'?t)\s+rust\w*|\brust[- ]?free\b", re.IGNORECASE), False),
+)
+_NEUTRAL_TOPIC_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("水泵", re.compile(r"\bpump\b", re.IGNORECASE)),
+    ("滤芯", re.compile(r"\bfilters?\b", re.IGNORECASE)),
+    ("电机", re.compile(r"\bmotor\b", re.IGNORECASE)),
+    ("线材/电源", re.compile(r"\b(?:cord|cable|power|plug)\b", re.IGNORECASE)),
+    ("清洗", re.compile(r"\bclean(?:ing)?\b", re.IGNORECASE)),
+    ("不锈钢材质", re.compile(r"\bstainless(?:\s+steel)?\b", re.IGNORECASE)),
+)
+
+
+def _has_leading_negation(clause: str, match_start: int) -> bool:
+    prefix = clause[max(0, match_start - 28):match_start]
+    # 若前面存在 “and”，只检查 “and” 之后的局部前缀，避免跨短语误否定
+    if re.search(r"\band\b", prefix, re.IGNORECASE):
+        prefix = re.split(r"\band\b", prefix, flags=re.IGNORECASE)[-1]
+    return bool(_NEG_PREFIX_RE.search(prefix))
+
+
+def _analyze_review_semantics(body: str) -> tuple[set[str], set[str], set[str]]:
+    pains: set[str] = set()
+    praises: set[str] = set()
+    neutrals: set[str] = set()
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(body or "") if c.strip()]
+    for clause in clauses:
+        # 句内再按 " and " 切分独立形容词/动词分句，保持各自极性清晰
+        subclauses = [s.strip() for s in re.split(r"\s+\band\b\s+", clause, flags=re.IGNORECASE) if s.strip()]
+        for sub in subclauses:
+            matched_polarity = False
+            for label, pat, respect_neg in _NEGATIVE_RULES:
+                m = pat.search(sub)
+                if m and (not respect_neg or not _has_leading_negation(sub, m.start())):
+                    pains.add(label)
+                    matched_polarity = True
+            for label, pat, respect_neg in _POSITIVE_RULES:
+                m = pat.search(sub)
+                if m and (not respect_neg or not _has_leading_negation(sub, m.start())):
+                    praises.add(label)
+                    matched_polarity = True
+            if not matched_polarity:
+                for topic, pat in _NEUTRAL_TOPIC_RULES:
+                    if pat.search(sub):
+                        neutrals.add(topic)
+    return pains, praises, neutrals
 
 
 def validate_asin(asin: str | None) -> str | None:
@@ -120,30 +172,35 @@ def _summarize_reviews(reviews: list[dict[str, Any]]) -> dict[str, Any]:
             "negative_sample_count": 0,
             "pain_points": [],
             "praise_points": [],
+            "neutral_topics": [],
             "samples": [],
             "note": "详情页未返回公开评论正文，不总结痛点、不编造评论依据。",
         }
     pos_reviews = [r for r in reviews if r.get("rating") is not None and Decimal(str(r["rating"])) >= Decimal("4")]
     neg_reviews = [r for r in reviews if r.get("rating") is not None and Decimal(str(r["rating"])) <= Decimal("3")]
-    # 若星级缺失，不做正负臆断，仅保留中性样本展示
     pain_hits: dict[str, int] = {}
-    for r in neg_reviews:
-        low = (r.get("body") or "").lower()
-        seen_labels: set[str] = set()
-        for kw, label in _PAIN_KEYWORDS:
-            if kw in low and label not in seen_labels:
-                pain_hits[label] = pain_hits.get(label, 0) + 1
-                seen_labels.add(label)
     praise_hits: dict[str, int] = {}
-    for r in pos_reviews:
-        low = (r.get("body") or "").lower()
-        seen_labels = set()
-        for kw, label in _PRAISE_KEYWORDS:
-            if kw in low and label not in seen_labels:
-                praise_hits[label] = praise_hits.get(label, 0) + 1
-                seen_labels.add(label)
-    pain_points = [f"{label}（命中所抓低分样本 {cnt}/{len(neg_reviews)} 条）" for label, cnt in sorted(pain_hits.items(), key=lambda x: -x[1])]
-    praise_points = [f"{label}（命中所抓高分样本 {cnt}/{len(pos_reviews)} 条）" for label, cnt in sorted(praise_hits.items(), key=lambda x: -x[1])]
+    neutral_hits: dict[str, int] = {}
+    for r in reviews:
+        pains, praises, neutrals = _analyze_review_semantics(r.get("body") or "")
+        for label in pains:
+            pain_hits[label] = pain_hits.get(label, 0) + 1
+        for label in praises:
+            praise_hits[label] = praise_hits.get(label, 0) + 1
+        for topic in neutrals:
+            neutral_hits[topic] = neutral_hits.get(topic, 0) + 1
+    pain_points = [
+        f"{label}（命中明确语义 {cnt}/{sample_count} 条样本）"
+        for label, cnt in sorted(pain_hits.items(), key=lambda x: (-x[1], x[0]))
+    ]
+    praise_points = [
+        f"{label}（命中明确语义 {cnt}/{sample_count} 条样本）"
+        for label, cnt in sorted(praise_hits.items(), key=lambda x: (-x[1], x[0]))
+    ]
+    neutral_topics = [
+        f"{topic}（中性提及 {cnt}/{sample_count} 条，倾向待核实）"
+        for topic, cnt in sorted(neutral_hits.items(), key=lambda x: (-x[1], x[0]))
+    ]
     return {
         "reviews_available": True,
         "review_sample_count": sample_count,
@@ -151,8 +208,9 @@ def _summarize_reviews(reviews: list[dict[str, Any]]) -> dict[str, Any]:
         "negative_sample_count": len(neg_reviews),
         "pain_points": pain_points,
         "praise_points": praise_points,
+        "neutral_topics": neutral_topics,
         "samples": reviews,
-        "note": f"仅基于详情页实际抓到的 {sample_count} 条公开评论正文样本（非全量评论，已剥离个人资料并脱敏）。",
+        "note": f"仅基于详情页实际抓到的 {sample_count} 条公开评论正文样本（按分句语义判定，非仅凭星级；已剥离个人资料并脱敏）。",
     }
 
 

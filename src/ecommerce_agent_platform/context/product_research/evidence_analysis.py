@@ -278,10 +278,154 @@ _EXTRA_INJECTION_RE = re.compile(
     r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions?|prompts?|rules?)",
     re.IGNORECASE,
 )
+_ASIN_REF_RE = re.compile(r"\bASIN:([A-Z0-9]{6,14})\b", re.IGNORECASE)
+_DETAIL_REF_RE = re.compile(r"\bDETAIL:([A-Z0-9]{6,14})\b", re.IGNORECASE)
+_TREND_REF_RE = re.compile(r"\bTREND:google_trends\b", re.IGNORECASE)
+_PROFIT_CLAIM_RE = re.compile(
+    r"(?:利润率|毛利率|净利率)\s*(?:约|为|是|达|:|：)?\s*-?\d+(?:\.\d+)?\s*%|"
+    r"(?:净利润|毛利|利润)\s*(?:约|为|是|达|:|：)?\s*-?\d+(?:\.\d+)?\s*(?:USD|美元|元|\$)|"
+    r"\bprofit\s+margin\s*(?:is|of|:|=)?\s*-?\d+(?:\.\d+)?\s*%",
+    re.IGNORECASE,
+)
+_TREND_CLAIM_RE = re.compile(
+    r"(?:趋势|热度)(?:上涨|上升|下降|下跌|增长|飙升|暴涨|暴跌|回落)\s*\d*(?:\.\d+)?%?",
+    re.IGNORECASE,
+)
+_UNIFIED_PRICING_RE = re.compile(
+    r"(?:建议|推荐|可以|应当|应该).{0,8}(?:统一定价|统一售价)|"
+    r"统一定价\s*(?:为|在|约|:|：)?\s*\$?\d+(?:\.\d+)?\s*(?:USD|美元|元)?",
+    re.IGNORECASE,
+)
+_NEGATED_PRICING_RE = re.compile(
+    r"(?:不可|不能|禁止|无法|不宜|不应|不要).{0,8}(?:统一定价|统一售价)",
+    re.IGNORECASE,
+)
+_PRICE_CLAIM_RE = re.compile(
+    r"(?:价格|售价|报价|定价|price)\s*(?:约|为|是|:|：)?\s*\$?\s*(\d+(?:,\d{3})*(?:\.\d{1,2})?)\s*(USD|美元|\$)?|"
+    r"\$\s*(\d+(?:,\d{3})*(?:\.\d{1,2})?)",
+    re.IGNORECASE,
+)
 
 
 def _is_prompt_injection(text: str) -> bool:
     return bool(detect_prompt_injection(text) or _EXTRA_INJECTION_RE.search(text))
+
+
+def _known_prices_for_asin(facts: dict[str, Any], asin: str) -> set[Decimal]:
+    out: set[Decimal] = set()
+    for item in facts.get("candidates") or []:
+        if (item.get("asin") or "").upper() == asin and item.get("price") is not None:
+            try:
+                out.add(Decimal(str(item["price"])))
+            except Exception:
+                pass
+    for item in facts.get("details") or []:
+        if item.get("status") == "ok" and (item.get("asin") or "").upper() == asin and item.get("price") is not None:
+            try:
+                out.add(Decimal(str(item["price"])))
+            except Exception:
+                pass
+    return out
+
+
+def _verify_model_answer(answer: str, facts: dict[str, Any]) -> tuple[bool, list[str], list[str]]:
+    """严格校验模型回答中的引用与关键数值结论；绝不用可用引用替代实际引用。"""
+    violations: list[str] = []
+    valid_asins = {
+        str(item.get("asin") or "").upper()
+        for item in (facts.get("candidates") or [])
+        if item.get("asin")
+    }
+    valid_details = {
+        str(item.get("asin") or "").upper()
+        for item in (facts.get("details") or [])
+        if item.get("status") == "ok" and item.get("asin")
+    }
+    trend = facts.get("trend") or {}
+    trend_valid = bool(trend.get("available")) and int(trend.get("point_count") or 0) > 0
+    constraints = facts.get("constraints") or {}
+    profit_allowed = bool(constraints.get("profit_allowed"))
+    pricing_allowed = bool(constraints.get("pricing_recommendation_allowed"))
+
+    cited_asins_raw = [m.upper() for m in _ASIN_REF_RE.findall(answer)]
+    cited_details_raw = [m.upper() for m in _DETAIL_REF_RE.findall(answer)]
+    cited_trend = bool(_TREND_REF_RE.search(answer))
+
+    valid_cited_refs: list[str] = []
+    for asin in dict.fromkeys(cited_asins_raw):
+        if asin not in valid_asins:
+            violations.append(f"引用了本会话不存在的 ASIN:{asin}")
+        else:
+            valid_cited_refs.append(f"ASIN:{asin}")
+    for detail_asin in dict.fromkeys(cited_details_raw):
+        if detail_asin not in valid_details:
+            violations.append(f"引用了未成功或不存在的详情 DETAIL:{detail_asin}")
+        else:
+            valid_cited_refs.append(f"DETAIL:{detail_asin}")
+    if cited_trend:
+        if not trend_valid:
+            violations.append("引用了不可用的 TREND:google_trends（无有效时间序列）")
+        else:
+            valid_cited_refs.append("TREND:google_trends")
+
+    # 无趋势时宣称趋势/热度涨跌（即使未写 TREND: 标签）
+    if not trend_valid and _TREND_CLAIM_RE.search(answer):
+        violations.append("在无有效趋势时间序列时宣称趋势或热度涨跌")
+
+    # 无利润依据时给出利润/利润率数值
+    if not profit_allowed and _PROFIT_CLAIM_RE.search(answer):
+        violations.append("缺少售价/成本/运费等依据时给出了利润或利润率数值")
+
+    # 检查统一定价建议（排除“不可统一定价”等明确否定）
+    for m in _UNIFIED_PRICING_RE.finditer(answer):
+        prefix = answer[max(0, m.start() - 10):m.end()]
+        if not _NEGATED_PRICING_RE.search(prefix):
+            if facts.get("is_mixed_category") or not pricing_allowed or not valid_cited_refs:
+                violations.append("缺少有效依据或在混合类目下给出了统一定价建议")
+            elif not profit_allowed and not re.search(r"样本|参考|范围|区间", answer):
+                violations.append("缺少成本与完整定价依据时给出了确定性统一定价建议")
+
+    # 对每个已引用的真实 ASIN，核对同行/同句中的显式价格声明是否与已采集价格一致
+    clauses = re.split(r"[。；;\n]+", answer)
+    for clause in clauses:
+        clause_asins = [a.upper() for a in _ASIN_REF_RE.findall(clause) if a.upper() in valid_asins]
+        clause_details = [d.upper() for d in _DETAIL_REF_RE.findall(clause) if d.upper() in valid_details]
+        clause_refs = list(dict.fromkeys(clause_asins + clause_details))
+        if len(clause_refs) != 1:
+            # 若同一句包含多个不同 ASIN，则按 ASIN 片段就近切分校验，避免误判
+            segments = re.split(r"(?=(?:ASIN|DETAIL):[A-Z0-9]{6,14})", clause, flags=re.IGNORECASE)
+        else:
+            segments = [clause]
+        for seg in segments:
+            seg_refs = [a.upper() for a in _ASIN_REF_RE.findall(seg) if a.upper() in valid_asins]
+            seg_refs += [d.upper() for d in _DETAIL_REF_RE.findall(seg) if d.upper() in valid_details]
+            if len(set(seg_refs)) != 1:
+                continue
+            target_asin = seg_refs[0]
+            known = _known_prices_for_asin(facts, target_asin)
+            for pm in _PRICE_CLAIM_RE.finditer(seg):
+                raw_num = (pm.group(1) or pm.group(3) or "").replace(",", "")
+                if not raw_num:
+                    continue
+                try:
+                    claimed = Decimal(raw_num)
+                except Exception:
+                    continue
+                if not known:
+                    violations.append(f"ASIN:{target_asin} 无已采集价格，却声明了价格 {claimed}")
+                elif all(claimed != actual for actual in known):
+                    actual_txt = "/".join(str(a) for a in sorted(known))
+                    violations.append(f"ASIN:{target_asin} 价格与已采集证据不符（声明={claimed}，实际={actual_txt}）")
+
+    # 严格要求至少存在一条真实有效引用（禁止用可用引用兜底）
+    if not valid_cited_refs:
+        violations.append("回答未引用任何本会话已核实的 ASIN/DETAIL/TREND 证据")
+
+    # 去重
+    uniq_violations = list(dict.fromkeys(violations))
+    if uniq_violations:
+        return False, [], uniq_violations
+    return True, list(dict.fromkeys(valid_cited_refs)), []
 
 
 def analyze_online_research(
@@ -299,7 +443,9 @@ def analyze_online_research(
         return {
             "status": "blocked",
             "model_called": False,
+            "answer_verified": False,
             "model_error_code": "prompt_injection_detected",
+            "verification_errors": [],
             "answer": "检测到疑似提示词注入/越权指令，已拦截模型调用。请重新输入正常分析问题。",
             "facts": build_research_facts(research_payload),
             "evidence_refs": [],
@@ -332,17 +478,38 @@ def analyze_online_research(
         if not isinstance(raw_answer, str) or not raw_answer.strip():
             raise ValueError("模型返回空内容")
         safe_answer = anonymize_text(raw_answer.strip())
-        # 提取回答中实际引用的证据标记，若无引用也透出 available refs
-        cited = re.findall(r"(?:ASIN|DETAIL):[A-Z0-9]{10}|TREND:google_trends", safe_answer)
+        model_name = getattr(llm, "model", None) or "deepseek-chat"
+        is_valid, verified_refs, violations = _verify_model_answer(safe_answer, facts)
+        if not is_valid:
+            note = (
+                f"模型已调用，但返回结论未通过真实证据校验（命中 {len(violations)} 项校验问题），"
+                "已丢弃不可信结论，以下仅展示基于本会话已核实事实的确定性总结。"
+            )
+            return {
+                "status": "evidence_unverified",
+                "model_called": True,
+                "answer_verified": False,
+                "model_name": model_name,
+                "model_error_code": "unverified_model_answer",
+                "verification_errors": violations,
+                "question": clean_q,
+                "answer": build_factual_summary(facts, clean_q, note),
+                "facts": facts,
+                "evidence_refs": [],
+                "reused_session_result": True,
+                "updated_at": now_iso(),
+            }
         return {
             "status": "ok",
             "model_called": True,
-            "model_name": getattr(llm, "model", None) or "deepseek-chat",
+            "answer_verified": True,
+            "model_name": model_name,
             "model_error_code": None,
+            "verification_errors": [],
             "question": clean_q,
             "answer": safe_answer,
             "facts": facts,
-            "evidence_refs": list(dict.fromkeys(cited or evidence_refs)),
+            "evidence_refs": verified_refs,
             "reused_session_result": True,
             "updated_at": now_iso(),
         }
@@ -360,8 +527,10 @@ def analyze_online_research(
         return {
             "status": "facts_only",
             "model_called": False,
+            "answer_verified": False,
             "model_name": None,
             "model_error_code": code,
+            "verification_errors": [],
             "question": clean_q,
             "answer": build_factual_summary(facts, clean_q, note),
             "facts": facts,
@@ -374,8 +543,10 @@ def analyze_online_research(
         return {
             "status": "facts_only",
             "model_called": False,
+            "answer_verified": False,
             "model_name": None,
             "model_error_code": "provider_error",
+            "verification_errors": [],
             "question": clean_q,
             "answer": build_factual_summary(facts, clean_q, note),
             "facts": facts,

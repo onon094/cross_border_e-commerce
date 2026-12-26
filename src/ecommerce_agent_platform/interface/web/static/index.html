@@ -1710,6 +1710,8 @@ function renderResearchLive(){
             '<div class="small">品牌：' + esc(det.brand || "待核实") + ' · 价格：' + esc(det.price ? (det.price + " " + (det.currency || "")) : "待核实") + ' · 评分：' + esc(det.rating || "待核实") + ' · 评论数：' + esc(det.review_count != null ? det.review_count : "待核实") + '</div>' +
             '<div class="small mt"><b>公开评论：</b>' + esc(rev.note || "无") + '（样本 ' + esc(rev.review_sample_count || 0) + ' 条）</div>' +
             ((rev.pain_points || []).length ? '<div class="small">低分痛点：' + esc(rev.pain_points.join("；")) + '</div>' : '') +
+            ((rev.praise_points || []).length ? '<div class="small">正向反馈：' + esc(rev.praise_points.join("；")) + '</div>' : '') +
+            ((rev.neutral_topics || []).length ? '<div class="small">中性主题：' + esc(rev.neutral_topics.join("；")) + '</div>' : '') +
           '</div>';
         } else {
           html += '<div class="callout err mb"><b>ASIN ' + esc(asin) + ' 详情失败（' + esc(det.error_code) + '）：</b>' + esc(det.failure_reason || "采集失败") + '（原采集时间：' + esc(det.collected_at || "—") + '；搜索结果已保留）</div>';
@@ -1724,7 +1726,7 @@ function renderResearchLive(){
           '<button class="btn primary sm" id="rAnalyzeBtn">' + (LIVE.rAnalyzeBusy ? "分析中…" : "分析 / 追问") + '</button>' +
         '</div>' +
         (LIVE.rAnalyzeErr ? '<div class="callout err mt">' + esc(LIVE.rAnalyzeErr) + '</div>' : '') +
-        (analysisHist.length ? '<div class="mt">' + analysisHist.map(h => '<div class="step-detail mb"><b>' + (h.role === "user" ? "你的提问" : (h.model_called ? "DeepSeek 分析（基于真实证据）" : "事实总结（未调用模型）")) + '</b><div style="white-space:pre-wrap;margin-top:4px">' + esc(h.content) + '</div></div>').join("") + '</div>' : '<div class="note mt">点击“分析 / 追问”将仅基于本会话已采集的脱敏事实运行；未配置 DeepSeek 密钥时仍展示事实对比并明确说明未调用模型。</div>') +
+        (analysisHist.length ? '<div class="mt">' + analysisHist.map(h => '<div class="step-detail mb"><b>' + (h.role === "user" ? "你的提问" : (h.model_called ? (h.answer_verified === false ? "事实总结（模型已调用，原答案未通过证据校验已丢弃）" : "DeepSeek 分析（已通过证据校验）") : "事实总结（未调用模型）")) + '</b><div style="white-space:pre-wrap;margin-top:4px">' + esc(h.content) + '</div></div>').join("") + '</div>' : '<div class="note mt">点击“分析 / 追问”将仅基于本会话已采集的脱敏事实运行；未配置 DeepSeek 密钥时仍展示事实对比并明确说明未调用模型。</div>') +
       '</div></section>';
     }
     if (warnings.length) html += '<section class="card mb"><div class="card-h"><h2>失败原因与缺项</h2></div><div class="card-b"><ul>' + warnings.map(x => '<li>' + esc(x) + '</li>').join("") + '</ul></div></section>';
@@ -2346,7 +2348,7 @@ document.addEventListener("click", async (e) => {
       });
       if (cur.data && Array.isArray(r.history)) cur.data.analysis_history = r.history;
       S.rQuestion = "";
-      toast(r.model_called ? "已完成 DeepSeek 证据分析" : "未调用模型，已返回基于事实的确定性总结");
+      toast(r.model_called ? (r.answer_verified === false ? "模型已调用，但原答案未通过证据校验已丢弃，仅展示核实事实" : "已完成 DeepSeek 证据分析（已通过证据校验）") : "未调用模型，已返回基于事实的确定性总结");
     } catch (err){ LIVE.rAnalyzeErr = err.message; toast("分析异常：" + err.message); }
     finally { LIVE.rAnalyzeBusy = false; render(); }
     return;

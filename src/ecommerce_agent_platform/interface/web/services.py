@@ -308,7 +308,18 @@ def _render_online_markdown(online: dict[str, Any], result_id: str) -> str:
         for entry in analysis_history:
             if not isinstance(entry, dict):
                 continue
-            role_label = "提问" if entry.get("role") == "user" else ("分析（已调用模型）" if entry.get("model_called") else "分析（未调用模型·仅事实）")
+            role_label = (
+                "提问" if entry.get("role") == "user"
+                else (
+                    "分析（已调用模型·已通过证据校验）"
+                    if entry.get("model_called") and entry.get("answer_verified") is not False
+                    else (
+                        "事实总结（已调用模型·原答案未通过证据校验已丢弃）"
+                        if entry.get("model_called")
+                        else "分析（未调用模型·仅事实）"
+                    )
+                )
+            )
             lines.append(f"- **{role_label}**：{entry.get('content')}")
     lines += ["", "## 缺项与警告", ""]
     if warnings:
@@ -585,7 +596,7 @@ def product_research_analyze(
     history = list(data.get("analysis_history") or [])
     question = str(body.get("question") or "").strip()
     result = analyze_online_research(snapshot, question, history, client=llm_client)
-    if result.get("status") in {"ok", "facts_only"}:
+    if result.get("status") in {"ok", "facts_only", "evidence_unverified"}:
         q_text = result.get("question") or question
         new_turns = [
             {"role": "user", "content": q_text, "updated_at": result.get("updated_at")},
@@ -593,6 +604,8 @@ def product_research_analyze(
                 "role": "assistant",
                 "content": result.get("answer") or "",
                 "model_called": bool(result.get("model_called")),
+                "answer_verified": bool(result.get("answer_verified")),
+                "status": result.get("status"),
                 "updated_at": result.get("updated_at"),
             },
         ]
