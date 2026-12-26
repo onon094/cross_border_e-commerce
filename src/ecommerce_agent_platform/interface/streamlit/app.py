@@ -2,9 +2,9 @@
 
 架构约定：
 - 工程根目录 streamlit_app.py 为薄入口，仅调用本模块的 run_app()；
-- 统一导航按周二演示顺序接入三页：选品调研 → 供应链与模拟采购 → 利润与对账；
+- 统一导航接入五页：选品调研、供应链与模拟采购、利润与对账、广告运营、智能客服；
 - 默认仍打开供应链页，保持既有公共入口与零 selectbox 页面断言；
-- 每次仅渲染当前页，避免三页同时挂载导致控件冲突；
+- 每次仅渲染当前页，避免多页同时挂载导致控件冲突；
 - 内部 pages/ 仅作视图模块目录，不创建根 pages/。
 """
 
@@ -14,6 +14,12 @@ import streamlit as st
 
 from ecommerce_agent_platform.interface.streamlit.components.metric_cards import (
     inject_enterprise_styles,
+)
+from ecommerce_agent_platform.interface.streamlit.pages.advertising_operations_tab import (
+    render as render_advertising_operations_tab,
+)
+from ecommerce_agent_platform.interface.streamlit.pages.customer_service_tab import (
+    render as render_customer_service_tab,
 )
 from ecommerce_agent_platform.interface.streamlit.pages.product_research_tab import (
     render as render_product_research_tab,
@@ -28,7 +34,15 @@ from ecommerce_agent_platform.interface.streamlit.pages.replenishment_tab import
 NAV_PRODUCT_RESEARCH = "选品调研"
 NAV_SUPPLY_CHAIN = "供应链与模拟采购"
 NAV_PROFIT = "利润与对账"
-NAV_OPTIONS = (NAV_PRODUCT_RESEARCH, NAV_SUPPLY_CHAIN, NAV_PROFIT)
+NAV_ADVERTISING = "广告运营"
+NAV_CUSTOMER_SERVICE = "智能客服"
+NAV_OPTIONS = (
+    NAV_PRODUCT_RESEARCH,
+    NAV_SUPPLY_CHAIN,
+    NAV_PROFIT,
+    NAV_ADVERTISING,
+    NAV_CUSTOMER_SERVICE,
+)
 NAV_SESSION_KEY = "mvp_nav_page"
 DEFAULT_NAV_PAGE = NAV_SUPPLY_CHAIN
 
@@ -79,5 +93,9 @@ def run_app() -> None:
         render_product_research_tab()
     elif selected == NAV_PROFIT:
         render_profit_reconciliation_tab()
+    elif selected == NAV_ADVERTISING:
+        render_advertising_operations_tab()
+    elif selected == NAV_CUSTOMER_SERVICE:
+        render_customer_service_tab()
     else:
         render_replenishment_tab()

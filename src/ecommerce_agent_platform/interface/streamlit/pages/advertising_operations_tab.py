@@ -168,7 +168,6 @@ def _csv_bytes(headers: list[str], rows: list[list[Any]]) -> bytes:
 
 def render() -> None:
     _ensure_state()
-    st.set_page_config(page_title="广告运营工作台", page_icon="📣", layout="wide")
     st.markdown("<style>.ad-hero{padding:1rem 1.3rem;border-radius:14px;background:linear-gradient(135deg,#172554,#0369a1);color:white}.ad-card{border:1px solid #dbeafe;border-radius:12px;padding:.8rem;background:#f8fbff;min-height:95px}.ad-note{color:#475569;font-size:.82rem}</style>", unsafe_allow_html=True)
     st.markdown('<div class="ad-hero"><h1>广告运营工作台</h1><p>匿名离线诊断与提案；不连接广告平台，不执行真实投放或授权变更；不执行投放。</p></div>', unsafe_allow_html=True)
     with st.sidebar:
@@ -269,6 +268,7 @@ def render() -> None:
 
 
 def main() -> None:
+    st.set_page_config(page_title="广告运营工作台", page_icon="📣", layout="wide")
     render()
 
 

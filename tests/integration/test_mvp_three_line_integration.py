@@ -1,4 +1,4 @@
-"""周二联演三线集成测试：统一入口、三页切换、Arrow 展示列与会话隔离。"""
+"""周二联演五模块集成测试：统一入口、五页切换、Arrow 展示列与会话隔离。"""
 
 from __future__ import annotations
 
@@ -26,6 +26,12 @@ SUPPLY_PAGE = str(
 PROFIT_PAGE = str(
     ROOT / "src/ecommerce_agent_platform/interface/streamlit/pages/profit_reconciliation_tab.py"
 )
+AD_PAGE = str(
+    ROOT / "src/ecommerce_agent_platform/interface/streamlit/pages/advertising_operations_tab.py"
+)
+CS_PAGE = str(
+    ROOT / "src/ecommerce_agent_platform/interface/streamlit/pages/customer_service_tab.py"
+)
 
 
 def _all_text(at: AppTest) -> str:
@@ -52,7 +58,13 @@ def _session_keys(at: AppTest) -> list[str]:
 
 
 def test_nav_contract_keeps_demo_order_and_supply_chain_default() -> None:
-    assert NAV_OPTIONS == ("选品调研", "供应链与模拟采购", "利润与对账")
+    assert NAV_OPTIONS == (
+        "选品调研",
+        "供应链与模拟采购",
+        "利润与对账",
+        "广告运营",
+        "智能客服",
+    )
     assert DEFAULT_NAV_PAGE == "供应链与模拟采购"
     source = (ROOT / "src/ecommerce_agent_platform/interface/streamlit/app.py").read_text(
         encoding="utf-8"
@@ -60,6 +72,8 @@ def test_nav_contract_keeps_demo_order_and_supply_chain_default() -> None:
     assert "product_research_tab.render()" in source or "render_product_research_tab" in source
     assert "render_replenishment_tab" in source
     assert "render_profit_reconciliation_tab" in source
+    assert "render_advertising_operations_tab" in source
+    assert "render_customer_service_tab" in source
     assert not (ROOT / "pages").exists()
 
 
@@ -67,10 +81,17 @@ def test_independent_page_entries_remain_available() -> None:
     product_src = Path(PRODUCT_PAGE).read_text(encoding="utf-8")
     supply_src = Path(SUPPLY_PAGE).read_text(encoding="utf-8")
     profit_src = Path(PROFIT_PAGE).read_text(encoding="utf-8")
+    ad_src = Path(AD_PAGE).read_text(encoding="utf-8")
+    cs_src = Path(CS_PAGE).read_text(encoding="utf-8")
     assert "def render()" in product_src and 'if __name__ == "__main__"' in product_src
     assert "def render_replenishment_tab()" in supply_src
     assert "def main()" in supply_src and 'if __name__ == "__main__"' in supply_src
     assert "def render()" in profit_src and 'if __name__ == "__main__"' in profit_src
+    assert "def render()" in ad_src and 'if __name__ == "__main__"' in ad_src
+    assert "def render()" in cs_src and 'if __name__ == "__main__"' in cs_src
+    research_src = Path(PRODUCT_PAGE).read_text(encoding="utf-8")
+    assert "competitor_display_rows" in research_src
+    assert '"评论数": _display_text(c.review_count)' in research_src
 
 
 def test_unified_entry_loads_default_supply_chain_page() -> None:
@@ -122,6 +143,19 @@ def test_unified_entry_switches_three_pages_without_exception() -> None:
     assert at.button(key="sc_run_simulation_btn")
     assert len(at.selectbox) == 0
 
+    at.radio(key=NAV_SESSION_KEY).set_value("广告运营").run()
+    assert not at.exception, [str(e.value) for e in at.exception]
+    ad_text = _all_text(at)
+    assert "广告运营工作台" in ad_text
+    assert "offline_mock" in ad_text
+    assert at.session_state["ad_dataset"] == "normal"
+
+    at.radio(key=NAV_SESSION_KEY).set_value("智能客服").run()
+    assert not at.exception, [str(e.value) for e in at.exception]
+    cs_text = _all_text(at)
+    assert "智能客服、退货与合规工作台" in cs_text
+    assert any(str(key).startswith("cs_") for key in at.session_state)
+
 
 def test_session_prefixes_do_not_collide_across_pages() -> None:
     at = AppTest.from_file(APP_PATH, default_timeout=40).run()
@@ -129,6 +163,8 @@ def test_session_prefixes_do_not_collide_across_pages() -> None:
     at.radio(key=NAV_SESSION_KEY).set_value("供应链与模拟采购").run()
     at.button(key="sc_run_simulation_btn").click().run()
     at.radio(key=NAV_SESSION_KEY).set_value("利润与对账").run()
+    at.radio(key=NAV_SESSION_KEY).set_value("广告运营").run()
+    at.radio(key=NAV_SESSION_KEY).set_value("智能客服").run()
     assert not at.exception
 
     keys = _session_keys(at)
@@ -136,15 +172,22 @@ def test_session_prefixes_do_not_collide_across_pages() -> None:
         "pr_": [k for k in keys if k.startswith("pr_")],
         "sc_": [k for k in keys if k.startswith("sc_")],
         "pf_": [k for k in keys if k.startswith("pf_")],
+        "ad_": [k for k in keys if k.startswith("ad_")],
+        "cs_": [k for k in keys if k.startswith("cs_")],
     }
     assert prefixes["pr_"], keys
     assert prefixes["sc_"], keys
     assert prefixes["pf_"], keys
-    owned = set(prefixes["pr_"] + prefixes["sc_"] + prefixes["pf_"])
-    assert len(owned) == len(prefixes["pr_"]) + len(prefixes["sc_"]) + len(prefixes["pf_"])
+    assert prefixes["ad_"], keys
+    assert prefixes["cs_"], keys
+    owned = set(
+        prefixes["pr_"] + prefixes["sc_"] + prefixes["pf_"] + prefixes["ad_"] + prefixes["cs_"]
+    )
+    assert len(owned) == sum(len(group) for group in prefixes.values())
     assert "pr_result" in at.session_state
     assert "sc_last_result" in at.session_state
     assert at.session_state["pf_store_id"] == "store-A"
+    assert at.session_state["ad_store"] == "store-A"
 
 
 def test_competitor_display_rows_are_all_strings_and_keep_pending_label() -> None:
@@ -213,3 +256,34 @@ def test_independent_pages_still_render() -> None:
     profit = AppTest.from_file(PROFIT_PAGE, default_timeout=30).run()
     assert not profit.exception
     assert "利润与对账看板" in _all_text(profit)
+
+    advertising = AppTest.from_file(AD_PAGE, default_timeout=30).run()
+    assert not advertising.exception, [str(e.value) for e in advertising.exception]
+    assert "广告运营工作台" in _all_text(advertising)
+
+    customer = AppTest.from_file(CS_PAGE, default_timeout=30).run()
+    assert not customer.exception, [str(e.value) for e in customer.exception]
+    assert "智能客服、退货与合规工作台" in _all_text(customer)
+
+
+def test_five_module_unified_smoke_has_no_runtime_or_arrow_warnings(capsys) -> None:
+    at = AppTest.from_file(APP_PATH, default_timeout=40).run()
+    assert not at.exception, [str(e.value) for e in at.exception]
+    pages = (
+        ("选品调研", "选品调研 Agent"),
+        ("供应链与模拟采购", "试算补货"),
+        ("利润与对账", "利润与对账看板"),
+        ("广告运营", "广告运营工作台"),
+        ("智能客服", "智能客服、退货与合规工作台"),
+    )
+    for nav_label, marker in pages:
+        at.radio(key=NAV_SESSION_KEY).set_value(nav_label).run()
+        assert not at.exception, [str(e.value) for e in at.exception]
+        assert marker in _all_text(at) or any(
+            marker in str(getattr(button, "label", "")) for button in at.button
+        )
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert "Arrow-incompatible" not in combined
+    assert "Conversion failed for column 评论数" not in combined
+    assert "tried to convert to int64" not in combined

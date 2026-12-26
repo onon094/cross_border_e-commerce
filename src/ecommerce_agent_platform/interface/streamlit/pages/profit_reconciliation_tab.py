@@ -395,7 +395,7 @@ def render() -> None:
                 for item in result.unattributed_settlements
             ],
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
         )
     else:
         st.caption("当前没有未归属 SKU 的结算明细。")

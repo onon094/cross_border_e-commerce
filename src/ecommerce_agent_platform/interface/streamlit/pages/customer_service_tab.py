@@ -93,7 +93,6 @@ def _citations_table(citations: tuple[Any, ...]) -> list[dict[str, str]]:
 def render() -> None:
     bundle = load_bundle()
     service = CustomerService(bundle)
-    st.set_page_config(page_title="智能客服、退货与合规", layout="wide")
     st.markdown(
         """
         <style>
@@ -151,7 +150,7 @@ def render() -> None:
             st.dataframe(
                 [{"币种": currency, "退款金额": format_amount(amount)} for currency, amount in sorted(metrics.refunded_amount_by_currency.items())],
                 hide_index=True,
-                use_container_width=True,
+                width="stretch",
             )
         else:
             st.caption("退款金额：待核实（没有可汇总的已记录金额）")
@@ -177,7 +176,7 @@ def render() -> None:
                     "原因分布": "、".join(f"{key}:{value}" for key, value in sorted(row.reason_units.items())) or "待核实",
                 }
                 for row in segments
-            ], hide_index=True, use_container_width=True)
+            ], hide_index=True, width="stretch")
         else:
             st.info("所选筛选周期内暂无可分群的退货事件。")
         st.subheader("服装 M 码偏小：取证卡")
@@ -214,7 +213,7 @@ def render() -> None:
             st.caption("订单状态及相关政策未核实前不承诺退款金额或到账日期；此草稿不会自动发送。")
         st.write("结论引用（仅取自本次检索 hits）")
         if analysis.citations:
-            st.dataframe(_citations_table(analysis.citations), hide_index=True, use_container_width=True)
+            st.dataframe(_citations_table(analysis.citations), hide_index=True, width="stretch")
         else:
             st.info("本结论无可支持的知识命中；安全升级不依赖知识文档。")
         st.json(analysis.audit_record)
@@ -245,14 +244,14 @@ def render() -> None:
                 "过滤后可用": "是" if eligible else "否",
             }
             (eligible_rows if eligible else filtered_rows).append(row)
-        st.dataframe(eligible_rows + filtered_rows, hide_index=True, use_container_width=True)
+        st.dataframe(eligible_rows + filtered_rows, hide_index=True, width="stretch")
         st.caption("只接受元数据 status='published'、当前有效且适用于店铺/品类/地区的条目；draft、withdrawn、缺失状态、正文自称发布、失效及范围不符项均被过滤。")
         conflicts = analysis.audit_record.get("rule_conflicts", [])
         if conflicts:
             st.error("未解决规则冲突，自动建议阻断：" + ", ".join(item["rule_key"] for item in conflicts))
             for conflict in conflicts:
                 st.write(f"冲突规则：{conflict['rule_key']}（双方原始来源）")
-                st.dataframe(conflict["sources"], hide_index=True, use_container_width=True)
+                st.dataframe(conflict["sources"], hide_index=True, width="stretch")
         else:
             st.success("本次适用 hits 未检测到同一 rule_key 的冲突值。")
         st.caption("历史结论按保存时来源与版本快照保存；知识更新不会静默重写已存结论。")
@@ -272,20 +271,25 @@ def render() -> None:
                 st.write("适用性待确认：" + "、".join(comp["applicability_questions"]))
             if comp["expired_evidence"]:
                 st.write("过期证据")
-                st.dataframe(comp["expired_evidence"], hide_index=True, use_container_width=True)
+                st.dataframe(comp["expired_evidence"], hide_index=True, width="stretch")
             if comp["conflicting_evidence"] or comp["rule_conflicts"]:
                 st.error("发现冲突材料或规则；需人工解决。")
                 st.json({"evidence_conflicts": comp["conflicting_evidence"], "rule_conflicts": comp["rule_conflicts"]})
             if comp["provided_evidence"]:
                 st.write("已提供证据来源")
-                st.dataframe(comp["provided_evidence"], hide_index=True, use_container_width=True)
+                st.dataframe(comp["provided_evidence"], hide_index=True, width="stretch")
             if comp["citations"]:
                 st.write("清单来源")
-                st.dataframe(comp["citations"], hide_index=True, use_container_width=True)
+                st.dataframe(comp["citations"], hide_index=True, width="stretch")
             st.caption("预审会标注缺失、冲突、过期证据；证据不足是允许结果，不自动替代合规审批。")
         else:
             st.info("所选工单未请求合规预审。可选择 CS-0008（安全与预审）或 CS-0010（证据不足样例）。")
 
 
-if __name__ == "__main__":
+def main() -> None:
+    st.set_page_config(page_title="智能客服、退货与合规", layout="wide")
     render()
+
+
+if __name__ == "__main__":
+    main()
