@@ -1,0 +1,6 @@
+# 本地开发配置：保存 Python 代码后自动重跑页面。
+# 注意：正式部署/生产环境建议将 runOnSave 设为 false。
+
+[server]
+runOnSave = true
+fileWatcherType = "auto"

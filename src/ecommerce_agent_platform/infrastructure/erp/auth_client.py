@@ -1,0 +1,300 @@
+"""ERP OAuth 认证客户端与配置解析（03-H-R1｜仅认证请求，不含商品查询/刷新/写入）。
+
+接口依据：
+- 《ERP接口测试记录.xlsx》：
+  - 基础地址示例：https://47.107.76.124/lingxing-erp（须保留 /lingxing-erp 路径前缀）
+  - 认证路径：POST /api/auth-server/oauth/access-token
+  - 请求体 JSON：{"appId": ..., "appSecret": ...}
+  - 成功响应：HTTP 200、code 为数字 0（排除布尔值）、data.access_token 为非空白字符串
+- 安全与工程约定：
+  - 强制 HTTPS、开启证书与主机名校验、设置超时、禁止跟随重定向、限制响应体大小；
+  - 必要配置缺失或 CA 证书文件无效时，在发送请求前即报错；
+  - 凭据与令牌仅驻留内存；源码、repr、日志及所有异常消息均严禁包含凭据、令牌或原始响应。
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import math
+import os
+import socket
+import ssl
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+AUTH_PATH = "/api/auth-server/oauth/access-token"
+DEFAULT_TIMEOUT_SECONDS = 10.0
+MAX_RESPONSE_BYTES = 65536
+
+HttpSender = Callable[..., tuple[int, bytes]]
+
+
+class ErpAuthError(RuntimeError):
+    """ERP 认证异常基类（所有子异常消息均严格脱敏）。"""
+
+
+class ErpAuthConfigError(ErpAuthError):
+    """认证配置缺失、格式非法或 CA 证书无效。"""
+
+
+class ErpAuthNetworkError(ErpAuthError):
+    """TLS 校验失败、超时、重定向拦截或网络连接失败。"""
+
+
+class ErpAuthResponseError(ErpAuthError):
+    """非 200 HTTP 状态、响应超限、非法 JSON、业务 code 非 0 或缺少令牌。"""
+
+
+def _validate_non_blank_str(name: str, value: object) -> str:
+    if value is None or type(value) is not str or not value.strip():
+        raise ErpAuthConfigError(f"配置项 {name} 缺失或为空白")
+    return value
+
+
+def _validate_base_url(raw_url: object) -> str:
+    text = _validate_non_blank_str("ERP_BASE_URL", raw_url).strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(text)
+    if parsed.scheme.lower() != "https":
+        raise ErpAuthConfigError("配置项 ERP_BASE_URL 必须使用 https:// 协议")
+    if not parsed.hostname:
+        raise ErpAuthConfigError("配置项 ERP_BASE_URL 缺少有效主机名")
+    if parsed.username is not None or parsed.password is not None:
+        raise ErpAuthConfigError("配置项 ERP_BASE_URL 禁止内嵌账号或密码")
+    if parsed.query or parsed.fragment:
+        raise ErpAuthConfigError("配置项 ERP_BASE_URL 禁止携带查询参数或片段")
+    return text
+
+
+def _validate_timeout(timeout_seconds: object) -> float:
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
+        raise ErpAuthConfigError("请求超时 timeout_seconds 必须为正数")
+    timeout = float(timeout_seconds)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ErpAuthConfigError("请求超时 timeout_seconds 必须为有限正数")
+    return timeout
+
+
+def _build_ssl_context(ca_bundle: str | None) -> ssl.SSLContext:
+    """构建严格校验证书与主机名的 SSL 上下文；指定 CA 文件无效时立即报错。"""
+    if ca_bundle is not None:
+        if type(ca_bundle) is not str or not ca_bundle.strip():
+            raise ErpAuthConfigError("配置项 ERP_CA_BUNDLE 不能为空白")
+        ca_path = Path(ca_bundle)
+        if not ca_path.is_file():
+            raise ErpAuthConfigError("配置项 ERP_CA_BUNDLE 指定的证书文件不存在")
+        try:
+            context = ssl.create_default_context(cafile=str(ca_path))
+        except (ssl.SSLError, OSError):
+            raise ErpAuthConfigError("配置项 ERP_CA_BUNDLE 证书文件无效或无法读取") from None
+    else:
+        context = ssl.create_default_context()
+
+    # 强制开启主机名与证书链验证，禁止降级关闭。
+    context.check_hostname = True
+    context.verify_mode = ssl.CERT_REQUIRED
+    return context
+
+
+@dataclass(frozen=True)
+class ErpAuthConfig:
+    """ERP 认证配置（敏感字段隐藏于 repr 中）。"""
+
+    base_url: str
+    app_id: str = field(repr=False)
+    app_secret: str = field(repr=False)
+    ca_bundle: str | None = None
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+
+    def __post_init__(self) -> None:
+        normalized_url = _validate_base_url(self.base_url)
+        valid_app_id = _validate_non_blank_str("ERP_APP_ID", self.app_id)
+        valid_secret = _validate_non_blank_str("ERP_APP_SECRET", self.app_secret)
+        valid_timeout = _validate_timeout(self.timeout_seconds)
+        if self.ca_bundle is not None:
+            _build_ssl_context(self.ca_bundle)
+
+        object.__setattr__(self, "base_url", normalized_url)
+        object.__setattr__(self, "app_id", valid_app_id)
+        object.__setattr__(self, "app_secret", valid_secret)
+        object.__setattr__(self, "timeout_seconds", valid_timeout)
+
+    def __repr__(self) -> str:
+        return (
+            f"ErpAuthConfig(base_url={self.base_url!r}, "
+            f"ca_bundle={self.ca_bundle!r}, "
+            f"timeout_seconds={self.timeout_seconds!r}, "
+            "app_id='<redacted>', app_secret='<redacted>')"
+        )
+
+
+def load_erp_auth_config(
+    env: Mapping[str, str] | None = None,
+    *,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+) -> ErpAuthConfig:
+    """从环境变量映射加载并校验 ERP 认证配置。"""
+    source = os.environ if env is None else env
+    raw_ca = source.get("ERP_CA_BUNDLE")
+    if raw_ca is not None and (type(raw_ca) is not str or not raw_ca.strip()):
+        raise ErpAuthConfigError("配置项 ERP_CA_BUNDLE 不能为空白")
+
+    return ErpAuthConfig(
+        base_url=source.get("ERP_BASE_URL", ""),
+        app_id=source.get("ERP_APP_ID", ""),
+        app_secret=source.get("ERP_APP_SECRET", ""),
+        ca_bundle=raw_ca,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁止任何 HTTP 重定向，防止凭据或请求体被转发至其他目标。"""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise ErpAuthNetworkError(f"认证请求收到重定向响应（HTTP {code}），已禁止跟随") from None
+
+
+def _default_send(
+    request: urllib.request.Request,
+    *,
+    timeout: float,
+    ssl_context: ssl.SSLContext,
+) -> tuple[int, bytes]:
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ssl_context),
+        _NoRedirectHandler(),
+    )
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            status = getattr(response, "status", response.getcode())
+            if 300 <= status < 400:
+                raise ErpAuthNetworkError(
+                    f"认证请求收到重定向响应（HTTP {status}），已禁止跟随"
+                ) from None
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise ErpAuthResponseError("认证响应体超过允许大小上限") from None
+            return int(status), raw
+    except ErpAuthError:
+        raise
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        if 300 <= code < 400:
+            raise ErpAuthNetworkError(
+                f"认证请求收到重定向响应（HTTP {code}），已禁止跟随"
+            ) from None
+        raise ErpAuthResponseError(f"认证请求失败：HTTP {code}") from None
+    except (ssl.SSLCertVerificationError, ssl.SSLError):
+        raise ErpAuthNetworkError("认证请求 TLS 证书或主机名校验失败") from None
+    except (TimeoutError, socket.timeout):
+        raise ErpAuthNetworkError("认证请求超时") from None
+    except http.client.HTTPException:
+        raise ErpAuthNetworkError("认证请求 HTTP 协议响应异常") from None
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        if isinstance(reason, (ssl.SSLCertVerificationError, ssl.SSLError)):
+            raise ErpAuthNetworkError("认证请求 TLS 证书或主机名校验失败") from None
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            raise ErpAuthNetworkError("认证请求超时") from None
+        raise ErpAuthNetworkError("认证请求网络连接失败") from None
+
+
+def _parse_access_token(status_code: int, raw_body: bytes) -> str:
+    """严格校验 HTTP 200、code 为数字 0（排除布尔值）且 data.access_token 为非空白字符串。"""
+    if 300 <= status_code < 400:
+        raise ErpAuthNetworkError(f"认证请求收到重定向响应（HTTP {status_code}），已禁止跟随")
+    if status_code != 200:
+        raise ErpAuthResponseError(f"认证请求失败：HTTP {status_code}")
+
+    if len(raw_body) > MAX_RESPONSE_BYTES:
+        raise ErpAuthResponseError("认证响应体超过允许大小上限")
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ErpAuthResponseError("认证响应不是合法 JSON") from None
+
+    if not isinstance(payload, dict):
+        raise ErpAuthResponseError("认证响应结构非法：根节点必须为 JSON 对象")
+
+    code = payload.get("code")
+    # 排除布尔值（Python 中 isinstance(False, int) 为 True 且 False == 0）。
+    if type(code) is not int or code != 0:
+        raise ErpAuthResponseError("认证业务状态失败：code 不为数字 0")
+
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise ErpAuthResponseError("认证响应缺少有效的 data 对象")
+
+    token = data.get("access_token")
+    if type(token) is not str or not token.strip():
+        raise ErpAuthResponseError("认证响应缺少有效的 data.access_token")
+
+    return token
+
+
+class ErpAuthClient:
+    """ERP OAuth access-token 独立客户端（仅内存使用，禁止凭据泄露）。"""
+
+    def __init__(
+        self,
+        config: ErpAuthConfig,
+        *,
+        http_sender: HttpSender | None = None,
+    ) -> None:
+        if not isinstance(config, ErpAuthConfig):
+            raise ErpAuthConfigError("config 必须为 ErpAuthConfig 实例")
+        self._config = config
+        self._http_sender: HttpSender = _default_send if http_sender is None else http_sender
+        # 直接拼接保留 /lingxing-erp 前缀（禁止使用 urljoin，否则绝对路径会吞掉前缀）。
+        self._auth_url = f"{config.base_url}{AUTH_PATH}"
+
+    @property
+    def auth_url(self) -> str:
+        return self._auth_url
+
+    def __repr__(self) -> str:
+        return (
+            f"ErpAuthClient(auth_url={self._auth_url!r}, "
+            f"timeout_seconds={self._config.timeout_seconds!r})"
+        )
+
+    def fetch_access_token(self) -> str:
+        """发送 POST JSON 认证请求并返回 access_token（仅在内存中返回）。"""
+        ssl_context = _build_ssl_context(self._config.ca_bundle)
+        body = json.dumps(
+            {
+                "appId": self._config.app_id,
+                "appSecret": self._config.app_secret,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            self._auth_url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        status_code, raw_body = self._http_sender(
+            request,
+            timeout=self._config.timeout_seconds,
+            ssl_context=ssl_context,
+        )
+        return _parse_access_token(status_code, raw_body)

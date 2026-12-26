@@ -21,7 +21,7 @@ from ecommerce_agent_platform.interface.streamlit.pages.replenishment_tab import
 def run_app() -> None:
     """配置并运行 Streamlit 企业后台应用。"""
     st.set_page_config(
-        page_title="跨境电商 AI Agent 平台｜供应链补货决策",
+        page_title="供应链计划｜补货试算工作台",
         page_icon="📦",
         layout="wide",
         initial_sidebar_state="collapsed",
@@ -30,14 +30,22 @@ def run_app() -> None:
 
     st.markdown(
         """
-        <div class="enterprise-header">
-            <h1>跨境电商 AI Agent 平台 · 供应链计划工作台</h1>
-            <p>任务 01｜单店单仓单商品补货确定性试算（仅本地模拟演示，未连接 ERP / 数据库 / 大模型）</p>
-        </div>
+        <nav class="wb-topbar" aria-label="主导航">
+            <div class="wb-topbar-left">
+                <div class="wb-brand">
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <rect x="2" y="13" width="4.5" height="9" rx="1.5" fill="#2dd4bf"></rect>
+                        <rect x="9.5" y="7" width="4.5" height="15" rx="1.5" fill="#10b981"></rect>
+                        <rect x="17" y="2" width="4.5" height="20" rx="1.5" fill="#34d399"></rect>
+                    </svg>
+                    <span>供应链计划</span>
+                </div>
+                <span class="wb-nav-active">补货试算</span>
+            </div>
+            <div class="wb-topbar-right">本地模拟 / 未下单</div>
+        </nav>
         """,
         unsafe_allow_html=True,
     )
 
-    (tab_replenishment,) = st.tabs(["Tab 1｜补货决策"])
-    with tab_replenishment:
-        render_replenishment_tab()
+    render_replenishment_tab()

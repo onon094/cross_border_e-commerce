@@ -25,20 +25,22 @@
           "sku_key": "store-A_T恤_白_M",
           "quantity": 20,
           "status": "confirmed",
+          "estimated_arrival_date": "2026-09-20",
           "available_date": "2026-09-20",
           "store_id": "store-A",
           "warehouse_id": "US-FBA-01",
-          "note": "已确认在途货件，示例假定到货当天即可售"
+          "note": "已确认在途货件，示例显式声明预计到达日与预计可售日均为 2026-09-20"
         },
         {
           "shipment_id": "F02",
           "sku_key": "store-A_T恤_白_M",
           "quantity": 40,
           "status": "confirmed",
+          "estimated_arrival_date": "2026-10-10",
           "available_date": "2026-10-10",
           "store_id": "store-A",
           "warehouse_id": "US-FBA-01",
-          "note": "已确认在途货件，预计可售日晚于默认目标到仓日"
+          "note": "已确认在途货件，示例显式声明预计到达日与预计可售日均为 2026-10-10（晚于默认目标到仓日）"
         }
       ],
       "rule": {

@@ -211,8 +211,26 @@ def test_white_case_budget_4800_passes_then_4799_stops_without_adding_draft() ->
             lambda s: replace(
                 s,
                 in_transit_shipments=(
-                    InTransitShipment("F01", s.sku_key, 20, "confirmed", date(2026, 9, 20)),
-                    InTransitShipment("F01", s.sku_key, 30, "confirmed", date(2026, 9, 20)),
+                    InTransitShipment(
+                        "F01",
+                        s.sku_key,
+                        20,
+                        "confirmed",
+                        date(2026, 9, 20),
+                        s.store_id,
+                        s.warehouse_id,
+                        estimated_arrival_date=date(2026, 9, 20),
+                    ),
+                    InTransitShipment(
+                        "F01",
+                        s.sku_key,
+                        30,
+                        "confirmed",
+                        date(2026, 9, 20),
+                        s.store_id,
+                        s.warehouse_id,
+                        estimated_arrival_date=date(2026, 9, 20),
+                    ),
                 ),
             ),
             StopReason.IN_TRANSIT_CONFLICT,
@@ -221,7 +239,16 @@ def test_white_case_budget_4800_passes_then_4799_stops_without_adding_draft() ->
             lambda s: replace(
                 s,
                 in_transit_shipments=(
-                    InTransitShipment("F01", s.sku_key, 20, "confirmed", None),
+                    InTransitShipment(
+                        "F01",
+                        s.sku_key,
+                        20,
+                        "confirmed",
+                        date(2026, 9, 20),
+                        s.store_id,
+                        s.warehouse_id,
+                        estimated_arrival_date=None,
+                    ),
                 ),
             ),
             StopReason.MISSING_KEY_DATE,
@@ -1045,9 +1072,12 @@ def test_illegal_shipment_id_types_from_json_stop_and_preserve_draft(
 
 
 @pytest.mark.parametrize(
-    "bad_available_date",
-    ["2026-02-30", "not-a-date", "2026/09/20", 20260920, True],
+    "bad_estimated_arrival_date",
+    ["omit", None, "", "2026-02-30", "not-a-date", "2026/09/20", 20260920, True],
     ids=[
+        "omitted_eta",
+        "null_eta",
+        "empty_eta",
         "nonexistent_date_2026_02_30",
         "non_date_text",
         "slash_date_format",
@@ -1055,17 +1085,27 @@ def test_illegal_shipment_id_types_from_json_stop_and_preserve_draft(
         "bool_date",
     ],
 )
-def test_invalid_in_transit_available_date_from_json_stops_and_preserves_draft(
-    bad_available_date,
+def test_invalid_in_transit_estimated_arrival_date_from_json_stops_and_preserves_draft(
+    bad_estimated_arrival_date,
 ) -> None:
-    """从 JSON 解析到应用服务：已确认货件 F01 预计可售日非法时不得崩溃、不猜日期、不跳过，受控停止且不建/不改草稿。"""
+    """从 JSON 解析到应用服务：已确认货件 F01 预计到达日缺失/非法时不得回退到可售日、不崩溃、不跳过，受控停止且不建/不改草稿。"""
     raw = _load_white_snapshot_json_copy()
-    raw["in_transit_shipments"][0]["available_date"] = bad_available_date
+    if bad_estimated_arrival_date == "omit":
+        raw["in_transit_shipments"][0].pop("estimated_arrival_date", None)
+        expected_parsed = None
+    elif bad_estimated_arrival_date in (None, ""):
+        raw["in_transit_shipments"][0]["estimated_arrival_date"] = bad_estimated_arrival_date
+        expected_parsed = None
+    else:
+        raw["in_transit_shipments"][0]["estimated_arrival_date"] = bad_estimated_arrival_date
+        expected_parsed = bad_estimated_arrival_date
+    raw["in_transit_shipments"][0]["available_date"] = "2026-09-20"
 
     parsed_snapshot = parse_snapshot_dict(raw)
-    assert parsed_snapshot.in_transit_shipments[0].available_date == bad_available_date
+    assert parsed_snapshot.in_transit_shipments[0].estimated_arrival_date == expected_parsed
+    assert parsed_snapshot.in_transit_shipments[0].available_date == date(2026, 9, 20)
 
-    # 1) 空草稿仓储：沿用缺日期停止机制（missing_key_date），提示货件号及待核实，无抵扣与采购建议，不建草稿
+    # 1) 空草稿仓储：沿用缺日期停止机制（missing_key_date），提示货件号、预计到达日及待核实，无抵扣与采购建议，不建草稿
     empty_service = _create_service()
     empty_res = empty_service.simulate(
         SimulateReplenishmentCommand(
@@ -1077,6 +1117,7 @@ def test_invalid_in_transit_available_date_from_json_stops_and_preserves_draft(
     assert empty_res.calculation.stop_reason == StopReason.MISSING_KEY_DATE
     assert empty_res.calculation.stop_message is not None
     assert "F01" in empty_res.calculation.stop_message
+    assert "预计到达日" in empty_res.calculation.stop_message
     assert "待核实" in empty_res.calculation.stop_message
     assert empty_res.calculation.effective_in_transit is None
     assert empty_res.calculation.net_gap is None
@@ -1111,6 +1152,7 @@ def test_invalid_in_transit_available_date_from_json_stops_and_preserves_draft(
         assert stop_res.calculation.stop_reason == StopReason.MISSING_KEY_DATE
         assert stop_res.calculation.stop_message is not None
         assert "F01" in stop_res.calculation.stop_message
+        assert "预计到达日" in stop_res.calculation.stop_message
         assert "待核实" in stop_res.calculation.stop_message
         assert stop_res.calculation.effective_in_transit is None
         assert stop_res.calculation.net_gap is None
@@ -1125,10 +1167,11 @@ def test_invalid_in_transit_available_date_from_json_stops_and_preserves_draft(
 
 
 def test_in_transit_target_date_boundary_from_json_exact_day_included_next_day_excluded() -> None:
-    """从 JSON 解析到应用服务：目标到仓日当天（2026-10-07）可售正常抵扣，晚一天（2026-10-08）排除不抵扣。"""
-    # 1) 目标到仓日当天可售：F01 计入 20 件 -> 缺口 230 -> 20 箱 240 件 / 4800 元
+    """从 JSON 解析到应用服务：按预计到达日判定边界（当天计入 20，晚一天排除 0），与预计可售日隔离。"""
+    # 1) 预计到达日为目标到仓日当天（可售日晚一天）：F01 计入 20 件 -> 缺口 230 -> 20 箱 240 件 / 4800 元
     raw_exact = _load_white_snapshot_json_copy()
-    raw_exact["in_transit_shipments"][0]["available_date"] = "2026-10-07"
+    raw_exact["in_transit_shipments"][0]["estimated_arrival_date"] = "2026-10-07"
+    raw_exact["in_transit_shipments"][0]["available_date"] = "2026-10-08"
     svc_exact = _create_service()
     res_exact = svc_exact.simulate(
         SimulateReplenishmentCommand(
@@ -1144,9 +1187,10 @@ def test_in_transit_target_date_boundary_from_json_exact_day_included_next_day_e
     assert res_exact.calculation.suggested_qty == 240
     assert res_exact.calculation.cargo_value_cny == Decimal("4800.00")
 
-    # 2) 晚于目标到仓日一天：F01 排除（有效在途 0）-> 缺口 250 -> 21 箱 252 件 / 5040 元
+    # 2) 预计到达日晚于目标到仓日一天（可售日更早）：F01 排除（有效在途 0）-> 缺口 250 -> 21 箱 252 件 / 5040 元
     raw_late = _load_white_snapshot_json_copy()
-    raw_late["in_transit_shipments"][0]["available_date"] = "2026-10-08"
+    raw_late["in_transit_shipments"][0]["estimated_arrival_date"] = "2026-10-08"
+    raw_late["in_transit_shipments"][0]["available_date"] = "2026-09-20"
     svc_late = _create_service()
     res_late = svc_late.simulate(
         SimulateReplenishmentCommand(
@@ -1479,6 +1523,262 @@ def test_r11_concurrent_same_key_protocol_wrapper_and_white_golden_intact() -> N
     assert next_res.draft_created is True
     assert inner_repo.count() == 2
     assert inner_repo.get_by_idempotency_key("REQ-R11-WRAPPER-SAME") == saved_first
+
+
+@pytest.mark.parametrize("scope_field", ["store_id", "warehouse_id"])
+@pytest.mark.parametrize(
+    "bad_mode",
+    ["omit", "null", "empty", "spaces"],
+)
+def test_r12a_missing_or_blank_shipment_scope_from_json_stops_and_preserves_draft(
+    scope_field: str, bad_mode: str
+) -> None:
+    """01-R12a（B-21/Q4）：当前商品在途货件缺店或仓（省略/null/空串/纯空格）受控停止，不猜填、不建/不改草稿。"""
+    raw = _load_white_snapshot_json_copy()
+    if bad_mode == "omit":
+        raw["in_transit_shipments"][0].pop(scope_field, None)
+    elif bad_mode == "null":
+        raw["in_transit_shipments"][0][scope_field] = None
+    elif bad_mode == "empty":
+        raw["in_transit_shipments"][0][scope_field] = ""
+    else:
+        raw["in_transit_shipments"][0][scope_field] = "   "
+
+    parsed = parse_snapshot_dict(raw)
+    assert getattr(parsed.in_transit_shipments[0], scope_field) == raw[
+        "in_transit_shipments"
+    ][0].get(scope_field)
+    assert getattr(parsed.in_transit_shipments[0], scope_field) != getattr(parsed, scope_field)
+
+    # 1) 空草稿仓储：停止 invalid_in_transit，无数量/金额，草稿数为 0
+    empty_service = _create_service()
+    empty_res = empty_service.simulate(
+        SimulateReplenishmentCommand(idempotency_key="REQ-R12A-EMPTY", snapshot=parsed)
+    )
+    assert empty_res.calculation.status == CalculationStatus.STOP
+    assert empty_res.calculation.stop_reason == StopReason.INVALID_IN_TRANSIT
+    assert empty_res.calculation.stop_message is not None
+    assert "待核实" in empty_res.calculation.stop_message
+    assert empty_res.calculation.effective_in_transit is None
+    assert empty_res.calculation.suggested_qty is None
+    assert empty_res.calculation.cargo_value_cny is None
+    assert empty_res.draft is None
+    assert empty_res.draft_created is False
+    assert empty_service.draft_count() == 0
+
+    # 2) 已存在草稿：新键与同键均不得新增或覆盖原草稿
+    service = _create_service()
+    first = service.simulate(
+        SimulateReplenishmentCommand(idempotency_key="REQ-R12A-EXIST", snapshot_id="white_tshirt_m")
+    )
+    assert first.draft is not None
+    original_draft = first.draft
+    for req_key in ("REQ-R12A-NEW", "REQ-R12A-EXIST"):
+        stop_res = service.simulate(
+            SimulateReplenishmentCommand(idempotency_key=req_key, snapshot=parsed)
+        )
+        assert stop_res.calculation.status == CalculationStatus.STOP
+        assert stop_res.calculation.stop_reason == StopReason.INVALID_IN_TRANSIT
+        assert stop_res.draft is None
+        assert stop_res.draft_created is False
+        assert service.draft_count() == 1
+        assert service.list_drafts()[0] == original_draft
+
+
+def test_r12a_cross_scope_mixed_sku_and_note_diff_via_service() -> None:
+    """01-R12a（B-03/B-04/B-21）：经 JSON 解析与应用服务，跨 SKU/店/仓同号及仅备注差异均按白色 20 件 / 240 件 / 4800 元通过。"""
+    raw = _load_white_snapshot_json_copy()
+    f01 = raw["in_transit_shipments"][0]
+    raw["in_transit_shipments"].extend(
+        [
+            {**copy.deepcopy(f01), "sku_key": "TEE-RD-S", "quantity": 99, "note": "其他商品"},
+            {**copy.deepcopy(f01), "store_id": "STORE-B", "quantity": 77, "note": "其他店铺"},
+            {**copy.deepcopy(f01), "warehouse_id": "WH-B", "quantity": 66, "note": "其他仓库"},
+            {**copy.deepcopy(f01), "note": "sync-note-diff"},
+        ]
+    )
+    service = _create_service()
+    res = service.simulate(
+        SimulateReplenishmentCommand(
+            idempotency_key="REQ-R12A-OK",
+            snapshot=parse_snapshot_dict(raw),
+        )
+    )
+    assert res.calculation.status == CalculationStatus.OK
+    assert res.calculation.effective_in_transit == 20
+    assert res.calculation.net_gap == Fraction(230)
+    assert res.calculation.suggested_cartons == 20
+    assert res.calculation.suggested_qty == 240
+    assert res.calculation.cargo_value_cny == Decimal("4800.00")
+    assert len(res.calculation.in_transit_evaluations) == 6
+    assert sum(1 for item in res.calculation.in_transit_evaluations if item.included) == 1
+    assert res.draft_created is True
+    assert service.draft_count() == 1
+
+
+@pytest.mark.parametrize("scope_field", ["sku_key", "store_id", "warehouse_id"])
+@pytest.mark.parametrize("bad_shipment_id", [None, "  ", False], ids=["none", "spaces", "bool_false"])
+def test_r12a1_service_excludes_out_of_scope_invalid_id_and_preserves_current_draft(
+    scope_field: str, bad_shipment_id
+) -> None:
+    """01-R12a-1：经 JSON 解析与应用服务，非当前范围非法编号不阻断白色试算（20/230/240/4800）。"""
+    raw = _load_white_snapshot_json_copy()
+    f01 = raw["in_transit_shipments"][0]
+    bad_other = {**copy.deepcopy(f01), scope_field: "OTHER", "shipment_id": bad_shipment_id}
+    raw["in_transit_shipments"] = [bad_other, *raw["in_transit_shipments"]]
+
+    service = _create_service()
+    res = service.simulate(
+        SimulateReplenishmentCommand(
+            idempotency_key="REQ-R12A1-OTHER-BAD",
+            snapshot=parse_snapshot_dict(raw),
+        )
+    )
+    assert res.calculation.status == CalculationStatus.OK
+    assert res.calculation.effective_in_transit == 20
+    assert res.calculation.net_gap == Fraction(230)
+    assert res.calculation.suggested_cartons == 20
+    assert res.calculation.suggested_qty == 240
+    assert res.calculation.cargo_value_cny == Decimal("4800.00")
+    assert len(res.calculation.in_transit_evaluations) == 3
+    assert res.calculation.in_transit_evaluations[0].included is False
+    assert res.calculation.in_transit_evaluations[0].effective_quantity == 0
+    assert res.draft_created is True
+    assert service.draft_count() == 1
+
+
+@pytest.mark.parametrize("bad_shipment_id", [None, "  ", False], ids=["none", "spaces", "bool_false"])
+def test_r12a1_service_current_scope_invalid_id_stops_without_modifying_draft(
+    bad_shipment_id,
+) -> None:
+    """01-R12a-1：当前范围非法编号经应用服务仍停止 invalid_in_transit，空草稿不建、已有草稿不改不覆盖。"""
+    raw = _load_white_snapshot_json_copy()
+    f01 = raw["in_transit_shipments"][0]
+    raw["in_transit_shipments"] = [
+        {**copy.deepcopy(f01), "shipment_id": bad_shipment_id},
+        *raw["in_transit_shipments"],
+    ]
+    parsed = parse_snapshot_dict(raw)
+
+    empty_service = _create_service()
+    empty_res = empty_service.simulate(
+        SimulateReplenishmentCommand(idempotency_key="REQ-R12A1-CURR-EMPTY", snapshot=parsed)
+    )
+    assert empty_res.calculation.status == CalculationStatus.STOP
+    assert empty_res.calculation.stop_reason == StopReason.INVALID_IN_TRANSIT
+    assert empty_res.draft is None
+    assert empty_service.draft_count() == 0
+
+    service = _create_service()
+    existing = service.simulate(
+        SimulateReplenishmentCommand(idempotency_key="REQ-R12A1-EXIST", snapshot_id="white_tshirt_m")
+    )
+    assert existing.draft is not None
+    original_draft = existing.draft
+    for key in ("REQ-R12A1-NEW", "REQ-R12A1-EXIST"):
+        stop_res = service.simulate(
+            SimulateReplenishmentCommand(idempotency_key=key, snapshot=parsed)
+        )
+        assert stop_res.calculation.status == CalculationStatus.STOP
+        assert stop_res.calculation.stop_reason == StopReason.INVALID_IN_TRANSIT
+        assert stop_res.draft is None
+        assert service.draft_count() == 1
+        assert service.list_drafts()[0] == original_draft
+
+
+@pytest.mark.parametrize(
+    "bad_available_date",
+    ["omit", None, "", "2026-02-30", "bad"],
+    ids=["av_omit", "av_null", "av_empty", "av_2026_02_30", "av_bad"],
+)
+def test_r12b_missing_or_invalid_available_date_from_json_hints_without_stopping(
+    bad_available_date,
+) -> None:
+    """01-R12b（Q4）：JSON 注入缺失或非法可售日（到达日有效）仅提示不停止，仍按预计到达日抵扣 20 件。"""
+    raw = _load_white_snapshot_json_copy()
+    raw["in_transit_shipments"][0]["estimated_arrival_date"] = "2026-09-20"
+    if bad_available_date == "omit":
+        raw["in_transit_shipments"][0].pop("available_date", None)
+    else:
+        raw["in_transit_shipments"][0]["available_date"] = bad_available_date
+
+    service = _create_service()
+    res = service.simulate(
+        SimulateReplenishmentCommand(
+            idempotency_key="REQ-R12B-AV-HINT",
+            snapshot=parse_snapshot_dict(raw),
+        )
+    )
+    assert res.calculation.status == CalculationStatus.OK
+    assert res.calculation.effective_in_transit == 20
+    assert res.calculation.suggested_qty == 240
+    assert res.calculation.cargo_value_cny == Decimal("4800.00")
+    assert "提示：预计可售日" in res.calculation.in_transit_evaluations[0].reason
+    assert "待核实" in res.calculation.in_transit_evaluations[0].reason
+    assert res.draft_created is True
+    assert service.draft_count() == 1
+
+
+@pytest.mark.parametrize("swap_order", [False, True], ids=["early_first", "late_first"])
+def test_r12b_same_tuple_eta_conflict_both_orders_preserves_draft(swap_order: bool) -> None:
+    """01-R12b：同四元组预计到达日冲突（正反顺序）仍停止 in_transit_conflict 且不改已有草稿。"""
+    raw = _load_white_snapshot_json_copy()
+    f01_a = {
+        **copy.deepcopy(raw["in_transit_shipments"][0]),
+        "estimated_arrival_date": "2026-09-20",
+        "available_date": "2026-09-20",
+    }
+    f01_b = {
+        **copy.deepcopy(f01_a),
+        "estimated_arrival_date": "2026-09-25",
+    }
+    raw["in_transit_shipments"] = [f01_b, f01_a] if swap_order else [f01_a, f01_b]
+    parsed = parse_snapshot_dict(raw)
+
+    service = _create_service()
+    existing = service.simulate(
+        SimulateReplenishmentCommand(idempotency_key="REQ-R12B-EXIST", snapshot_id="white_tshirt_m")
+    )
+    assert existing.draft is not None
+    original = existing.draft
+    stop_res = service.simulate(
+        SimulateReplenishmentCommand(idempotency_key="REQ-R12B-CONFLICT", snapshot=parsed)
+    )
+    assert stop_res.calculation.status == CalculationStatus.STOP
+    assert stop_res.calculation.stop_reason == StopReason.IN_TRANSIT_CONFLICT
+    assert stop_res.calculation.stop_message is not None
+    assert "预计到达日" in stop_res.calculation.stop_message
+    assert "待核实" in stop_res.calculation.stop_message
+    assert service.draft_count() == 1
+    assert service.list_drafts()[0] == original
+
+
+@pytest.mark.parametrize("bad_av", [None, "", "2026-02-30"], ids=["null", "empty", "invalid_date"])
+@pytest.mark.parametrize("bad_first", [False, True], ids=["valid_first", "bad_first"])
+def test_r12b1_service_duplicate_sync_abnormal_available_date_counts_20_and_hints(
+    bad_av, bad_first: bool
+) -> None:
+    """01-R12b-1：经 JSON 解析与应用服务，重复同步异常可售日（正反顺序）只计 20、240 件 / 4800 元并保留异常提示。"""
+    raw = _load_white_snapshot_json_copy()
+    x = copy.deepcopy(raw["in_transit_shipments"][0])
+    y = {**copy.deepcopy(x), "available_date": bad_av}
+    raw["in_transit_shipments"] = [y, x] if bad_first else [x, y]
+
+    service = _create_service()
+    res = service.simulate(
+        SimulateReplenishmentCommand(
+            idempotency_key="REQ-R12B1-DUP",
+            snapshot=parse_snapshot_dict(raw),
+        )
+    )
+    assert res.calculation.status == CalculationStatus.OK
+    assert res.calculation.effective_in_transit == 20
+    assert res.calculation.net_gap == Fraction(230)
+    assert res.calculation.suggested_qty == 240
+    assert res.calculation.cargo_value_cny == Decimal("4800.00")
+    assert any("提示：预计可售日" in item.reason for item in res.calculation.in_transit_evaluations)
+    assert res.draft_created is True
+    assert service.draft_count() == 1
 
 
 

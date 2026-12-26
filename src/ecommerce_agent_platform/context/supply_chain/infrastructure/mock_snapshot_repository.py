@@ -36,14 +36,14 @@ def _parse_optional_date(raw: str | None) -> date | None:
     return date.fromisoformat(str(raw).strip())
 
 
-def _parse_in_transit_available_date(raw: Any) -> Any:
-    """解析在途货件预计可售日（仅用于 in_transit_shipments[].available_date）。
+def _parse_optional_in_transit_date(raw: Any) -> Any:
+    """独立解析在途货件日期字段（用于 estimated_arrival_date 或 available_date，互不兜底）。
 
-    规则（FR-021）：
-    - None 或空字符串/纯空格 → 返回 None，交由领域层按缺少预计可售日停止；
+    规则（FR-021 / D-2026-1226-03）：
+    - None 或空字符串/纯空格 → 返回 None；
     - 合法 ISO 日期文本（YYYY-MM-DD）或 date 对象（不含 datetime）→ 返回 date；
     - 不存在日期（如 2026-02-30）、非日期文本或非法类型 → 不抛 ValueError、不猜测日期，
-      保留原始值交由领域层沿用缺日期停止机制（missing_key_date）受控停止。
+      保留原始值交由领域层按对应字段规则处理（到达日受控停止，可售日仅提示）。
     """
     if raw is None:
         return None
@@ -58,6 +58,11 @@ def _parse_in_transit_available_date(raw: Any) -> Any:
         except ValueError:
             return raw
     return raw
+
+
+def _parse_in_transit_available_date(raw: Any) -> Any:
+    """解析在途货件预计可售日（仅用于 in_transit_shipments[].available_date，不与到达日互填）。"""
+    return _parse_optional_in_transit_date(raw)
 
 
 _EXACT_INT_STR_RE = re.compile(r"^[+-]?\d+$")
@@ -209,6 +214,9 @@ def parse_snapshot_dict(item: dict[str, Any]) -> SkuReplenishmentSnapshot:
             store_id=s.get("store_id"),
             warehouse_id=s.get("warehouse_id"),
             note=str(s.get("note", "")),
+            estimated_arrival_date=_parse_optional_in_transit_date(
+                s.get("estimated_arrival_date")
+            ),
         )
         for s in shipments_raw
     )

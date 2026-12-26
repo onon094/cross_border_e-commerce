@@ -115,7 +115,11 @@ class InventorySnapshot:
 
 @dataclass(frozen=True)
 class InTransitShipment:
-    """在途货件记录（遵循 FR-021 按预计可售日判定，示例假定到货当天即可售）。"""
+    """在途货件记录（遵循 D-2026-1226-03：预计到达日与预计可售日独立保存，不互相兜底）。
+
+    estimated_arrival_date 置尾并默认 None，以保持既有位置参数不发生错位；
+    补货抵扣判断仅使用 estimated_arrival_date <= 目标到仓日，available_date 仅作展示提示。
+    """
 
     shipment_id: str | bool | dict[str, Any] | list[Any] | None
     sku_key: str
@@ -125,11 +129,12 @@ class InTransitShipment:
     store_id: str | None = None
     warehouse_id: str | None = None
     note: str = ""
+    estimated_arrival_date: date | str | int | bool | dict[str, Any] | list[Any] | None = None
 
 
 @dataclass(frozen=True)
 class InTransitEvaluationItem:
-    """单条在途货件的判定明细，用于向用户解释是否计入及排除原因。"""
+    """单条在途货件的判定明细，用于向用户解释是否计入及排除原因（独立保留双日期）。"""
 
     shipment_id: str
     sku_key: str
@@ -139,6 +144,7 @@ class InTransitEvaluationItem:
     included: bool
     effective_quantity: int
     reason: str
+    estimated_arrival_date: date | str | int | bool | dict[str, Any] | list[Any] | None = None
 
 
 @dataclass(frozen=True)

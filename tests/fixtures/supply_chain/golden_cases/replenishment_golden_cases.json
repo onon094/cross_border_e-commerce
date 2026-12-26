@@ -26,6 +26,7 @@
             "sku_key": "store-A_T恤_白_M",
             "quantity": 20,
             "status": "confirmed",
+            "estimated_arrival_date": "2026-09-20",
             "available_date": "2026-09-20",
             "store_id": "store-A",
             "warehouse_id": "US-FBA-01"
@@ -35,6 +36,7 @@
             "sku_key": "store-A_T恤_白_M",
             "quantity": 40,
             "status": "confirmed",
+            "estimated_arrival_date": "2026-10-10",
             "available_date": "2026-10-10",
             "store_id": "store-A",
             "warehouse_id": "US-FBA-01"

@@ -36,6 +36,29 @@ def _normalize_status(status: str) -> str:
     return status.strip().lower()
 
 
+def _display_shipment_id(raw_shipment_id: Any) -> str:
+    """仅用于排除明细与错误提示的安全展示，禁止猜补编号或将非法值变为有效编号。"""
+    if isinstance(raw_shipment_id, (bool, dict, list)):
+        return f"非法编号({type(raw_shipment_id).__name__}:{raw_shipment_id!r})"
+    if not isinstance(raw_shipment_id, str) or not raw_shipment_id.strip():
+        return "缺失/空白编号"
+    return raw_shipment_id.strip()
+
+
+def _is_valid_date(value: Any) -> bool:
+    """判断输入是否为严格合法的 date 对象（排除 datetime 及非法文本/假值）。"""
+    return isinstance(value, date) and not isinstance(value, datetime)
+
+
+def _available_date_hint(value: Any) -> str:
+    """仅生成预计可售日展示提示，绝不阻断或改变按预计到达日执行的抵扣判定。"""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return "；提示：预计可售日缺失（待核实），仅作展示，不影响按预计到达日判断"
+    if not _is_valid_date(value):
+        return f"；提示：预计可售日无效（待核实：{value!r}），仅作展示，不影响按预计到达日判断"
+    return f"（预计可售日 {value.isoformat()}，仅作展示）"
+
+
 def _is_finite_negative_number(value: Any) -> bool:
     """判断可售库存输入是否为有限负数（含负整数、负小数如 -0.5、负 Decimal 或负数字文本），排除布尔值。"""
     if isinstance(value, bool) or value is None:
@@ -114,21 +137,137 @@ def _evaluate_in_transit(
     snapshot: SkuReplenishmentSnapshot,
     target_arrival_date: date,
 ) -> tuple[int | None, tuple[InTransitEvaluationItem, ...], StopReason | None, str | None]:
-    """按 FR-021 评估在途货件并输出逐条判定明细。
+    """按 FR-021 及 D-2026-1226-04 评估在途货件并输出逐条判定明细。
 
     规则：
-    1. 按货件号去重：同号记录完全一致时仅计入一次，其余标记为重复排除；
-    2. 同号记录若商品、数量、状态、预计可售日或店仓归属存在冲突，停止并提示待核实，不冒猜；
-    3. 仅计入当前店仓、当前商品、已确认（confirmed）且预计可售日 <= 目标到仓日的货件；
-    4. 本商品已确认货件若缺少预计可售日，停止并提示待核实，不冒猜；
-    5. 若货件数量为负，停止并提示数据非法。
+    1. 先排除明确非当前 SKU 的货件，保留明细与排除原因（即使缺店仓或编号异常也不阻断当前商品）；
+    2. 当前 SKU 的货件若缺少或未填写有效店铺/仓库（含 null、空串、纯空格、非文本），
+       按既有 invalid_in_transit 受控停止，提示待核实、不冒猜，不从快照猜填默认值；
+    3. 排除非当前店铺、非当前仓库的货件，保留明细与排除原因（编号异常仅作安全展示，不阻断当前范围）；
+    4. 仅对当前范围内货件执行原货件号校验（拦截布尔/对象/数组/缺失/空白并去除首尾空格）；
+    5. 在当前范围（店、仓、货件号、SKU）内按四元组 (store_id, warehouse_id, shipment_id, sku_key)
+       执行去重与冲突检测（与记录顺序无关）：业务字段（数量、归一化状态、预计到达日）一致且不存在两个有效但不同的预计可售日时仅计一次，
+       备注差异不冲突，重复同步中缺失/非法可售日仅提示不触发冲突且不回填到达日；
+       数量、状态、到达日或两个有效可售日不同仍按 in_transit_conflict 停止并提示待核实；
+    6. 保留负数数量、未确认排除；按预计到达日（estimated_arrival_date）<= 目标到仓日判定，
+       已确认货件到达日缺失或非法时受控停止（禁止回退到可售日），可售日缺失或非法仅提示。
     """
     evaluations: list[InTransitEvaluationItem] = []
-    seen_by_id: dict[str, InTransitShipment] = {}
+    seen_by_key: dict[tuple[str, str, str, str], InTransitShipment] = {}
+    # 单独记录同四元组首个合法预计可售日，确保中间插入的缺失/非法可售日不会掩盖前后两个有效不同日期的冲突
+    seen_valid_available_date_by_key: dict[tuple[str, str, str, str], date] = {}
     effective_total = 0
+    snapshot_store_id = (
+        snapshot.store_id.strip() if isinstance(snapshot.store_id, str) else snapshot.store_id
+    )
+    snapshot_warehouse_id = (
+        snapshot.warehouse_id.strip()
+        if isinstance(snapshot.warehouse_id, str)
+        else snapshot.warehouse_id
+    )
 
     for shipment in snapshot.in_transit_shipments:
         raw_shipment_id = shipment.shipment_id
+        display_shipment_id = _display_shipment_id(raw_shipment_id)
+
+        # 第一步：先排除明确非当前 SKU 的货件，保留明细与排除原因
+        if shipment.sku_key != snapshot.sku_key:
+            evaluations.append(
+                InTransitEvaluationItem(
+                    shipment_id=display_shipment_id,
+                    sku_key=shipment.sku_key,
+                    quantity=shipment.quantity,
+                    status=shipment.status,
+                    available_date=shipment.available_date,
+                    included=False,
+                    effective_quantity=0,
+                    reason=f"非本商品货件（归属 SKU：{shipment.sku_key}），不计入有效在途。",
+                    estimated_arrival_date=shipment.estimated_arrival_date,
+                )
+            )
+            continue
+
+        # 第二步：当前 SKU 货件必须显式提供有效的店铺与仓库标识，禁止从快照猜填
+        raw_store_id = shipment.store_id
+        if not isinstance(raw_store_id, str) or not raw_store_id.strip():
+            reason_text = (
+                f"当前商品在途货件 {display_shipment_id} 缺少或未填写有效的店铺标识"
+                f"（当前为 {raw_store_id!r}），无法确认归属范围与执行四元组去重，"
+                "待核实，不冒猜，已停止试算。"
+            )
+            evaluations.append(
+                InTransitEvaluationItem(
+                    shipment_id=display_shipment_id,
+                    sku_key=shipment.sku_key,
+                    quantity=shipment.quantity,
+                    status=shipment.status,
+                    available_date=shipment.available_date,
+                    included=False,
+                    effective_quantity=0,
+                    reason=reason_text,
+                    estimated_arrival_date=shipment.estimated_arrival_date,
+                )
+            )
+            return None, tuple(evaluations), StopReason.INVALID_IN_TRANSIT, reason_text
+        shipment_store_id = raw_store_id.strip()
+
+        raw_warehouse_id = shipment.warehouse_id
+        if not isinstance(raw_warehouse_id, str) or not raw_warehouse_id.strip():
+            reason_text = (
+                f"当前商品在途货件 {display_shipment_id} 缺少或未填写有效的仓库标识"
+                f"（当前为 {raw_warehouse_id!r}），无法确认归属范围与执行四元组去重，"
+                "待核实，不冒猜，已停止试算。"
+            )
+            evaluations.append(
+                InTransitEvaluationItem(
+                    shipment_id=display_shipment_id,
+                    sku_key=shipment.sku_key,
+                    quantity=shipment.quantity,
+                    status=shipment.status,
+                    available_date=shipment.available_date,
+                    included=False,
+                    effective_quantity=0,
+                    reason=reason_text,
+                    estimated_arrival_date=shipment.estimated_arrival_date,
+                )
+            )
+            return None, tuple(evaluations), StopReason.INVALID_IN_TRANSIT, reason_text
+        shipment_warehouse_id = raw_warehouse_id.strip()
+
+        # 第三步：排除非当前店铺、非当前仓库的货件（先过滤范围，再做编号校验与四元组去重）
+        if shipment_store_id != snapshot_store_id:
+            evaluations.append(
+                InTransitEvaluationItem(
+                    shipment_id=display_shipment_id,
+                    sku_key=shipment.sku_key,
+                    quantity=shipment.quantity,
+                    status=shipment.status,
+                    available_date=shipment.available_date,
+                    included=False,
+                    effective_quantity=0,
+                    reason=f"非当前店铺货件（归属店铺：{shipment_store_id}），不计入有效在途。",
+                    estimated_arrival_date=shipment.estimated_arrival_date,
+                )
+            )
+            continue
+
+        if shipment_warehouse_id != snapshot_warehouse_id:
+            evaluations.append(
+                InTransitEvaluationItem(
+                    shipment_id=display_shipment_id,
+                    sku_key=shipment.sku_key,
+                    quantity=shipment.quantity,
+                    status=shipment.status,
+                    available_date=shipment.available_date,
+                    included=False,
+                    effective_quantity=0,
+                    reason=f"非当前仓库货件（归属仓库：{shipment_warehouse_id}），不计入有效在途。",
+                    estimated_arrival_date=shipment.estimated_arrival_date,
+                )
+            )
+            continue
+
+        # 第四步：仅对当前范围内的货件执行原货件号合法性校验（防止非法/缺失编号参与去重）
         if isinstance(raw_shipment_id, (bool, dict, list)):
             return (
                 None,
@@ -147,36 +286,53 @@ def _evaluate_in_transit(
         shipment_id = raw_shipment_id.strip()
 
         norm_status = _normalize_status(shipment.status)
+        dedup_key = (shipment_store_id, shipment_warehouse_id, shipment_id, shipment.sku_key)
+        curr_av_valid = _is_valid_date(shipment.available_date)
 
-        # 第一步：检查同号货件是否已出现（去重 vs 数据冲突）
-        if shipment_id in seen_by_id:
-            first = seen_by_id[shipment_id]
+        # 第五步：仅在当前范围内按四元组 (store_id, warehouse_id, shipment_id, sku_key) 去重与查冲突
+        if dedup_key in seen_by_key:
+            first = seen_by_key[dedup_key]
             first_status = _normalize_status(first.status)
+            existing_valid_av = seen_valid_available_date_by_key.get(dedup_key)
+            # 仅当两条记录均提供有效预计可售日且不相等时判为可售日冲突；缺失或非法可售日只提示不冲突
+            av_conflict = (
+                existing_valid_av is not None
+                and curr_av_valid
+                and existing_valid_av != shipment.available_date
+            )
+            # 备注（note）差异不构成业务冲突；两日期独立比对，互不兜底
             is_identical = (
-                first.sku_key == shipment.sku_key
-                and first.quantity == shipment.quantity
+                first.quantity == shipment.quantity
                 and first_status == norm_status
-                and first.available_date == shipment.available_date
-                and first.store_id == shipment.store_id
-                and first.warehouse_id == shipment.warehouse_id
+                and first.estimated_arrival_date == shipment.estimated_arrival_date
+                and not av_conflict
             )
             if not is_identical:
                 conflict_fields: list[str] = []
-                if first.sku_key != shipment.sku_key:
-                    conflict_fields.append(f"商品({first.sku_key} vs {shipment.sku_key})")
                 if first.quantity != shipment.quantity:
                     conflict_fields.append(f"数量({first.quantity} vs {shipment.quantity})")
                 if first_status != norm_status:
                     conflict_fields.append(f"状态({first.status} vs {shipment.status})")
-                if first.available_date != shipment.available_date:
-                    conflict_fields.append(
-                        f"预计可售日({first.available_date or '缺失'} vs {shipment.available_date or '缺失'})"
+                if first.estimated_arrival_date != shipment.estimated_arrival_date:
+                    first_eta_text = (
+                        first.estimated_arrival_date
+                        if first.estimated_arrival_date is not None
+                        else "缺失"
                     )
-                if first.store_id != shipment.store_id or first.warehouse_id != shipment.warehouse_id:
-                    conflict_fields.append("店铺/仓库归属不一致")
+                    curr_eta_text = (
+                        shipment.estimated_arrival_date
+                        if shipment.estimated_arrival_date is not None
+                        else "缺失"
+                    )
+                    conflict_fields.append(f"预计到达日({first_eta_text} vs {curr_eta_text})")
+                if av_conflict:
+                    conflict_fields.append(
+                        f"预计可售日({existing_valid_av} vs {shipment.available_date})"
+                    )
 
                 reason_text = (
-                    f"同号货件 {shipment_id} 存在数据冲突（{'、'.join(conflict_fields)}），"
+                    f"同范围同号货件 {shipment_id}（{shipment_store_id}/{shipment_warehouse_id}/{shipment.sku_key}）"
+                    f"存在数据冲突（{'、'.join(conflict_fields)}），"
                     "待核实，不冒猜，已停止试算。"
                 )
                 evaluations.append(
@@ -189,10 +345,15 @@ def _evaluate_in_transit(
                         included=False,
                         effective_quantity=0,
                         reason=reason_text,
+                        estimated_arrival_date=shipment.estimated_arrival_date,
                     )
                 )
                 return None, tuple(evaluations), StopReason.IN_TRANSIT_CONFLICT, reason_text
 
+            if curr_av_valid and existing_valid_av is None:
+                seen_valid_available_date_by_key[dedup_key] = shipment.available_date
+
+            dup_av_hint = "" if curr_av_valid else _available_date_hint(shipment.available_date)
             evaluations.append(
                 InTransitEvaluationItem(
                     shipment_id=shipment_id,
@@ -202,60 +363,20 @@ def _evaluate_in_transit(
                     available_date=shipment.available_date,
                     included=False,
                     effective_quantity=0,
-                    reason=f"货件号 {shipment_id} 重复记录，已按货件号去重，不重复计入。",
+                    reason=(
+                        f"货件 {shipment_id}（{shipment_store_id}/{shipment_warehouse_id}/{shipment.sku_key}）"
+                        f"重复记录，已按（店铺、仓库、货件号、SKU）四元组去重，不重复计入{dup_av_hint}。"
+                    ),
+                    estimated_arrival_date=shipment.estimated_arrival_date,
                 )
             )
             continue
 
-        seen_by_id[shipment_id] = shipment
+        seen_by_key[dedup_key] = shipment
+        if curr_av_valid:
+            seen_valid_available_date_by_key[dedup_key] = shipment.available_date
 
-        # 第二步：检查货件是否属于本商品及当前单店单仓范围
-        if shipment.sku_key != snapshot.sku_key:
-            evaluations.append(
-                InTransitEvaluationItem(
-                    shipment_id=shipment_id,
-                    sku_key=shipment.sku_key,
-                    quantity=shipment.quantity,
-                    status=shipment.status,
-                    available_date=shipment.available_date,
-                    included=False,
-                    effective_quantity=0,
-                    reason=f"非本商品货件（归属 SKU：{shipment.sku_key}），不计入有效在途。",
-                )
-            )
-            continue
-
-        if shipment.store_id is not None and shipment.store_id != snapshot.store_id:
-            evaluations.append(
-                InTransitEvaluationItem(
-                    shipment_id=shipment_id,
-                    sku_key=shipment.sku_key,
-                    quantity=shipment.quantity,
-                    status=shipment.status,
-                    available_date=shipment.available_date,
-                    included=False,
-                    effective_quantity=0,
-                    reason=f"非当前店铺货件（归属店铺：{shipment.store_id}），不计入有效在途。",
-                )
-            )
-            continue
-
-        if shipment.warehouse_id is not None and shipment.warehouse_id != snapshot.warehouse_id:
-            evaluations.append(
-                InTransitEvaluationItem(
-                    shipment_id=shipment_id,
-                    sku_key=shipment.sku_key,
-                    quantity=shipment.quantity,
-                    status=shipment.status,
-                    available_date=shipment.available_date,
-                    included=False,
-                    effective_quantity=0,
-                    reason=f"非当前仓库货件（归属仓库：{shipment.warehouse_id}），不计入有效在途。",
-                )
-            )
-            continue
-
-        # 第三步：检查在途数量合法性
+        # 第五步：检查在途数量合法性
         if shipment.quantity < 0:
             reason_text = f"在途货件 {shipment_id} 数量为负数（{shipment.quantity}），数据非法，已停止试算。"
             evaluations.append(
@@ -268,6 +389,7 @@ def _evaluate_in_transit(
                     included=False,
                     effective_quantity=0,
                     reason=reason_text,
+                    estimated_arrival_date=shipment.estimated_arrival_date,
                 )
             )
             return None, tuple(evaluations), StopReason.INVALID_IN_TRANSIT, reason_text
@@ -284,14 +406,16 @@ def _evaluate_in_transit(
                     included=False,
                     effective_quantity=0,
                     reason=f"货件状态为「{shipment.status}」（未确认），不计入有效在途。",
+                    estimated_arrival_date=shipment.estimated_arrival_date,
                 )
             )
             continue
 
-        # 第五步：已确认货件必须有合法的预计可售日，否则待核实并停止，不冒猜
-        if shipment.available_date is None:
+        # 第六步：已确认货件必须有合法的预计到达日，否则待核实并停止，禁止回退至预计可售日
+        eta = shipment.estimated_arrival_date
+        if eta is None:
             reason_text = (
-                f"已确认在途货件 {shipment_id} 缺少预计可售日，无法判断是否不晚于目标到仓日"
+                f"已确认在途货件 {shipment_id} 缺少预计到达日，无法判断是否不晚于目标到仓日"
                 f"（{target_arrival_date.isoformat()}），待核实，不冒猜，已停止试算。"
             )
             evaluations.append(
@@ -304,15 +428,14 @@ def _evaluate_in_transit(
                     included=False,
                     effective_quantity=0,
                     reason=reason_text,
+                    estimated_arrival_date=eta,
                 )
             )
             return None, tuple(evaluations), StopReason.MISSING_KEY_DATE, reason_text
 
-        if not isinstance(shipment.available_date, date) or isinstance(
-            shipment.available_date, datetime
-        ):
+        if not isinstance(eta, date) or isinstance(eta, datetime):
             reason_text = (
-                f"已确认在途货件 {shipment_id} 的预计可售日无效（当前输入：{shipment.available_date!r}），"
+                f"已确认在途货件 {shipment_id} 的预计到达日无效（当前输入：{eta!r}），"
                 f"无法判断是否不晚于目标到仓日（{target_arrival_date.isoformat()}），"
                 "日期待核实，不冒猜，已停止试算。"
             )
@@ -326,17 +449,17 @@ def _evaluate_in_transit(
                     included=False,
                     effective_quantity=0,
                     reason=reason_text,
+                    estimated_arrival_date=eta,
                 )
             )
             return None, tuple(evaluations), StopReason.MISSING_KEY_DATE, reason_text
 
-        # 第六步：按 FR-021 比较预计可售日与目标到仓日（不晚于即计入）
-        if shipment.available_date <= target_arrival_date:
+        # 第七步：按 D-2026-1226-03 比较预计到达日与目标到仓日（不晚于即计入），可售日仅作展示提示
+        av_hint = _available_date_hint(shipment.available_date)
+        if eta <= target_arrival_date:
             effective_total += shipment.quantity
             timing_note = (
-                "恰好等于目标到仓日"
-                if shipment.available_date == target_arrival_date
-                else "早于目标到仓日"
+                "恰好等于目标到仓日" if eta == target_arrival_date else "早于目标到仓日"
             )
             evaluations.append(
                 InTransitEvaluationItem(
@@ -348,9 +471,10 @@ def _evaluate_in_transit(
                     included=True,
                     effective_quantity=shipment.quantity,
                     reason=(
-                        f"已确认且预计可售日（{shipment.available_date.isoformat()}）{timing_note}"
-                        f"（{target_arrival_date.isoformat()}），计入有效在途 {shipment.quantity} 件。"
+                        f"已确认且预计到达日（{eta.isoformat()}）{timing_note}"
+                        f"（{target_arrival_date.isoformat()}），计入有效在途 {shipment.quantity} 件{av_hint}。"
                     ),
+                    estimated_arrival_date=eta,
                 )
             )
         else:
@@ -364,9 +488,10 @@ def _evaluate_in_transit(
                     included=False,
                     effective_quantity=0,
                     reason=(
-                        f"预计可售日（{shipment.available_date.isoformat()}）晚于目标到仓日"
-                        f"（{target_arrival_date.isoformat()}），排除，不计入有效在途。"
+                        f"预计到达日（{eta.isoformat()}）晚于目标到仓日"
+                        f"（{target_arrival_date.isoformat()}），排除，不计入有效在途{av_hint}。"
                     ),
+                    estimated_arrival_date=eta,
                 )
             )
 
@@ -379,7 +504,7 @@ def calculate_replenishment(snapshot: SkuReplenishmentSnapshot) -> Replenishment
     计算顺序：
     1. 计算前停止条件校验（关键观察日、销量缺失/非法、负库存、箱规非正、参数非法）；
     2. 计算目标到仓日、近 30 天日均销量、目标库存（精确分数，不提前取整）；
-    3. 核验并统计有效在途（去重、同号冲突拦截、缺可售日拦截、已确认且 <= 目标到仓日）；
+    3. 核验并统计有效在途（先过滤非本商品与跨店仓范围，缺店仓受控停止，再按四元组去重/查冲突，按预计到达日 <= 目标到仓日判断，缺/非法到达日拦截，可售日仅提示）；
     4. 计算净缺口（只扣可售库存与有效在途，不重复扣预留/不可用量）；
     5. 缺口为 0 直接返回 0；否则取 max(净缺口, MOQ) 并按箱规向上取整；
     6. 计算人民币货值并校验预算上限，超预算按 FR-020 停止且不自动减量。

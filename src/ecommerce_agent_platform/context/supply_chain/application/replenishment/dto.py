@@ -5,6 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 
+from ecommerce_agent_platform.context.supply_chain.domain.replenishment.approval_routing import (
+    ApprovalRoute,
+)
 from ecommerce_agent_platform.context.supply_chain.domain.replenishment.models import (
     ReplenishmentCalculation,
     ReplenishmentDraft,
@@ -40,4 +43,5 @@ class ReplenishmentSimulationResult:
     is_idempotent_replay: bool
     draft_count: int
     existing_conflict_draft: ReplenishmentDraft | None = None
+    approval_route: ApprovalRoute | None = None
     simulation_notice: str = "模拟试算，未下单（本轮仅本地试算，草稿仅存当前进程/会话内存，禁止对外写入）"

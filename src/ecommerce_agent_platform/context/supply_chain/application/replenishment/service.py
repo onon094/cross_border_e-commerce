@@ -10,10 +10,15 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timezone
+from decimal import Decimal
 
 from ecommerce_agent_platform.context.supply_chain.application.replenishment.dto import (
     ReplenishmentSimulationResult,
     SimulateReplenishmentCommand,
+)
+from ecommerce_agent_platform.context.supply_chain.domain.replenishment.approval_routing import (
+    ApprovalRoute,
+    determine_approval_route,
 )
 from ecommerce_agent_platform.context.supply_chain.domain.replenishment.calculator import (
     calculate_replenishment,
@@ -169,7 +174,23 @@ class ReplenishmentSimulationService:
             draft_created=True,
             is_idempotent_replay=False,
             draft_count=self._draft_repository.count(),
+            approval_route=self._compute_approval_route(final_calc),
         )
+
+    def _compute_approval_route(
+        self,
+        calculation: ReplenishmentCalculation,
+    ) -> ApprovalRoute | None:
+        """仅在试算成功、建议数量 > 0 且整箱后人民币货值 > 0 时调用 02-A 审批路由函数。"""
+        if (
+            calculation.status != CalculationStatus.OK
+            or calculation.suggested_qty is None
+            or calculation.suggested_qty <= 0
+            or calculation.cargo_value_cny is None
+            or calculation.cargo_value_cny <= Decimal("0")
+        ):
+            return None
+        return determine_approval_route(calculation.cargo_value_cny)
 
     def _resolve_existing_draft(
         self,
@@ -199,6 +220,7 @@ class ReplenishmentSimulationService:
                 draft_created=False,
                 is_idempotent_replay=True,
                 draft_count=self._draft_repository.count(),
+                approval_route=self._compute_approval_route(replayed_calc),
             )
 
         # 同请求标识但数量/商品/货值冲突：按 FR-020 与 FR-022 拦截停止
