@@ -1,0 +1,63 @@
+"""三期在线选品单元测试：UK→GB、非 US 在线不支持、mode 语义（离线 fake）。"""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+
+from ecommerce_agent_platform.context.product_research import collect_sources
+from ecommerce_agent_platform.context.product_research.providers import (
+    AmazonSearchCrawler, online_marketplace_supported, trends_geo, trends_hl,
+)
+
+
+def test_trends_uk_maps_to_gb():
+    assert trends_geo("UK") == "GB"
+    assert trends_geo("uk") == "GB"
+    assert trends_geo("GB") == "GB"
+    assert trends_hl("UK") == "en-GB"
+    assert trends_geo("US") == "" and trends_hl("US") == "en-US"
+    assert trends_geo("DE") == "DE"
+
+
+def test_amazon_online_non_us_unsupported_explicit():
+    for mp in ("UK", "DE", "JP", "CA", "AU"):
+        crawler = AmazonSearchCrawler(timeout=1)
+        assert crawler.search("pet water fountain", marketplace=mp) == []
+        assert "仅支持美国站" in crawler.last_error
+        assert "未按 USD 解析" in crawler.last_error
+        assert online_marketplace_supported(mp) is False
+    assert online_marketplace_supported("US") is True
+
+
+class _FailAmazon:
+    last_error = "Amazon HTTP 503，已停止该源"
+    def search(self, keyword, marketplace="US", limit=10):
+        return []
+
+
+class _FailTrends:
+    last_error = "Google Trends HTTP 429（可能限流），已停止该源"
+    def fetch(self, keyword, marketplace="US", timeframe="12m"):
+        return None
+
+
+def test_mode_online_failure_never_auto_switches_mock():
+    # 即使命中演示词，在线失败也不填演示模拟数据
+    r = collect_sources("pet water fountain", marketplace="US", mode="online",
+                        amazon_crawler=_FailAmazon(), trends_provider=_FailTrends())
+    assert r["mode"] == "online" and r["contains_simulated"] is False
+    assert r["candidates"] == [] and r["trend"].points == []
+    assert all(s.mode == "失败" and not s.simulated for s in r["statuses"])
+    assert all("不自动切换模拟" in (s.failure_reason or "") for s in r["statuses"])
+
+
+def test_mode_mock_is_user_selected_demo():
+    r = collect_sources("pet water fountain", marketplace="US", mode="mock")
+    assert r["mode"] == "mock" and r["contains_simulated"] is True
+    assert r["candidates"] and r["trend"].points
+    assert all("用户主动选择模拟模式" in (s.failure_reason or "") for s in r["statuses"])
+
+
+def test_mode_invalid_rejected():
+    import pytest
+    with pytest.raises(ValueError):
+        collect_sources("pet water fountain", mode="auto")

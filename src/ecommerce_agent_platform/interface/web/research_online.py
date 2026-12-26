@@ -1,0 +1,187 @@
+"""三期在线选品处理函数（Muse 线，feat/online-product-research）。
+
+SWE 集成说明（公共文件由 SWE 统一维护，本模块不改 server.py/services.py）：
+- 建议新增路由：POST /api/product-research/online
+  请求体 JSON：{"keyword": "pet water fountain", "marketplace": "US",
+    "mode": "online",                       // online / mock，用户主动选择
+    "sale_price": "30.00", "target_profit": "6.00", "fees_total": "15.00",
+    "actual_quote": "8.00",                 // 金额均为十进制字符串，可缺省
+    "dimension_scores": {"市场需求": "80", "趋势": "70", "竞争": "65",
+                         "利润": "75", "供应链": "70"}}   // 可缺省
+  除 keyword 外均可选；缺失不填演示默认值，利润/评分标待核实。
+  路由处理直接调用 handle_online_research(body) 并以 JSON 返回其结果。
+- services.py 现有选品调用写死 online=False（约第 173 行）：请改为把前端
+  mode 开关透传到本函数（mode="online" 走真实采集，mode="mock" 为用户主动
+  选择的离线模拟），不要在服务层写死模式，也不要失败自动切 mock。
+- 前端开关：数据模式单选「在线采集 / 模拟演示（用户主动）」，默认在线；
+  在线失败时展示 meta.warnings 的失败原因并提示可手动切换模拟，
+  禁止前端静默改用模拟结果冒充在线结果。
+- 返回统一契约：{"status": ok/pending_verification/stop/error,
+  "data": {...} | None,
+  "meta": {"mode": "online"/"mock", "source": str, "updated_at": ISO8601,
+           "completeness": complete/partial/missing, "warnings": [str]}}。
+  在线采集失败：status=error、不填模拟数据、data.recommendation=待核实，
+  不继续给出经营建议。Amazon 在线本轮仅支持 US 站，其他站点 status=stop
+  明确提示不支持。密钥不经本模块，采集不使用代理凭据。
+"""
+from __future__ import annotations
+
+from decimal import Decimal, InvalidOperation
+
+from ecommerce_agent_platform.context.product_research import (
+    Money, ResearchInput, run_research,
+)
+from ecommerce_agent_platform.context.product_research.models import now_iso
+from ecommerce_agent_platform.context.product_research.money import format_percent
+from ecommerce_agent_platform.context.product_research.providers import (
+    online_marketplace_supported,
+)
+
+_ONLINE_MISSING_WARNINGS = [
+    "评论正文数据缺失（在线搜索结果不含评论正文），好评原因/差评痛点待核实，不编造",
+    "1688/Alibaba 供应商数据缺失，供应商报价/MOQ/交期待核实，不使用演示供应商",
+]
+
+
+def _envelope(status: str, data, mode: str, source: str,
+              completeness: str, warnings: list) -> dict:
+    return {
+        "status": status,
+        "data": data,
+        "meta": {
+            "mode": mode,
+            "source": source,
+            "updated_at": now_iso(),
+            "completeness": completeness,
+            "warnings": list(warnings),
+        },
+    }
+
+
+def _parse_money(value, label: str, warnings: list) -> Money | None:
+    """十进制字符串/int → Money(USD)；缺失→None；非法/float→None+警告（不按 0）。"""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, bool) or isinstance(value, float):
+        warnings.append(f"{label}须为十进制字符串（禁用 float），收到 {type(value).__name__}，按缺失待核实，不按 0 计算")
+        return None
+    try:
+        return Money.from_string(str(value).strip(), "USD")
+    except Exception:
+        warnings.append(f"{label}金额格式无效：{value!r}，按缺失待核实，不按 0 计算")
+        return None
+
+
+def _parse_scores(value, warnings: list) -> dict | None:
+    if not isinstance(value, dict) or not value:
+        return None
+    out = {}
+    for k, v in value.items():
+        if isinstance(v, bool) or isinstance(v, float):
+            warnings.append(f"评分[{k}]须为十进制字符串（禁用 float），按缺失待核实")
+            return None
+        try:
+            out[str(k)] = Decimal(str(v).strip())
+        except (InvalidOperation, ValueError):
+            warnings.append(f"评分[{k}]格式无效：{v!r}，按缺失待核实")
+            return None
+    return out
+
+
+def handle_online_research(payload: dict | None, amazon_crawler=None,
+                           trends_provider=None) -> dict:
+    """在线选品入口（mode 缺省 online；payload.mode="mock" 为用户主动模拟）。"""
+    payload = payload or {}
+    mode = str(payload.get("mode") or "online").strip().lower()
+    if mode not in ("online", "mock"):
+        return _envelope("error", None, mode, "product_research",
+                         "missing", [f"mode 须为 online/mock，收到 {mode!r}"])
+    keyword = str(payload.get("keyword") or "").strip()
+    if not keyword:
+        return _envelope("error", None, mode, "product_research", "missing",
+                         ["keyword 缺失：在线选品必须显式提供关键词，不默认演示词 pet water fountain"])
+    marketplace = str(payload.get("marketplace") or "US").strip().upper()
+    if mode == "online" and not online_marketplace_supported(marketplace):
+        return _envelope(
+            "stop", None, mode, "online:amazon+google_trends", "missing",
+            [f"Amazon 在线采集本轮仅支持美国站（US）演示，站点「{marketplace}」不支持，"
+             "未按 USD 解析其他站点价格；请切换 US 站在线，或由用户主动选择模拟模式"])
+
+    warnings: list[str] = []
+    sale = _parse_money(payload.get("sale_price"), "售价", warnings)
+    target = _parse_money(payload.get("target_profit"), "目标利润", warnings)
+    fees_total = _parse_money(payload.get("fees_total"), "非采购费用合计", warnings)
+    quote = _parse_money(payload.get("actual_quote"), "实际报价", warnings)
+    scores = _parse_scores(payload.get("dimension_scores"), warnings)
+
+    inp = ResearchInput(
+        keyword=keyword, marketplace=marketplace, currency="USD", mode=mode,
+        sale_price=sale, target_profit=target,
+        # 恒传费用（含 None）：缺失/非法由 profit 阻断待核实，绝不按 0 兜底
+        fees={"其他费用": fees_total},
+        actual_quote=quote, dimension_scores=scores,
+    )
+    # 在线不加载演示 extras；模拟由 pipeline 按演示样例匹配决定
+    result = run_research(inp, amazon_crawler=amazon_crawler,
+                          trends_provider=trends_provider,
+                          extras={} if mode == "online" else None)
+
+    source_failures = [s.failure_reason for s in result.statuses
+                       if s.status == "error" and s.failure_reason]
+    warnings.extend(source_failures)
+    if mode == "online":
+        warnings.extend(_ONLINE_MISSING_WARNINGS)
+    warnings.extend(result.missing_all)
+
+    profit, score = result.profit, result.score
+    data = {
+        "keyword": result.keyword,
+        "marketplace": result.marketplace,
+        "overall_label": result.overall_label,
+        "contains_simulated": result.contains_simulated,
+        "sources": [{"source": s.source, "mode": s.mode, "status": s.status,
+                     "collected_at": s.collected_at,
+                     "failure_reason": s.failure_reason,
+                     "simulated": s.simulated} for s in result.statuses],
+        "candidates": [c.to_dict() for c in result.candidates],
+        "trend": result.trend.to_dict(),
+        "steps": [{"index": s.index, "name": s.name, "status": s.status,
+                   "summary": s.summary, "missing": list(s.missing)}
+                  for s in result.steps],
+        "profit": {
+            "status": profit.status,
+            "max_purchase_price": profit.max_purchase_price.display()
+            if profit.max_purchase_price else None,
+            "net_profit": profit.net_profit.display() if profit.net_profit else None,
+            "profit_margin": format_percent(profit.profit_margin)
+            if profit.profit_margin is not None else None,
+            "missing": list(profit.missing),
+        },
+        "score": {
+            "status": score.status,
+            "total": str(score.total) if score.total is not None else None,
+            "grade": score.grade,
+        },
+        "recommendation": result.recommendation,
+        "missing": list(result.missing_all),
+    }
+
+    source = ("online:amazon+google_trends" if mode == "online"
+              else "mock:product_research_demo")
+    if mode == "online" and source_failures:
+        # 在线失败：报错、不填模拟、不给经营建议；单源失败保留另一源真实数据
+        completeness = ("missing" if len(source_failures) == 2 else "partial")
+        return _envelope("error", data, mode, source, completeness, warnings)
+    if mode == "mock" and not result.contains_simulated:
+        return _envelope("pending_verification", data, mode, source,
+                         "missing", warnings)
+    if profit.status != "ok" or score.status != "ok" \
+            or result.recommendation == "待核实":
+        return _envelope("pending_verification", data, mode, source,
+                         "partial", warnings)
+    completeness = "partial" if warnings else "complete"
+    return _envelope("ok", data, mode, source, completeness, warnings)
+
+
+# 语义别名：SWE 路由也可按模式分发到同一处理函数
+handle_product_research = handle_online_research

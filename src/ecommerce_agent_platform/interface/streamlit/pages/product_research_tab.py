@@ -2,7 +2,7 @@
 独立启动：
   PYTHONPATH=src python -m streamlit run src/ecommerce_agent_platform/interface/streamlit/pages/product_research_tab.py --server.port 8502
 也可由主应用挂载 render()。会话键统一 pr_ 前缀。不创建根 pages/。
-页面默认离线（模拟）模式，可一键切换在线；任一模拟来源整份标「含模拟」。
+三期口径：在线采集失败只显示错误、不填模拟数据；模拟仅用户主动选择，整份标「含模拟」。
 """
 from __future__ import annotations
 import sys
@@ -64,8 +64,8 @@ def render() -> None:
         st.header("调研输入")
         keyword = st.text_input("关键词", value="pet water fountain", key="pr_keyword")
         marketplace = st.selectbox("站点", ["US", "UK", "DE", "JP", "CA", "AU"], key="pr_marketplace")
-        online = st.toggle("在线采集（关=离线模拟，默认）", value=False, key="pr_online")
-        st.caption("在线时每源独立超时/异常隔离；验证码/限流/空结果切该源模拟并标注原因，不绕过限制。")
+        online = st.toggle("在线采集（关=用户主动离线模拟）", value=False, key="pr_online")
+        st.caption("在线时每源独立超时/异常隔离；失败只显示错误原因、不填模拟数据、不给经营建议，模拟须用户主动关闭在线开关选择；不绕过验证码/限流。Amazon 在线本轮仅支持 US 站。")
         sale = _money_input(st, "售价 USD", "pr_sale_price", "30.00")
         target = _money_input(st, "目标利润 USD", "pr_target_profit", "6.00")
         fees_total = _money_input(st, "非采购费用合计 USD（佣金/FBA/头程/广告/退货等）", "pr_fees_total", "15.00")
@@ -80,7 +80,8 @@ def render() -> None:
     if run or "pr_result" not in st.session_state:
         inp = ResearchInput(
             keyword=(keyword or "").strip(), marketplace=marketplace,
-            currency="USD", online=bool(online), sale_price=sale, target_profit=target,
+            currency="USD", mode="online" if online else "mock",
+            sale_price=sale, target_profit=target,
             # PR-01：恒传费用（含 None 缺失/非法），由 profit 阻断待核实，绝不按 0 兜底；明确填 0 合法
             fees={"其他费用": fees_total},
             actual_quote=quote,
@@ -89,8 +90,11 @@ def render() -> None:
         st.session_state["pr_result"] = run_research(inp)
     result = st.session_state["pr_result"]
 
-    if result.contains_simulated:
-        st.warning("含模拟：本结果包含模拟来源，绝不把模拟数据当真实数据。")
+    if any(s.status == "error" for s in result.statuses):
+        st.error("在线采集失败：已显示失败原因，未填入模拟数据、不给出经营建议。"
+                 "如需离线演示，请主动关闭在线开关选择模拟模式。")
+    elif result.contains_simulated:
+        st.warning("含模拟：本结果包含模拟来源（用户主动选择模拟模式），绝不把模拟数据当真实数据。")
     elif any(s.mode == "未命中" for s in result.statuses):
         st.error("未命中演示样例：当前关键词/站点无对应模拟数据，已禁止串用其他商品数据，"
                  "相关步骤标待核实。请切回演示商品 pet water fountain（US 站）查看完整演示，"

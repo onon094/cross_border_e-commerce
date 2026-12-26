@@ -26,6 +26,7 @@ class ResearchInput:
     marketplace: str = "US"
     currency: str = "USD"
     online: bool = False
+    mode: str | None = None  # 三期：online/mock；None 时由 online 兼容映射
     store_id: str = "store-A"
     as_of: str = "2026-12-26"
     sale_price: Money | None = None          # 缺省取主竞品价；演示验收可显式给 30 USD
@@ -64,6 +65,7 @@ class ResearchResult:
     missing_all: list
     recommendation: str
     generated_at: str
+    mode: str = "mock"  # online / mock（三期数据模式）
 
 
 def _median_dec(values: list[Decimal]) -> Decimal | None:
@@ -77,14 +79,20 @@ def _median_dec(values: list[Decimal]) -> Decimal | None:
 def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
                  extras: dict | None = None) -> ResearchResult:
     validate_date(inp.as_of)
-    collected = collect_sources(inp.keyword, inp.marketplace, online=inp.online,
+    mode = inp.mode or ("online" if inp.online else "mock")
+    if mode not in ("online", "mock"):
+        raise ValueError(f"mode 须为 online/mock，收到 {mode!r}")
+    collected = collect_sources(inp.keyword, inp.marketplace, mode=mode,
                                 amazon_crawler=amazon_crawler, trends_provider=trends_provider,
                                 amazon_timeout=inp.amazon_timeout, trends_timeout=inp.trends_timeout)
     candidates: list[Candidate] = collected["candidates"]
     trend: TrendSeries = collected["trend"]
-    # PR-02：extras 演示夹具仅命中演示样例才加载，未命中不串用；显式传入尊重调用方
+    # PR-02/三期：extras 演示夹具仅用户主动模拟且命中演示样例才加载；
+    # 在线模式不加载演示 extras（评论/供应商缺失标待核实）；显式传入尊重调用方
     if extras is None:
-        extras = load_mock_extras() if matches_demo_sample(inp.keyword, inp.marketplace) else {}
+        extras = (load_mock_extras()
+                  if mode == "mock" and matches_demo_sample(inp.keyword, inp.marketplace)
+                  else {})
     extras_simulated = bool(extras.get("simulated", True)) if extras else False
     contains_simulated = collected["contains_simulated"] or extras_simulated
     if contains_simulated:
@@ -128,7 +136,7 @@ def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
     m2, trend_status, eliminated = [], "ok", False
     if not trend.points:
         trend_status = "pending_verification"
-        m2.append("趋势数据缺失/未命中演示样例，趋势待核实，不串用其他商品趋势")
+        m2.append("趋势数据缺失（在线采集失败或未命中演示样例），趋势待核实，不填模拟/不串用其他商品趋势")
     if direction == "下行" and not (trend.yoy_evidence and trend.seasonality_evidence):
         trend_status = "pending_verification"
         m2.append("趋势下行但同比/季节性证据不足，标待核实，不自动淘汰，继续九步演示")
@@ -195,7 +203,9 @@ def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
 
     # 7 利润测算
     sale = inp.sale_price
-    if sale is None and top and top[0].price:
+    # 三期：在线模式售价缺失不悄悄用演示/竞品默认值，利润标待核实；
+    # 模拟模式保留取主竞品价的演示便利
+    if sale is None and mode == "mock" and top and top[0].price:
         sale = top[0].price
     profit = calculate_profit(sale, inp.target_profit, inp.fees, inp.actual_quote, inp.fx_rate)
     m7 = list(profit.missing)
@@ -231,16 +241,24 @@ def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
         {"suppliers": suppliers or None, "capital_note": capital_note,
          "note": "供应商只是线索未审核"}, m8))
 
-    # 9 综合评分（PR-01：利润未核实则建议强制待核实，不输出依赖利润的确定建议）
+    # 9 综合评分（多重守卫：任一触发则建议强制待核实，不输出确定建议）
+    # PR-01 利润未核实 / 三期在线采集失败 / 无市场证据（无候选且无趋势）
     score = score_dimensions(inp.dimension_scores)
     recommendation = score.recommendation
     step9_status, step9_missing = score.status, list(score.missing)
-    profit_gate_note = None
+    gate_notes = []
     if profit.status != "ok":
+        gate_notes.append("利润待核实（费用等缺失/非法），选品建议待核实，不输出依赖利润的确定建议")
+    if mode == "online" and any(st.status == "error" for st in collected["statuses"]):
+        gate_notes.append("在线采集失败，不继续给出经营建议，选品建议待核实（不填模拟数据）")
+    if not candidates and not trend.points:
+        gate_notes.append("无市场证据（无竞品候选且无趋势数据），选品建议待核实，"
+                          "不得按默认评分给出谨慎/推荐等确定建议")
+    profit_gate_note = "；".join(gate_notes) or None
+    if gate_notes:
         recommendation = "待核实"
         step9_status = "pending_verification"
-        profit_gate_note = "利润待核实（费用等缺失/非法），选品建议待核实，不输出依赖利润的确定建议"
-        step9_missing.append(profit_gate_note)
+        step9_missing.extend(gate_notes)
     steps.append(StepResult(9, STEP_NAMES[8], step9_status,
         ((f"总分 {score.total}（市场需求30/趋势15/竞争25/利润20/供应链10），等级 {score.grade}，"
           f"建议：{recommendation}；评分是筛选起点")
@@ -257,7 +275,7 @@ def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
             missing_all.append(f"第{s.index}步{ s.name}：{m}")
     return ResearchResult(inp.keyword, inp.marketplace, inp.as_of, overall, contains_simulated,
                           collected["statuses"], candidates, trend, steps, profit, score,
-                          missing_all, recommendation, now_iso())
+                          missing_all, recommendation, now_iso(), mode=mode)
 
 
 def export_markdown(result: ResearchResult) -> str:
@@ -287,5 +305,5 @@ def export_markdown(result: ResearchResult) -> str:
     lines += [f"- {m}" for m in result.missing_all] or ["- 无"]
     lines += ["", f"## 选品建议：{result.recommendation}", "",
               "评分是筛选起点；样本非完整市场容量；Trends 指数非销量；供应商只是线索未审核。",
-              "全程模拟演示，不下真单。"]
+              "全程不下真单；模拟数据仅用户主动选择模拟模式时使用并明确标注。"]
     return "\n".join(lines) + "\n"
