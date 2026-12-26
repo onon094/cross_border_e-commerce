@@ -318,7 +318,7 @@ def render() -> None:
             for row in result.deduction_scope
         ],
         hide_index=True,
-        use_container_width=True,
+        width="stretch",
     )
 
     left, right = st.columns((1.3, 1))
@@ -334,7 +334,7 @@ def render() -> None:
             {"项目": "履约费", "金额": format_amount(bridge.fulfillment_fee, missing_label="待核实")},
             {"项目": "广告费", "金额": format_amount(bridge.ad_fee, missing_label="待核实")},
         ]
-        st.dataframe(composition, hide_index=True, use_container_width=True)
+        st.dataframe(composition, hide_index=True, width="stretch")
         chart_rows = []
         for label, amount in (
             ("商品成本", bridge.cogs),
@@ -362,7 +362,7 @@ def render() -> None:
             for row in result.sku_rows
         ],
         hide_index=True,
-        use_container_width=True,
+        width="stretch",
     )
     classroom = classroom_sample_bridge()
     two_sku = aggregate_sku_profits(classroom_two_sku_rows())
@@ -396,7 +396,7 @@ def render() -> None:
                 "下一步建议": item.next_action,
             }
         )
-    st.dataframe(diff_rows, hide_index=True, use_container_width=True)
+    st.dataframe(diff_rows, hide_index=True, width="stretch")
     st.download_button(
         "导出差异 CSV",
         data=_csv_bytes(result.diffs),
@@ -442,7 +442,7 @@ def render() -> None:
             st.success("该匹配键金额一致。")
 
     st.subheader("原币明细（换算阻断时仍可查看）")
-    st.dataframe(list(result.original_currency_rows), hide_index=True, use_container_width=True)
+    st.dataframe(list(result.original_currency_rows), hide_index=True, width="stretch")
     if result.fx_results:
         st.dataframe(
             [
@@ -461,7 +461,7 @@ def render() -> None:
                 for item in result.fx_results
             ],
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
         )
 
     st.subheader("退款成本回转")
@@ -480,7 +480,7 @@ def render() -> None:
                 for item in result.reversals
             ],
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
         )
     else:
         st.caption("当前筛选下没有退款记录。")
@@ -518,7 +518,7 @@ def render() -> None:
             for item in result.sensitivity
         ],
         hide_index=True,
-        use_container_width=True,
+        width="stretch",
     )
 
     st.subheader("证据化说明")

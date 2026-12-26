@@ -20,6 +20,30 @@ from ecommerce_agent_platform.context.product_research import (  # noqa: E402
 from ecommerce_agent_platform.context.product_research.money import format_percent  # noqa: E402
 
 
+def _display_text(value) -> str:
+    """竞品表展示列统一为字符串，避免 Arrow 混类型自动修复告警。"""
+    if value is None or value == "":
+        return "待核实"
+    return str(value)
+
+
+def competitor_display_rows(candidates) -> list[dict[str, str]]:
+    """将竞品候选转为全字符串展示行；不改变业务计算字段。"""
+    rows: list[dict[str, str]] = []
+    for c in candidates:
+        rows.append({
+            "ASIN": _display_text(c.asin),
+            "标题": _display_text(c.title),
+            "品牌": _display_text(c.brand),
+            "价格": c.price.display() if c.price else "待核实",
+            "评分": _display_text(c.rating),
+            "评论数": _display_text(c.review_count),
+            "链接": _display_text(c.url),
+            "采集时间": _display_text(c.collected_at),
+        })
+    return rows
+
+
 def _money_input(st, label, key, default):
     text = st.text_input(label, value=default, key=key)
     try:
@@ -86,13 +110,7 @@ def render() -> None:
         st.write("趋势数据待核实")
 
     st.header("竞品对比（排名不推销量）")
-    st.dataframe([{
-        "ASIN": c.asin or "待核实", "标题": c.title or "待核实", "品牌": c.brand or "待核实",
-        "价格": c.price.display() if c.price else "待核实",
-        "评分": str(c.rating) if c.rating is not None else "待核实",
-        "评论数": c.review_count if c.review_count is not None else "待核实",
-        "链接": c.url or "待核实", "采集时间": c.collected_at or "待核实",
-    } for c in result.candidates], use_container_width=True)
+    st.dataframe(competitor_display_rows(result.candidates), width="stretch")
 
     st.header("利润测算")
     for line in result.profit.summary_lines():

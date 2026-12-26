@@ -1,6 +1,6 @@
 # 跨境电商 AI Agent 平台（任务 01：单商品补货试算）
 
-本工程遵循领域驱动设计（DDD）分层架构，采用 Python + Streamlit 一体化实现。当前已完成**任务 01：供应链计划上下文的单店、单仓、单商品补货模拟试算**（仅展示 Tab 1 补货决策，不提前生成其他空白标签页）。
+本工程遵循领域驱动设计（DDD）分层架构，采用 Python + Streamlit 一体化实现。周二联演统一入口按顺序接入三页：选品调研、供应链与模拟采购、利润与对账；三页仍可按独立端口分别启动。
 
 > **重要声明**：当前版本仅支持本地确定性试算，页面与草稿均明确标注**「模拟试算，未下单」**。不连接真实 ERP、不连接 MySQL 数据库、不调用大模型、不创建真实采购订单。
 
@@ -30,29 +30,33 @@ pip install -r requirements.txt
 pip install --no-deps -e .
 ```
 
-### 2. 启动 Streamlit 补货决策页面
+### 2. 启动 Streamlit 页面
 
 > **Windows 编码说明**：因工程目录位于中文路径（`跨境电商`）下，在 Windows 默认 GBK（代码页 936）终端中直接执行 `streamlit` 同样会在 Python 启动加载 `site.py` 时触发 `UnicodeDecodeError`。请从工程根目录使用 `python -X utf8 -m streamlit` 显式开启 UTF-8 模式启动。
 
-**默认启动方式（默认端口 `8501`）**：
+**统一入口（默认端口 `8501`，三页导航）**：
 
 ```powershell
 cd C:\Users\Windows\Desktop\跨境电商\ecommerce_agent_platform
 conda activate ecommerce_agent
-python -X utf8 -m streamlit run streamlit_app.py
+$env:PYTHONPATH = "src"
+python -X utf8 -m streamlit run streamlit_app.py --server.port 8501
 ```
 
-启动后默认本地访问地址：`http://localhost:8501`
+启动后默认本地访问地址：`http://localhost:8501`。导航顺序为：选品调研 → 供应链与模拟采购 → 利润与对账。公共入口默认仍打开供应链页，以保持既有补货工作台行为。
 
-**临时验证端口说明（仅用于独立验证，避免与默认 `8501` 服务冲突）**：
+**三页独立启动（互不影响）**：
 
 ```powershell
-cd C:\Users\Windows\Desktop\跨境电商\ecommerce_agent_platform
-conda activate ecommerce_agent
-python -X utf8 -m streamlit run streamlit_app.py --server.address 127.0.0.1 --server.headless true --server.port 8502
-```
+# 供应链与模拟采购
+python -X utf8 -m streamlit run src/ecommerce_agent_platform/interface/streamlit/pages/replenishment_tab.py --server.port 8501
 
-临时验证访问地址：`http://127.0.0.1:8502`（如 `8502` 被占用可改用其他空闲端口，验证结束后及时关闭该临时进程，不影响默认 `8501` 服务）。
+# 选品调研
+python -X utf8 -m streamlit run src/ecommerce_agent_platform/interface/streamlit/pages/product_research_tab.py --server.port 8502
+
+# 利润与对账
+python -X utf8 -m streamlit run src/ecommerce_agent_platform/interface/streamlit/pages/profit_reconciliation_tab.py --server.port 8503
+```
 
 ### 3. 运行自动化测试（无需启动页面）
 

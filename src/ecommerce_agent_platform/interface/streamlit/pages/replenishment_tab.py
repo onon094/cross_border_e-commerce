@@ -78,6 +78,7 @@ from ecommerce_agent_platform.interface.streamlit.components.metric_cards import
     build_in_transit_evaluation_rows,
     build_inventory_fact_rows,
     build_raw_in_transit_rows,
+    inject_enterprise_styles,
     inject_selection_highlight_styles,
 )
 from ecommerce_agent_platform.share.money import format_cny, to_decimal
@@ -1685,3 +1686,38 @@ def _render_mvp_procurement_panel(
         st.dataframe(audit_rows, width="stretch", hide_index=True)
     else:
         st.caption("当前会话暂无审计记录；点击「试算补货」后自动追加留痕。")
+
+
+def main() -> None:
+    """独立启动供应链补货工作台（默认端口 8501）。"""
+    st.set_page_config(
+        page_title="供应链计划｜补货试算工作台",
+        page_icon="📦",
+        layout="wide",
+        initial_sidebar_state="collapsed",
+    )
+    inject_enterprise_styles()
+    st.markdown(
+        """
+        <nav class="wb-topbar" aria-label="主导航">
+            <div class="wb-topbar-left">
+                <div class="wb-brand">
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <rect x="2" y="13" width="4.5" height="9" rx="1.5" fill="#2dd4bf"></rect>
+                        <rect x="9.5" y="7" width="4.5" height="15" rx="1.5" fill="#10b981"></rect>
+                        <rect x="17" y="2" width="4.5" height="20" rx="1.5" fill="#34d399"></rect>
+                    </svg>
+                    <span>供应链计划</span>
+                </div>
+                <span class="wb-nav-active">补货试算</span>
+            </div>
+            <div class="wb-topbar-right">本地模拟 / 未下单</div>
+        </nav>
+        """,
+        unsafe_allow_html=True,
+    )
+    render_replenishment_tab()
+
+
+if __name__ == "__main__":
+    main()
