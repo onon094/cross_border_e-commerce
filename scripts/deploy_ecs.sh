@@ -17,11 +17,6 @@ if [[ ! -f "${TARBALL}" ]]; then
   exit 1
 fi
 
-if ! command -v rsync >/dev/null 2>&1; then
-  echo "部署失败：远端缺少 rsync，无法在保留 .venv 的同时同步代码。" >&2
-  exit 1
-fi
-
 if ! command -v python3.11 >/dev/null 2>&1; then
   echo "部署失败：远端未找到 python3.11。" >&2
   exit 1
@@ -29,12 +24,20 @@ fi
 
 echo "开始部署 ${GITHUB_SHA} ${GITHUB_REF_NAME}"
 
+# 先解压到暂存目录，确认压缩包有效后再改动 /opt/cross-border-demo。
 rm -rf "${RELEASE_DIR}"
 mkdir -p "${RELEASE_DIR}" "${APP_DIR}"
 tar -xzf "${TARBALL}" -C "${RELEASE_DIR}"
 
-# 同步代码并删除已移除文件，同时保留服务器上的 .venv。
-rsync -a --delete --exclude='.venv' "${RELEASE_DIR}/" "${APP_DIR}/"
+if command -v rsync >/dev/null 2>&1; then
+  # 同步代码并删除已移除文件，同时保留服务器上的 .venv。
+  rsync -a --delete --exclude='.venv' "${RELEASE_DIR}/" "${APP_DIR}/"
+else
+  echo "远端未安装 rsync，改用 find/cp 同步并保留 ${APP_DIR}/.venv"
+  find "${APP_DIR}" -mindepth 1 -maxdepth 1 ! -name '.venv' -exec rm -rf {} +
+  cp -a "${RELEASE_DIR}/." "${APP_DIR}/"
+  rm -rf "${RELEASE_DIR}"
+fi
 
 printf '%s %s\n' "${GITHUB_SHA}" "${GITHUB_REF_NAME}" > "${APP_DIR}/.deployed_commit"
 
