@@ -12,10 +12,17 @@ _IDENTIFIER = re.compile(
 )
 _JP_PREFECTURE = r"(?:北海道|東京都|京都府|大阪府|[\u4e00-\u9fffぁ-んァ-ヶ]{2,3}県)"
 _ADDRESS_FIELD = re.compile(
-    r"(?P<label>shipping\s+address|delivery\s+address|recipient\s+address|postal\s+address|address|住所(?:地)?|所在地|配送先(?:住所)?|お届け先(?:住所)?|届け先|宛先|送付先|配達先|納品先|受取先|郵便番号)"
-    r"(?P<separator>\s*(?:は|が|[:：=])\s*)"
+    r"(?P<label>shipping\s+address|delivery\s+address|recipient\s+address|postal\s+address|address|"
+    r"(?:详细|家庭|收货|收件|送货|配送|买家|联系|寄送)?地址|住所(?:地)?|所在地|配送先(?:住所)?|"
+    r"お届け先(?:住所)?|届け先|宛先|送付先|配達先|納品先|受取先|郵便番号)"
+    r"(?P<separator>\s*(?:是|为|は|が|[:：=])\s*)"
     r"(?P<value>[^\n。.!?！？;；]+)",
     re.IGNORECASE,
+)
+_CN_ADDRESS_SEGMENT = re.compile(
+    r"[\u4e00-\u9fff]{2,}?(?:省|自治区|市|州|地区|区|县|镇|乡|街道|路|街|巷)"
+    r"[^\n，,。.!?！？;；]{0,48}?\d{1,6}\s*(?:号|栋|幢|单元|室)"
+    r"(?:\s*\d{1,6}\s*(?:号|栋|幢|单元|室))*"
 )
 _JP_POSTAL_SEGMENT = re.compile(
     r"(?:〒\s*\d{3}[-－ー]?\d{4}|\d{3}[-－ー]\d{4})[^\n。.!?！？;；]*"
@@ -49,6 +56,7 @@ def anonymize_text(text: str) -> str:
         return f"AGENTCHATIDENTIFIER{len(protected) - 1}TOKEN"
 
     value = _IDENTIFIER.sub(hold, text)
+    value = _CN_ADDRESS_SEGMENT.sub("[已隐去地址]", value)
     value = redact_pii(value)
     value = _ADDRESS_FIELD.sub(
         lambda match: f"{match.group('label')}{match.group('separator')}[已隐去地址]",
@@ -70,6 +78,7 @@ def has_unredacted_address_like_text(text: str) -> bool:
         pattern.search(candidate)
         for pattern in (
             _ADDRESS_FIELD,
+            _CN_ADDRESS_SEGMENT,
             _JP_POSTAL_SEGMENT,
             re.compile(_JP_PREFECTURE),
             _JP_LOCALITY_ADDRESS,

@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from ecommerce_agent_platform.context.agent_orchestrator.orchestrator import AgentOrchestrator
 from ecommerce_agent_platform.context.agent_orchestrator.tools import tool_definitions
 from ecommerce_agent_platform.infrastructure.llm.deepseek_client import DeepSeekTimeoutError
@@ -203,6 +205,38 @@ def test_ad_change_generates_suggestion_only_without_external_action():
     assert outcome.result["execution_blocked"] is True
 
 
+def test_direct_dispatcher_rejects_non_boolean_simulation_selection():
+    from ecommerce_agent_platform.context.agent_orchestrator.tools import (
+        AgentToolDispatcher,
+        ToolCallValidationError,
+    )
+
+    with pytest.raises(ToolCallValidationError) as error:
+        AgentToolDispatcher().dispatch(
+            "agent_supply_chain",
+            {"operation": "list_snapshots"},
+            simulation_selected="false",
+        )
+
+    assert error.value.code == "invalid_simulation_selection"
+
+
+def test_direct_dispatcher_rejects_unknown_advertising_operation():
+    from ecommerce_agent_platform.context.agent_orchestrator.tools import (
+        AgentToolDispatcher,
+        ToolCallValidationError,
+    )
+
+    with pytest.raises(ToolCallValidationError) as error:
+        AgentToolDispatcher().dispatch(
+            "agent_advertising_operations",
+            {"operation": "delete_campaign"},
+            simulation_selected=True,
+        )
+
+    assert error.value.code == "invalid_tool_arguments"
+
+
 def test_chat_ui_mode_and_conversation_id_contract_preserves_redacted_history():
     client = ScriptedClient([
         {"role": "assistant", "content": "第一轮答复。"},
@@ -221,6 +255,118 @@ def test_chat_ui_mode_and_conversation_id_contract_preserves_redacted_history():
     serialized = json.dumps(previous_messages, ensure_ascii=False)
     assert "第一问" in serialized
     assert "buyer@example.com" not in serialized
+
+
+def test_followup_turn_receives_sanitized_prior_tool_results_sources_and_approval():
+    from ecommerce_agent_platform.context.agent_orchestrator.tools import ToolOutcome
+
+    synthetic_contact = "synthetic-buyer@example.invalid"
+
+    class EvidenceDispatcher:
+        def dispatch(self, *args, **kwargs):
+            return ToolOutcome(
+                "success",
+                {"synthetic_metric": "$42.00", "contact": synthetic_contact},
+                ({"label": "synthetic profit source", "is_mock": True},),
+                "pending_human_review",
+            )
+
+    client = ScriptedClient([
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": "call-synthetic-profit",
+                "type": "function",
+                "function": {
+                    "name": "agent_profit_reconciliation",
+                    "arguments": "{\"dataset_id\":\"normal\"}",
+                },
+            }],
+        },
+        {"role": "assistant", "content": "合成对账结果已分析，待人工复核。"},
+        {"role": "assistant", "content": "该结论来自合成对账数据。"},
+    ])
+    orchestrator = AgentOrchestrator(client=client, dispatcher=EvidenceDispatcher())
+    first = orchestrator.handle_turn(
+        "读取合成利润数据",
+        mode="mock",
+        conversation_id="evidence-session",
+    )
+    second = orchestrator.handle_turn(
+        "刚才的结论依据是什么？",
+        mode="mock",
+        conversation_id="evidence-session",
+    )
+
+    followup_messages = json.dumps(client.requests[2]["messages"], ensure_ascii=False)
+    stored_history = json.dumps(orchestrator._conversations[("mock", "evidence-session")], ensure_ascii=False)
+    assert first.status == second.status == "completed"
+    assert "synthetic_metric" in followup_messages
+    assert "$42.00" in followup_messages
+    assert "synthetic profit source" in followup_messages
+    assert "pending_human_review" in followup_messages
+    assert "[已隐去邮箱]" in followup_messages
+    assert synthetic_contact not in followup_messages
+    assert synthetic_contact not in stored_history
+
+
+def test_tool_evidence_isolated_across_modes_and_conversation_ids():
+    from ecommerce_agent_platform.context.agent_orchestrator.tools import ToolOutcome
+
+    class EvidenceDispatcher:
+        def dispatch(self, name, arguments, **kwargs):
+            marker = arguments["rationale"]
+            return ToolOutcome(
+                "suggestion_only",
+                {"evidence_marker": marker},
+                ({"label": f"source-{marker}"},),
+                "not_submitted",
+            )
+
+    def tool_call(marker: str, call_id: str):
+        return {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": "agent_advertising_operations",
+                    "arguments": json.dumps({
+                        "operation": "propose_change",
+                        "change_type": "budget",
+                        "target_id": "synthetic-ad-group",
+                        "proposed_value": 10,
+                        "rationale": marker,
+                    }),
+                },
+            }],
+        }
+
+    markers = ["MOCK_ONLY_EVIDENCE", "LIVE_ONLY_EVIDENCE", "MOCK_FOLLOWUP_EVIDENCE", "OTHER_SESSION_EVIDENCE"]
+    replies = []
+    for index, marker in enumerate(markers, start=1):
+        replies.extend([
+            tool_call(marker, f"call-evidence-{index}"),
+            {"role": "assistant", "content": "合成提案已记录为未提交建议。"},
+        ])
+    client = ScriptedClient(replies)
+    orchestrator = AgentOrchestrator(client=client, dispatcher=EvidenceDispatcher())
+
+    orchestrator.handle_turn("本地模拟提案", mode="mock", conversation_id="shared-evidence-session")
+    orchestrator.handle_turn("实时模式提案", mode=None, conversation_id="shared-evidence-session")
+    orchestrator.handle_turn("继续本地模拟会话", mode="mock", conversation_id="shared-evidence-session")
+    orchestrator.handle_turn("另一个模拟会话", mode="mock", conversation_id="other-evidence-session")
+
+    live_session_messages = json.dumps(client.requests[2]["messages"], ensure_ascii=False)
+    mock_followup_messages = json.dumps(client.requests[4]["messages"], ensure_ascii=False)
+    other_session_messages = json.dumps(client.requests[6]["messages"], ensure_ascii=False)
+    assert "MOCK_ONLY_EVIDENCE" not in live_session_messages
+    assert "LIVE_ONLY_EVIDENCE" not in mock_followup_messages
+    assert "MOCK_ONLY_EVIDENCE" in mock_followup_messages
+    assert "MOCK_ONLY_EVIDENCE" not in other_session_messages
+    assert "LIVE_ONLY_EVIDENCE" not in other_session_messages
 
 
 def test_same_conversation_id_does_not_share_history_across_data_modes():
@@ -286,6 +432,28 @@ def test_japanese_synthetic_address_is_redacted_from_current_and_prior_model_mes
     assert result.status == "completed"
     assert "[已隐去地址]" in sent
     for synthetic_fragment in ("架空県", "架空市", "架空町", "架空ビル101"):
+        assert synthetic_fragment not in sent
+
+
+@pytest.mark.parametrize(
+    "address_text",
+    [
+        "请查看合成地址 虚构省虚构市合成路88号100号",
+        "请查看地址：虚构省虚构市合成路88号100号",
+    ],
+)
+def test_synthetic_chinese_address_is_fully_removed_from_current_and_prior_model_messages(address_text: str):
+    client = ScriptedClient([{"role": "assistant", "content": "已按脱敏内容处理。"}])
+    address = "虚构省虚构市合成路88号100号"
+    result = AgentOrchestrator(client=client).handle_turn(
+        address_text,
+        history=[{"role": "user", "content": f"合成历史地址 {address}"}],
+    )
+
+    sent = json.dumps(client.requests[0]["messages"], ensure_ascii=False)
+    assert result.status == "completed"
+    assert "[已隐去地址]" in sent
+    for synthetic_fragment in ("虚构省", "虚构市", "合成路88号", "100号"):
         assert synthetic_fragment not in sent
 
 
@@ -439,6 +607,61 @@ def test_pending_human_review_survives_later_ordinary_cross_module_result():
     assert [call.approval_status for call in result.tool_calls] == ["pending_human_review", "not_requested"]
     assert result.approval_status == "pending_human_review"
     assert result.to_dict()["approval_status"] == "pending_human_review"
+
+
+def test_escalation_required_survives_pending_human_review_in_same_turn():
+    from ecommerce_agent_platform.context.agent_orchestrator.tools import ToolOutcome
+
+    class ApprovalDispatcher:
+        def dispatch(self, name, *args, **kwargs):
+            approval = (
+                "escalation_required"
+                if name == "agent_customer_service"
+                else "pending_human_review"
+            )
+            return ToolOutcome(
+                "success",
+                {"synthetic_module": name},
+                ({"label": "synthetic fixture"},),
+                approval,
+            )
+
+    client = ScriptedClient([
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call-escalation",
+                    "type": "function",
+                    "function": {
+                        "name": "agent_customer_service",
+                        "arguments": "{\"operation\":\"analyze_ticket\",\"ticket_id\":\"SYNTH-TICKET-002\"}",
+                    },
+                },
+                {
+                    "id": "call-pending-review",
+                    "type": "function",
+                    "function": {
+                        "name": "agent_profit_reconciliation",
+                        "arguments": "{\"dataset_id\":\"normal\"}",
+                    },
+                },
+            ],
+        },
+        {"role": "assistant", "content": "合成流程仍需升级处理。"},
+    ])
+    result = AgentOrchestrator(client=client, dispatcher=ApprovalDispatcher()).handle_turn(
+        "检查合成工单并分析合成利润",
+        simulation_selected=True,
+    )
+
+    assert [call.approval_status for call in result.tool_calls] == [
+        "escalation_required",
+        "pending_human_review",
+    ]
+    assert result.approval_status == "escalation_required"
+    assert result.to_dict()["approval_status"] == "escalation_required"
 
 
 def test_simulation_selection_rejects_truthy_and_falsy_non_boolean_values():

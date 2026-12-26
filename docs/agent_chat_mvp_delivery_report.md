@@ -4,7 +4,7 @@
 
 在 `infrastructure/llm` 新增基于标准库 `urllib` 的 DeepSeek Chat Completions 客户端；读取 `DEEPSEEK_API_KEY`、可选 `DEEPSEEK_BASE_URL` / `DEEPSEEK_MODEL`，采用 HTTPS，并对缺少密钥、超时、网络、HTTP 和响应格式错误返回独立状态。调用失败不自动生成模拟答复。
 
-在 `context/agent_orchestrator` 新增多轮工具调用编排、严格五模块 allowlist、工具参数校验、注入拦截、买家信息脱敏、跨模块调用和 UI 数据契约。每条工具事件提供调用名、参数、结果、来源、更新时间、模拟标记和审批状态；响应 `to_dict()` 可直接转为 JSON，并带 `reply`、`tool_calls`、`result_cards`、`sources`、`missing_fields`、`follow_up_question`、`conversation_id` 等工作台字段。对话上下文按 `(mode, conversation_id)` 保存，仅保留脱敏文本。
+在 `context/agent_orchestrator` 新增多轮工具调用编排、严格五模块 allowlist、工具参数校验、注入拦截、买家信息脱敏、跨模块调用和 UI 数据契约。每条工具事件提供调用名、参数、结果、来源、更新时间、模拟标记和审批状态；响应 `to_dict()` 可直接转为 JSON，并带 `reply`、`tool_calls`、`result_cards`、`sources`、`missing_fields`、`follow_up_question`、`conversation_id` 等工作台字段。对话上下文按 `(mode, conversation_id)` 保存；后续轮次仅复用脱敏对话文本及经 fail-closed 验证的最小工具结果、来源、更新时间和审批状态，不保存原始工具参数或原始买家 PII。
 
 ## 五模块安全调用边界
 
@@ -18,7 +18,7 @@
 
 ## 独立审查后的安全加固
 
-日本格式地址及带标签的地址字段会被脱敏；字典键和值、工具来源标签也会递归脱敏。若当前消息、历史、工具参数或工具结果中仍有无法可靠处理的地址样式，工作台会在向模型继续传递前 fail-closed，并只返回通用安全提示。`simulation_selected` 仅接受布尔值；字符串 `"false"` 等非布尔值不会启用模拟模式。跨模块结果中只要存在客服 `pending_human_review`，最终审批状态就保留人工复核要求。
+日本格式地址、中文行政区/道路与门牌号（包括末尾单元号）及带标签的地址字段都会完整脱敏；字典键和值、工具来源标签也会递归脱敏。若当前消息、历史、工具参数或工具结果中仍有无法可靠处理的地址样式，工作台会在向模型继续传递前 fail-closed，并只返回通用安全提示。`AgentToolDispatcher` 直接调用也会严格校验 `simulation_selected` 为布尔值、参数结构及操作枚举；非布尔标志和未授权操作在 handler 执行前拒绝。跨模块审批汇总时 `escalation_required` 优先于 `pending_human_review`，后者也优先于普通结果。
 
 ## `POST /api/chat` 接入契约与当前边界
 
@@ -30,8 +30,8 @@
 
 ## 验证
 
-- 定向离线测试：45 passed、1 skipped；覆盖会话/模式隔离、`message` 到 `user_message` 映射、未知字段拒绝、三种不可用数据模式不调用模型/不回退、业务工具结果卡片序列化及 UI 集成。DeepSeek live smoke 在普通测试中显式 opt-in，默认跳过。
-- 完整离线回归：1002 passed、1 skipped（DeepSeek live smoke 因未设置 opt-in 和 API key 跳过）。本轮全回归前已清除相关环境变量，未发起新的真实 API 调用。
+- 定向离线测试：37 passed；覆盖中文地址完整脱敏、dispatcher 输入/枚举校验、审批等级优先级、工具证据跨轮保留及模式/会话隔离，并复跑 HTTP 适配器和业务结果卡片测试。
+- 完整离线回归：1009 passed、1 skipped（DeepSeek live smoke 因未设置 opt-in 和 API key 跳过）。本轮全回归前已显式清除相关环境变量，未发起新的真实 API 调用。
 - 已在授权密钥环境中完成一次显式 opt-in 的真实 DeepSeek smoke：1/1 passed；文本-only 对话收到 `pong`，`mode=live`、`is_mock=false`、无工具调用。未执行业务写入。
 - 未部署服务器。
 

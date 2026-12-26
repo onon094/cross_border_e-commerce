@@ -242,8 +242,19 @@ class AgentToolDispatcher:
         *,
         simulation_selected: bool,
     ) -> ToolOutcome:
-        if tool_name not in _TOOL_BY_NAME:
+        if not isinstance(tool_name, str) or tool_name not in _TOOL_BY_NAME:
             raise ToolCallValidationError("illegal_tool_call", "工具不在 allowlist 中")
+        if type(simulation_selected) is not bool:
+            raise ToolCallValidationError(
+                "invalid_simulation_selection",
+                "simulation_selected 必须是明确的布尔选择",
+            )
+        if not isinstance(arguments, Mapping):
+            raise ToolCallValidationError("invalid_tool_arguments", "工具参数必须是对象")
+        arguments = parse_and_validate_arguments(tool_name, dict(arguments))
+        missing = required_fields(tool_name, arguments)
+        if missing:
+            raise ToolCallValidationError("missing_required_fields", "缺少必填工具参数")
         if needs_simulation_selection(tool_name, arguments) and not simulation_selected:
             raise ToolCallValidationError(
                 "simulation_required",
