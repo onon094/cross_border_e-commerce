@@ -20,12 +20,18 @@ from decimal import Decimal
 
 import streamlit as st
 
+from ecommerce_agent_platform.context.supply_chain.application.mvp_workflow.service import (
+    SupplyChainMvpWorkflowService,
+)
 from ecommerce_agent_platform.context.supply_chain.application.replenishment.dto import (
     ReplenishmentSimulationResult,
     SimulateReplenishmentCommand,
 )
 from ecommerce_agent_platform.context.supply_chain.application.replenishment.service import (
     ReplenishmentSimulationService,
+)
+from ecommerce_agent_platform.context.supply_chain.domain.purchase_orders.models import (
+    PurchaseOrder,
 )
 from ecommerce_agent_platform.context.supply_chain.domain.replenishment.models import (
     CalculationStatus,
@@ -37,8 +43,35 @@ from ecommerce_agent_platform.context.supply_chain.domain.replenishment.models i
 from ecommerce_agent_platform.context.supply_chain.infrastructure.memory_draft_repository import (
     InMemoryReplenishmentDraftRepository,
 )
+from ecommerce_agent_platform.context.supply_chain.infrastructure.memory_purchase_order_repository import (
+    InMemoryPurchaseOrderRepository,
+)
 from ecommerce_agent_platform.context.supply_chain.infrastructure.mock_snapshot_repository import (
     JsonFileReplenishmentSnapshotRepository,
+)
+from ecommerce_agent_platform.context.supply_chain.infrastructure.mock_supplier_repository import (
+    JsonMockSupplierRepository,
+    SupplierCatalogEntry,
+)
+from ecommerce_agent_platform.control_plane.application.approval_intake import (
+    InMemoryApprovalIntakeService,
+)
+from ecommerce_agent_platform.control_plane.domain.approvals.state_machine import (
+    ApprovalAction,
+    ApprovalState,
+)
+from ecommerce_agent_platform.control_plane.domain.policy.decision_engine import (
+    ROLE_LABELS_ZH,
+    AutonomyMode,
+)
+from ecommerce_agent_platform.control_plane.infrastructure.memory_audit_ledger import (
+    InMemoryAuditLedger,
+)
+from ecommerce_agent_platform.infrastructure.erp.mock_writer import (
+    MockErpPurchaseOrderWriter,
+)
+from ecommerce_agent_platform.infrastructure.erp.validator import (
+    MockErpPurchaseValidator,
 )
 from ecommerce_agent_platform.interface.streamlit.components.metric_cards import (
     build_draft_table_rows,
@@ -489,6 +522,43 @@ def _ensure_session_state() -> (
             draft_repository=st.session_state["sc_draft_repo"],
             snapshot_repository=st.session_state["sc_snapshot_repo"],
         )
+    if "sc_supplier_repo" not in st.session_state:
+        st.session_state["sc_supplier_repo"] = JsonMockSupplierRepository()
+    if "sc_po_repo" not in st.session_state:
+        st.session_state["sc_po_repo"] = InMemoryPurchaseOrderRepository()
+    if "sc_control_plane" not in st.session_state:
+        st.session_state["sc_control_plane"] = InMemoryApprovalIntakeService()
+    if "sc_erp_writer" not in st.session_state:
+        supplier_repo_obj: JsonMockSupplierRepository = st.session_state["sc_supplier_repo"]
+        st.session_state["sc_erp_writer"] = MockErpPurchaseOrderWriter(
+            MockErpPurchaseValidator(supplier_repo_obj.erp_supplier_master_ids())
+        )
+    if "sc_audit_ledger" not in st.session_state:
+        st.session_state["sc_audit_ledger"] = InMemoryAuditLedger()
+    if "sc_workflow_service" not in st.session_state:
+        st.session_state["sc_workflow_service"] = SupplyChainMvpWorkflowService(
+            replenishment_service=st.session_state["sc_service"],
+            po_repository=st.session_state["sc_po_repo"],
+            control_plane=st.session_state["sc_control_plane"],
+            erp_writer=st.session_state["sc_erp_writer"],
+            audit_ledger=st.session_state["sc_audit_ledger"],
+        )
+    if "sc_current_run_id" not in st.session_state:
+        st.session_state["sc_current_run_id"] = "REQ-0001"
+    if "sc_current_po" not in st.session_state:
+        st.session_state["sc_current_po"] = None
+    if "sc_current_po_budget" not in st.session_state:
+        st.session_state["sc_current_po_budget"] = None
+    if "sc_current_approval_id" not in st.session_state:
+        st.session_state["sc_current_approval_id"] = None
+    if "sc_last_erp_receipt" not in st.session_state:
+        st.session_state["sc_last_erp_receipt"] = None
+    if "sc_last_workflow_notice" not in st.session_state:
+        st.session_state["sc_last_workflow_notice"] = None
+    if "sc_autonomy_mode" not in st.session_state:
+        st.session_state["sc_autonomy_mode"] = AutonomyMode.SEMI_AUTO.value
+    if "sc_evaluated_supplier_runs" not in st.session_state:
+        st.session_state["sc_evaluated_supplier_runs"] = set()
 
     service: ReplenishmentSimulationService = st.session_state["sc_service"]
     snapshots = _append_in_transit_demo_presets(service.list_snapshots())
@@ -605,6 +675,57 @@ def _render_result_card(
     if calc.status == CalculationStatus.OK:
         assert calc.suggested_qty is not None and calc.suggested_cartons is not None
         assert calc.cargo_value_cny is not None
+        route_text = result.approval_route.value if result.approval_route is not None else "none"
+        if calc.is_over_budget:
+            over_amount = calc.over_budget_amount_cny or (calc.cargo_value_cny - calc.budget_cny)
+            draft_label = (
+                f"已生成风险草稿 {result.draft.draft_id}（待选供应商后明确送审，未批准前禁止执行采购）"
+                if result.draft is not None
+                else "当前暂无草稿"
+            )
+            st.warning(
+                f"**超预算，待审批**（风险原因：`budget_conflict`）｜"
+                f"建议补货 {calc.suggested_qty} 件（{calc.suggested_cartons} 箱，不自动减量），"
+                f"预计货值 {format_cny(calc.cargo_value_cny)}，预算上限 {format_cny(calc.budget_cny)}，"
+                f"超支 {format_cny(over_amount)}，审批路由 `{route_text}`。"
+            )
+            st.markdown(
+                f"""
+                <div style="background:#fff7ed;border:1px solid #fdba74;border-radius:10px;padding:1.25rem 1.45rem;margin-bottom:1.1rem;">
+                    <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0.9rem;margin-bottom:0.75rem;">
+                        <div>
+                            <div style="font-size:0.84rem;color:#9a3412;">建议补货（不减量）</div>
+                            <div style="font-size:1.75rem;font-weight:800;color:#c2410c;">{calc.suggested_qty} 件</div>
+                        </div>
+                        <div>
+                            <div style="font-size:0.84rem;color:#9a3412;">整箱数量</div>
+                            <div style="font-size:1.75rem;font-weight:800;color:#c2410c;">{calc.suggested_cartons} 箱</div>
+                        </div>
+                        <div>
+                            <div style="font-size:0.84rem;color:#9a3412;">预计货值</div>
+                            <div style="font-size:1.75rem;font-weight:800;color:#c2410c;">{_format_cny_symbol(calc.cargo_value_cny)}</div>
+                        </div>
+                        <div>
+                            <div style="font-size:0.84rem;color:#9a3412;">超支金额</div>
+                            <div style="font-size:1.75rem;font-weight:800;color:#b42318;">{_format_cny_symbol(over_amount)}</div>
+                        </div>
+                    </div>
+                    <p style="font-size:0.9rem;color:#7c2d12;margin:0;line-height:1.55;">
+                        状态：<strong>超预算，待审批</strong>｜预算上限 {html.escape(format_cny(calc.budget_cny))}｜
+                        强制路由：<code>{html.escape(route_text)}</code>（风险原因 <code>budget_conflict</code>）｜
+                        {html.escape(draft_label)}。模拟试算，未下单。
+                    </p>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            if result.is_idempotent_replay and result.draft is not None:
+                st.info(
+                    f"请求标识 `{result.idempotency_key}` 原样重试，已复用既有超预算草稿 "
+                    f"`{result.draft.draft_id}`（当前会话草稿数：{result.draft_count}）。"
+                )
+            return
+
         remaining_budget = calc.budget_cny - calc.cargo_value_cny
         if result.is_idempotent_replay and result.draft is not None:
             draft_note = (
@@ -636,7 +757,7 @@ def _render_result_card(
                     </div>
                 </div>
                 <p class="wb-ok-note">
-                    预计货值 {html.escape(format_cny(calc.cargo_value_cny))}，预算内（上限 {html.escape(format_cny(calc.budget_cny))}），剩余额度 {html.escape(format_cny(remaining_budget))}。
+                    预计货值 {html.escape(format_cny(calc.cargo_value_cny))}，预算内（上限 {html.escape(format_cny(calc.budget_cny))}），剩余额度 {html.escape(format_cny(remaining_budget))}，审批路由 {html.escape(route_text)}。
                     {html.escape(draft_note)} 模拟试算，未下单。
                 </p>
             </div>
@@ -1034,6 +1155,7 @@ def render_replenishment_tab() -> None:
         if not cleaned_key:
             submit_error = "请求标识（幂等键）不能为空，请填写后再点击「试算补货」。"
         else:
+            workflow_svc: SupplyChainMvpWorkflowService = st.session_state["sc_workflow_service"]
             command = SimulateReplenishmentCommand(
                 idempotency_key=cleaned_key,
                 snapshot=current_snapshot,
@@ -1041,10 +1163,11 @@ def render_replenishment_tab() -> None:
                 safety_days_override=int(safety_days),
                 budget_cny_override=to_decimal(budget_cny),
             )
-            result = service.simulate(command)
+            result = workflow_svc.run_replenishment(cleaned_key, command)
             st.session_state["sc_last_result"] = result
             st.session_state["sc_last_result_params_signature"] = current_signature
             st.session_state["sc_submitted_keys"].add(cleaned_key)
+            st.session_state["sc_current_run_id"] = cleaned_key
 
     last_result: ReplenishmentSimulationResult | None = st.session_state.get("sc_last_result")
     last_sig = st.session_state.get("sc_last_result_params_signature")
@@ -1172,3 +1295,393 @@ def render_replenishment_tab() -> None:
                     st.markdown(f'<ul class="step-list">{steps_html}</ul>', unsafe_allow_html=True)
                 else:
                     st.caption("尚未执行试算；点击「试算补货」后可在此展开查看完整计算步骤。")
+
+            _render_mvp_procurement_panel(
+                current_snapshot=current_snapshot,
+                last_result=None if is_stale else last_result,
+            )
+
+
+def _show_workflow_notice(level: str, message: str) -> None:
+    st.session_state["sc_last_workflow_notice"] = (level, message)
+
+
+def _render_mvp_procurement_panel(
+    *,
+    current_snapshot: SkuReplenishmentSnapshot,
+    last_result: ReplenishmentSimulationResult | None,
+) -> None:
+    """供应链 MVP 采购闭环演示面板（全模拟、离线可跑、零 selectbox 兼容既有页面断言）。"""
+    workflow: SupplyChainMvpWorkflowService = st.session_state["sc_workflow_service"]
+    supplier_repo: JsonMockSupplierRepository = st.session_state["sc_supplier_repo"]
+    control_plane: InMemoryApprovalIntakeService = st.session_state["sc_control_plane"]
+
+    st.divider()
+    st.markdown(
+        '<div class="wb-section-heading">采购闭环演示（选商 → 采购草稿 → 审批 → 模拟 ERP → 审计）</div>',
+        unsafe_allow_html=True,
+    )
+    st.caption(
+        "全程本地内存模拟（is_mock=True），不连真实 ERP、不真实下单、不付款；"
+        "刷新重跑当前会话保留全部审批记录与追加式审计账本。"
+    )
+
+    mode_labels = {
+        AutonomyMode.SEMI_AUTO.value: "半自动（默认：写操作需审批）",
+        AutonomyMode.AUTO.value: "自治（低风险未超预算可 auto）",
+        AutonomyMode.ASSIST.value: "辅助（只读：写操作 deny）",
+    }
+    selected_mode_label = st.radio(
+        "控制面自治档位（FR-031）",
+        options=list(mode_labels.values()),
+        index=list(mode_labels.keys()).index(st.session_state.get("sc_autonomy_mode", AutonomyMode.SEMI_AUTO.value)),
+        horizontal=True,
+        key="sc_autonomy_radio",
+    )
+    reverse_mode_map = {v: k for k, v in mode_labels.items()}
+    autonomy_mode = AutonomyMode(reverse_mode_map[selected_mode_label])
+    st.session_state["sc_autonomy_mode"] = autonomy_mode.value
+
+    notice = st.session_state.get("sc_last_workflow_notice")
+    if notice is not None:
+        level, msg = notice
+        if level == "success":
+            st.success(msg)
+        elif level == "warning":
+            st.warning(msg)
+        elif level == "error":
+            st.error(msg)
+        else:
+            st.info(msg)
+
+    active_run_id = (
+        last_result.idempotency_key
+        if last_result is not None
+        else str(st.session_state.get("sc_current_run_id", "REQ-0001"))
+    )
+
+    # 1. 供应商合规筛选、加权评分与推荐（FR-024～026）
+    candidates = supplier_repo.list_by_sku(current_snapshot.sku_key)
+    supplier_map: dict[str, SupplierCatalogEntry] = {c.supplier_id: c for c in candidates}
+    if candidates:
+        eval_key = (active_run_id, current_snapshot.sku_key)
+        eval_cache: dict[tuple[str, str], object] = st.session_state.setdefault(
+            "sc_supplier_eval_cache", {}
+        )
+        if eval_key not in eval_cache:
+            if last_result is not None:
+                eval_cache[eval_key] = workflow.evaluate_suppliers(
+                    active_run_id,
+                    current_snapshot.sku_key,
+                    candidates,
+                )
+            else:
+                # 试算前仅作只读预览展示，不向审计账本追加空白 run 记录
+                compliant_list = workflow._evaluate_suppliers_preview(
+                    current_snapshot.sku_key, candidates
+                )
+                summary = compliant_list
+        if eval_key in eval_cache:
+            summary = eval_cache[eval_key]
+        score_rows = [
+            {
+                "排名": idx + 1,
+                "供应商": sc.supplier_id,
+                "名称": supplier_map[sc.supplier_id].supplier_name,
+                "单价(CNY)": f"{supplier_map[sc.supplier_id].price:.2f}",
+                "交期(天)": supplier_map[sc.supplier_id].lead_time_days,
+                "MOQ": supplier_map[sc.supplier_id].moq,
+                "综合得分": f"{sc.total_score:.2f}",
+                "价格分": f"{sc.price_score:.2f}",
+                "交期分": f"{sc.lead_time_score:.2f}",
+                "质量分": f"{sc.quality_score:.0f}",
+                "MOQ分": f"{sc.moq_score:.2f}",
+                "ERP主数据": "已建档" if supplier_map[sc.supplier_id].in_erp_master else "未建档（ERP会拒）",
+            }
+            for idx, sc in enumerate(summary.ranked_scores)
+        ]
+        if score_rows:
+            st.markdown("**1. 合规供应商评分与推荐（FR-024～026）**")
+            st.dataframe(score_rows, width="stretch", hide_index=True)
+        st.info(f"推荐理由（确定性模板）：{summary.recommendation.reason}")
+        if summary.rejected_candidates:
+            rej_text = "；".join(
+                f"{item.supplier_id}（{item.supplier_name}）：{reason}"
+                for item, reason in summary.rejected_candidates
+            )
+            st.caption(f"已拦截不合规供应商：{rej_text}")
+
+        supplier_options = ["(未选择供应商)"] + [
+            f"{c.supplier_id}｜{c.supplier_name}（¥{c.price:.2f} / {'ERP已建档' if c.in_erp_master else 'ERP未建档'}）"
+            for c in summary.compliant_candidates
+        ]
+        selected_supplier_label = st.radio(
+            "选择合规供应商（默认不代选，防止虚构供应商）",
+            options=supplier_options,
+            key=f"sc_supplier_radio_{current_snapshot.sku_key}",
+        )
+        chosen_supplier: SupplierCatalogEntry | None = None
+        if selected_supplier_label != "(未选择供应商)":
+            chosen_id = selected_supplier_label.split("｜", 1)[0]
+            chosen_supplier = supplier_map.get(chosen_id)
+    else:
+        st.warning("当前商品暂无配置模拟供应商候选（FR-024/025/026）。")
+        chosen_supplier = None
+
+    # 2. 生成采购草稿与模拟送审（FR-027 / FR-030 / FR-031）
+    st.markdown("**2. 采购单草稿与模拟送审（FR-027）**")
+    btn_c1, btn_c2, btn_c3 = st.columns(3, gap="small")
+    build_po_clicked = btn_c1.button(
+        "生成采购草稿",
+        key="sc_build_po_btn",
+        width="stretch",
+    )
+    submit_apr_clicked = btn_c2.button(
+        "提交模拟审批",
+        key="sc_submit_approval_btn",
+        width="stretch",
+    )
+    pay_demo_clicked = btn_c3.button(
+        "演示付款（验证 deny）",
+        key="sc_attempt_payment_btn",
+        width="stretch",
+    )
+
+    if build_po_clicked:
+        if last_result is None:
+            _show_workflow_notice("warning", "请先点击左侧「试算补货」得到最新有效结果后再生成采购草稿。")
+        else:
+            po_key = last_result.idempotency_key
+            build_res = workflow.build_purchase_order_draft(
+                active_run_id,
+                last_result,
+                chosen_supplier,
+                idempotency_key=po_key,
+                autonomy_mode=autonomy_mode,
+            )
+            if build_res.status == "ok" and build_res.purchase_order is not None:
+                st.session_state["sc_current_po"] = build_res.purchase_order
+                st.session_state["sc_current_po_budget"] = build_res.budget_cny
+                st.session_state["sc_current_run_id"] = po_key
+                _show_workflow_notice("success", build_res.message)
+            elif build_res.status == "pending_verification":
+                _show_workflow_notice("warning", build_res.message)
+            else:
+                _show_workflow_notice("error", build_res.message)
+        st.rerun()
+
+    if submit_apr_clicked:
+        cur_po: PurchaseOrder | None = st.session_state.get("sc_current_po")
+        cur_budget: Decimal = (
+            st.session_state.get("sc_current_po_budget")
+            if st.session_state.get("sc_current_po_budget") is not None
+            else to_decimal(st.session_state.get("sc_budget_cny", 0))
+        )
+        sub_res = workflow.submit_purchase_order(
+            active_run_id,
+            cur_po,
+            budget_cny=cur_budget,
+            autonomy_mode=autonomy_mode,
+        )
+        if sub_res.status == "ok" and sub_res.approval_id is not None:
+            st.session_state["sc_current_approval_id"] = sub_res.approval_id
+            _show_workflow_notice(
+                "info" if sub_res.reused else "success",
+                f"{sub_res.message}（审批编号：`{sub_res.approval_id}`，当前状态：`{sub_res.record_state.value if sub_res.record_state else 'UNKNOWN'}`）",
+            )
+        elif sub_res.status == "pending_verification":
+            _show_workflow_notice("warning", sub_res.message)
+        else:
+            _show_workflow_notice("error", sub_res.message)
+        st.rerun()
+
+    if pay_demo_clicked:
+        pay_amount = (
+            st.session_state["sc_current_po"].total_amount_cny
+            if st.session_state.get("sc_current_po") is not None
+            else Decimal("4800.00")
+        )
+        pay_decision = workflow.attempt_payment(
+            active_run_id,
+            amount_cny=pay_amount,
+            object_ref=current_snapshot.sku_key,
+            idempotency_key=f"PAY-{active_run_id}",
+        )
+        _show_workflow_notice(
+            "error",
+            f"付款判定：`{pay_decision.decision.value}`（风险 `{pay_decision.risk_level.value}`）— {pay_decision.reason}",
+        )
+        st.rerun()
+
+    cur_po_display: PurchaseOrder | None = st.session_state.get("sc_current_po")
+    if cur_po_display is not None:
+        cur_budget_display = st.session_state.get("sc_current_po_budget")
+        over_flag = (
+            cur_budget_display is not None
+            and cur_po_display.total_amount_cny > cur_budget_display
+        )
+        st.caption(
+            f"当前待审/已建草稿：`{cur_po_display.sku_key}` ｜ 供应商 `{cur_po_display.supplier_id}` ｜ "
+            f"数量 `{cur_po_display.qty}` 件 ｜ 单价 `¥{cur_po_display.unit_price_cny:.2f}` ｜ "
+            f"总额 `¥{cur_po_display.total_amount_cny:.2f}` ｜ 幂等键 `{cur_po_display.idempotency_key}` ｜ "
+            f"不可撤销 `reversibility=False` ｜ 必经审批 `approval_required=True`"
+            + (f" ｜ 超预算 `budget_conflict`" if over_flag else "")
+        )
+
+    # 3. 模拟审批流转与 4. 模拟 ERP 写入
+    st.markdown("**3. 审批流转与模拟 ERP 采购执行（FR-028 / FR-029 / FR-032）**")
+    all_receipts = control_plane.list_all()
+    active_approval_id: str | None = st.session_state.get("sc_current_approval_id")
+    if all_receipts:
+        apr_ids = [r.approval_id for r in all_receipts if r.approval_id is not None]
+        if active_approval_id not in apr_ids:
+            active_approval_id = apr_ids[-1]
+            st.session_state["sc_current_approval_id"] = active_approval_id
+        selected_apr_id = st.radio(
+            "选择要操作的模拟审批单",
+            options=apr_ids,
+            index=apr_ids.index(active_approval_id),
+            horizontal=True,
+            key="sc_approval_select_radio",
+        )
+        st.session_state["sc_current_approval_id"] = selected_apr_id
+        record = control_plane.get_approval_record(selected_apr_id)
+        if record is not None:
+            role_chain = " → ".join(ROLE_LABELS_ZH.get(r, r) for r in record.required_roles)
+            done_roles = (
+                "、".join(ROLE_LABELS_ZH.get(r, r) for r in record.approved_roles)
+                if record.approved_roles
+                else "无"
+            )
+            next_role_text = (
+                ROLE_LABELS_ZH.get(record.next_required_role, record.next_required_role)
+                if record.next_required_role
+                else "无（终态或已批准）"
+            )
+            st.markdown(
+                f"- 审批单号：`{record.approval_id}` ｜ 当前状态：**`{record.state.value}`** ｜ "
+                f"风险等级：`{record.risk_level}` ｜ 策略版本：`{record.policy_version}` ｜ "
+                f"绑定模拟 PO：`{record.executed_po_id or '尚未生成'}`\n"
+                f"- 审批链：{role_chain} ｜ 已批准：{done_roles} ｜ 下一待审：{next_role_text}"
+            )
+            ac1, ac2, ac3, ac4 = st.columns(4, gap="small")
+            can_decide = record.next_required_role is not None
+            approve_clicked = ac1.button(
+                f"批准（{next_role_text}）" if can_decide else "批准（已结束）",
+                key="sc_approve_step_btn",
+                disabled=not can_decide,
+                width="stretch",
+            )
+            reject_clicked = ac2.button(
+                f"驳回（{next_role_text}）" if can_decide else "驳回（已结束）",
+                key="sc_reject_step_btn",
+                disabled=not can_decide,
+                width="stretch",
+            )
+            skip_clicked = ac3.button(
+                "越权跳级审批（应拦截）",
+                key="sc_skip_approve_btn",
+                disabled=not can_decide,
+                width="stretch",
+            )
+            erp_clicked = ac4.button(
+                "执行模拟 ERP 采购",
+                key="sc_execute_erp_btn",
+                width="stretch",
+            )
+
+            if approve_clicked and record.next_required_role is not None:
+                res = workflow.decide_approval_step(
+                    record.idempotency_key,
+                    record.approval_id,
+                    ApprovalAction.APPROVE,
+                    actor_role=record.next_required_role,
+                    authorized=True,
+                )
+                _show_workflow_notice("success" if res.status == "ok" else "error", res.message)
+                st.rerun()
+
+            if reject_clicked and record.next_required_role is not None:
+                res = workflow.decide_approval_step(
+                    record.idempotency_key,
+                    record.approval_id,
+                    ApprovalAction.REJECT,
+                    actor_role=record.next_required_role,
+                    authorized=True,
+                )
+                _show_workflow_notice("warning" if res.status == "ok" else "error", res.message)
+                st.rerun()
+
+            if skip_clicked:
+                # 故意以非当前待审角色（director 或 finance）触发越权校验拦截演示
+                wrong_role = "director" if record.next_required_role != "director" else "unauthorized_guest"
+                res = workflow.decide_approval_step(
+                    record.idempotency_key,
+                    record.approval_id,
+                    ApprovalAction.APPROVE,
+                    actor_role=wrong_role,
+                    authorized=True,
+                )
+                _show_workflow_notice("error", f"已成功拦截越权跳级：{res.message}")
+                st.rerun()
+
+            if erp_clicked:
+                erp_res = workflow.execute_mock_erp(
+                    record.idempotency_key,
+                    record.approval_id,
+                    autonomy_mode=autonomy_mode,
+                )
+                if erp_res.erp_receipt is not None:
+                    st.session_state["sc_last_erp_receipt"] = erp_res.erp_receipt
+                _show_workflow_notice(
+                    "success" if erp_res.status == "ok" else "error",
+                    erp_res.message,
+                )
+                st.rerun()
+    else:
+        st.caption("尚未提交模拟审批单；请先在上方选择合规供应商 → 生成采购草稿 → 提交模拟审批。")
+
+    last_receipt = st.session_state.get("sc_last_erp_receipt")
+    if last_receipt is not None:
+        st.caption(
+            f"最近模拟 ERP 回执：状态 `{last_receipt.status.value}` ｜ PO 号 `{last_receipt.po_id or '无'}` ｜ "
+            f"幂等复用 `{last_receipt.reused}` ｜ `is_mock={last_receipt.is_mock}` ｜ {last_receipt.message}"
+        )
+
+    # 5. 追加式操作审计账本（按 run_id，FR-033）
+    st.markdown("**4. 追加式操作审计账本（按 run_id，FR-033）**")
+    run_ids = workflow.list_run_ids()
+    if run_ids:
+        default_run = active_run_id if active_run_id in run_ids else run_ids[-1]
+        selected_run = st.radio(
+            "选择审计 run_id",
+            options=list(run_ids),
+            index=list(run_ids).index(default_run),
+            horizontal=True,
+            key="sc_audit_run_radio",
+        )
+        entries = workflow.get_audit_trail(selected_run)
+        audit_rows = [
+            {
+                "编号": e.entry_id,
+                "时间(UTC)": e.occurred_at,
+                "角色": e.actor_role,
+                "动作": e.action_type,
+                "对象": e.object_ref,
+                "前状态": e.before_state or "—",
+                "后状态": e.after_state or "—",
+                "预算(CNY)": e.budget_cny or "—",
+                "货值(CNY)": e.cargo_value_cny or "—",
+                "风险": e.risk_level or "—",
+                "策略版本": e.policy_version,
+                "审批号": e.approval_id or "—",
+                "PO号": e.po_id or "—",
+                "结果": e.result,
+                "原因/说明": e.reason,
+                "模拟": e.is_mock,
+            }
+            for e in entries
+        ]
+        st.dataframe(audit_rows, width="stretch", hide_index=True)
+    else:
+        st.caption("当前会话暂无审计记录；点击「试算补货」后自动追加留痕。")

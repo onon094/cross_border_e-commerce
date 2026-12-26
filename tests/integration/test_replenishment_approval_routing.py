@@ -133,7 +133,7 @@ def test_memory_boundary_cargo_values_route_accurately(
 
 
 def test_white_budget_4799_stops_with_none_route_and_preserves_draft() -> None:
-    """白色预算 4799 触发 budget_conflict 停止，approval_route 为 None，不新增或覆盖草稿。"""
+    """D-2026-1226-01 替代旧停止规则：白色预算 4799 保留数量并生成超预算风险草稿，强制升级至 approval。"""
     service, repo = _create_service()
 
     seed = service.simulate(
@@ -143,19 +143,25 @@ def test_white_budget_4799_stops_with_none_route_and_preserves_draft() -> None:
     assert repo.count() == 1
     original_draft = repo.list_all()[0]
 
-    stopped = service.simulate(
+    over = service.simulate(
         SimulateReplenishmentCommand(
             idempotency_key="WHITE-OVER-BUDGET",
             snapshot_id="white_tshirt_m",
             budget_cny_override=Decimal("4799.00"),
         )
     )
-    assert stopped.calculation.status == CalculationStatus.STOP
-    assert stopped.calculation.stop_reason == StopReason.BUDGET_CONFLICT
-    assert stopped.approval_route is None
-    assert stopped.draft is None
-    assert stopped.draft_created is False
-    assert repo.count() == 1
+    assert over.calculation.status == CalculationStatus.OK
+    assert over.calculation.stop_reason is None
+    assert over.calculation.is_over_budget is True
+    assert over.risk_reasons == (StopReason.BUDGET_CONFLICT.value,)
+    assert over.over_budget_amount_cny == Decimal("1.00")
+    assert over.approval_route == "approval"
+    assert over.status_badge_label == "超预算，待审批"
+    assert over.draft is not None
+    assert over.draft_created is True
+    assert over.draft.approval_route == "approval"
+    assert over.draft.risk_reasons == (StopReason.BUDGET_CONFLICT.value,)
+    assert repo.count() == 2
     assert repo.list_all()[0] == original_draft
 
 

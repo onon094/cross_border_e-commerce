@@ -134,29 +134,32 @@ def test_two_golden_cases_on_streamlit_page() -> None:
 
 
 def test_white_case_budget_4800_to_4799_stops_without_adding_draft() -> None:
-    """白色样例预算从 4800 改为 4799 时必须停止（FR-020），且不新增草稿。"""
+    """D-2026-1226-01 替代旧停止规则：预算从 4800 改为 4799（新请求）时显示「超预算，待审批」、超支 1 元并生成风险草稿。"""
     at = AppTest.from_file(APP_PATH, default_timeout=15)
     at.run()
 
-    # 预算设为 4800 -> 通过并生成 1 条草稿
+    # 预算设为 4800 -> 正常 auto 并生成 1 条草稿
     at.number_input(key="sc_budget_cny").set_value(4800.0).run()
     at.button(key="sc_run_simulation_btn").click().run()
     assert not at.exception
     assert at.session_state["sc_draft_repo"].count() == 1
     assert len(at.error) == 0
 
-    # 预算改为 4799 -> 旧结果标过期，点击试算必须停止且草稿数保持 1
+    # 预算改为 4799 -> 旧结果标过期，点击试算生成第 2 条超预算风险草稿（待审批，不减量）
     at.number_input(key="sc_budget_cny").set_value(4799.0).run()
     assert any("已过期" in str(w.value) for w in at.warning)
 
     at.button(key="sc_run_simulation_btn").click().run()
     assert not at.exception
-    assert len(at.error) >= 1
-    error_text = "\n".join(str(e.value) for e in at.error)
-    assert "budget_conflict" in error_text
-    assert "4,800.00 元" in error_text
-    assert "4,799.00 元" in error_text
-    assert at.session_state["sc_draft_repo"].count() == 1
+    assert len(at.error) == 0
+    warn_text = "\n".join(str(w.value) for w in at.warning)
+    assert "超预算，待审批" in warn_text
+    assert "budget_conflict" in warn_text
+    assert "4,800.00 元" in warn_text
+    assert "4,799.00 元" in warn_text
+    assert "超支 1.00 元" in warn_text
+    assert at.session_state["sc_draft_repo"].count() == 2
+    assert at.session_state["sc_last_result"].approval_route == "approval"
 
 
 def test_rerun_and_repeat_click_do_not_duplicate_draft() -> None:

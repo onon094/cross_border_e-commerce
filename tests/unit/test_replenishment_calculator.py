@@ -557,7 +557,7 @@ def test_budget_equal_to_cargo_value_passes() -> None:
 
 
 def test_budget_exceeded_stops_without_auto_reducing() -> None:
-    """预算低于整箱货值（4799 < 4800）时按 FR-020 停止，且不得自动减量。"""
+    """D-2026-1226-01 替代旧停止规则：预算低于货值（4799 < 4800）保留建议量、标超预算风险且不自动减量。"""
     f01 = InTransitShipment(
         "F01",
         "SKU-TEST-01",
@@ -571,13 +571,15 @@ def test_budget_exceeded_stops_without_auto_reducing() -> None:
     snapshot = _make_base_snapshot(shipments=(f01,), budget_cny=Decimal("4799.00"))
 
     result = calculate_replenishment(snapshot)
-    assert result.status == CalculationStatus.STOP
-    assert result.stop_reason == StopReason.BUDGET_CONFLICT
+    assert result.status == CalculationStatus.OK
+    assert result.stop_reason is None
+    assert result.risk_reasons == (StopReason.BUDGET_CONFLICT.value,)
+    assert result.is_over_budget is True
+    assert result.over_budget_amount_cny == Decimal("1.00")
     assert result.suggested_cartons == 20
     assert result.suggested_qty == 240
     assert result.cargo_value_cny == Decimal("4800.00")
-    assert result.stop_message is not None
-    assert "不自动减量" in result.stop_message
+    assert any("不自动减量" in s and "budget_conflict" in s for s in result.calculation_steps)
 
 
 @pytest.mark.parametrize(

@@ -167,7 +167,7 @@ def test_idempotency_conflict_when_changed_to_zero_qty_also_stops() -> None:
 
 
 def test_white_case_budget_4800_passes_then_4799_stops_without_adding_draft() -> None:
-    """白色样例预算 4800 通过生成 1 条草稿；改为 4799 后必须停止且不新增草稿。"""
+    """D-2026-1226-01 替代旧停止规则：新请求预算 4800 为 auto；另一请求 4799 生成超预算待审批风险草稿。"""
     service = _create_service()
 
     ok_res = service.simulate(
@@ -178,22 +178,26 @@ def test_white_case_budget_4800_passes_then_4799_stops_without_adding_draft() ->
         )
     )
     assert ok_res.calculation.status == CalculationStatus.OK
+    assert ok_res.approval_route == "auto"
     assert ok_res.draft_created is True
     assert service.draft_count() == 1
 
-    stop_res = service.simulate(
+    over_res = service.simulate(
         SimulateReplenishmentCommand(
             idempotency_key="REQ-BUDGET-4799",
             snapshot_id="white_tshirt_m",
             budget_cny_override=Decimal("4799"),
         )
     )
-    assert stop_res.calculation.status == CalculationStatus.STOP
-    assert stop_res.calculation.stop_reason == StopReason.BUDGET_CONFLICT
-    assert stop_res.draft is None
-    assert stop_res.draft_created is False
-    assert stop_res.draft_count == 1
-    assert service.draft_count() == 1
+    assert over_res.calculation.status == CalculationStatus.OK
+    assert over_res.calculation.stop_reason is None
+    assert over_res.calculation.is_over_budget is True
+    assert over_res.over_budget_amount_cny == Decimal("1.00")
+    assert over_res.approval_route == "approval"
+    assert over_res.draft is not None
+    assert over_res.draft_created is True
+    assert over_res.draft_count == 2
+    assert service.draft_count() == 2
 
 
 @pytest.mark.parametrize(
@@ -211,10 +215,6 @@ def test_white_case_budget_4800_passes_then_4799_stops_without_adding_draft() ->
             StopReason.NEGATIVE_INVENTORY,
         ),
         (lambda s: replace(s, rule=replace(s.rule, carton_qty=0)), StopReason.INVALID_CARTON),
-        (
-            lambda s: replace(s, rule=replace(s.rule, budget_cny=Decimal("4799"))),
-            StopReason.BUDGET_CONFLICT,
-        ),
         (
             lambda s: replace(
                 s,
@@ -266,7 +266,6 @@ def test_white_case_budget_4800_passes_then_4799_stops_without_adding_draft() ->
         "missing_sales",
         "negative_inventory",
         "zero_carton",
-        "over_budget",
         "shipment_conflict",
         "missing_shipment_date",
     ],

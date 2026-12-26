@@ -18,7 +18,7 @@ from ecommerce_agent_platform.context.supply_chain.application.replenishment.dto
 )
 from ecommerce_agent_platform.context.supply_chain.domain.replenishment.approval_routing import (
     ApprovalRoute,
-    determine_approval_route,
+    determine_effective_approval_route,
 )
 from ecommerce_agent_platform.context.supply_chain.domain.replenishment.calculator import (
     calculate_replenishment,
@@ -127,7 +127,11 @@ class ReplenishmentSimulationService:
                 draft_count=self._draft_repository.count(),
             )
 
-        # 保存新模拟草稿（仅存于当前进程/会话内存）
+        # 计算生效审批路由（D-2026-1226-01：超预算至少 approval，原 multi_approval 不降级）
+        approval_route = self._compute_approval_route(calculation)
+        status_badge_label = "超预算，待审批" if calculation.is_over_budget else None
+
+        # 保存新模拟草稿（仅存于当前进程/会话内存；超预算草稿为待提交风险草稿，不自动发起审批）
         new_draft = ReplenishmentDraft(
             draft_id=self._draft_repository.next_draft_id(),
             idempotency_key=idempotency_key,
@@ -145,6 +149,9 @@ class ReplenishmentSimulationService:
             cargo_value_cny=calculation.cargo_value_cny,
             currency=calculation.currency,
             created_at=datetime.now(timezone.utc),
+            risk_reasons=calculation.risk_reasons,
+            over_budget_amount_cny=calculation.over_budget_amount_cny,
+            approval_route=approval_route.value if approval_route is not None else None,
         )
         try:
             self._draft_repository.save(new_draft)
@@ -163,7 +170,8 @@ class ReplenishmentSimulationService:
             raise
 
         created_steps = calculation.calculation_steps + (
-            f"9. 模拟草稿已保存（编号 {new_draft.draft_id}，请求标识 {idempotency_key}）；"
+            f"9. 模拟草稿已保存（编号 {new_draft.draft_id}，请求标识 {idempotency_key}"
+            f"{'，风险：budget_conflict，待选定供应商后明确送审' if calculation.is_over_budget else ''}）；"
             "注意：仅保存在当前会话内存用于模拟查重，未下单，未写入外部系统。",
         )
         final_calc = replace(calculation, calculation_steps=created_steps)
@@ -174,14 +182,17 @@ class ReplenishmentSimulationService:
             draft_created=True,
             is_idempotent_replay=False,
             draft_count=self._draft_repository.count(),
-            approval_route=self._compute_approval_route(final_calc),
+            approval_route=approval_route,
+            risk_reasons=final_calc.risk_reasons,
+            over_budget_amount_cny=final_calc.over_budget_amount_cny,
+            status_badge_label=status_badge_label,
         )
 
     def _compute_approval_route(
         self,
         calculation: ReplenishmentCalculation,
     ) -> ApprovalRoute | None:
-        """仅在试算成功、建议数量 > 0 且整箱后人民币货值 > 0 时调用 02-A 审批路由函数。"""
+        """仅在试算成功、建议数量 > 0 且整箱后人民币货值 > 0 时调用审批路由函数（含超预算升级）。"""
         if (
             calculation.status != CalculationStatus.OK
             or calculation.suggested_qty is None
@@ -190,7 +201,10 @@ class ReplenishmentSimulationService:
             or calculation.cargo_value_cny <= Decimal("0")
         ):
             return None
-        return determine_approval_route(calculation.cargo_value_cny)
+        return determine_effective_approval_route(
+            calculation.cargo_value_cny,
+            over_budget=calculation.is_over_budget,
+        )
 
     def _resolve_existing_draft(
         self,
@@ -199,13 +213,14 @@ class ReplenishmentSimulationService:
         calculation: ReplenishmentCalculation,
         existing_draft: ReplenishmentDraft,
     ) -> ReplenishmentSimulationResult:
-        """按 FR-020 / FR-022 校验既有同幂等键草稿：结果一致则安全复用，否则拦截冲突。"""
+        """按 FR-020 / FR-022 / Alpha Q5 校验既有同幂等键草稿：含预算在内的字段一致才复用。"""
         is_same_result = (
             existing_draft.sku_key == calculation.sku_key
             and existing_draft.as_of == calculation.as_of
             and existing_draft.target_arrival_date == calculation.target_arrival_date
             and existing_draft.suggested_qty == calculation.suggested_qty
             and existing_draft.cargo_value_cny == calculation.cargo_value_cny
+            and existing_draft.budget_cny == calculation.budget_cny
         )
         if is_same_result:
             replay_steps = calculation.calculation_steps + (
@@ -221,16 +236,19 @@ class ReplenishmentSimulationService:
                 is_idempotent_replay=True,
                 draft_count=self._draft_repository.count(),
                 approval_route=self._compute_approval_route(replayed_calc),
+                risk_reasons=replayed_calc.risk_reasons,
+                over_budget_amount_cny=replayed_calc.over_budget_amount_cny,
+                status_badge_label="超预算，待审批" if replayed_calc.is_over_budget else None,
             )
 
-        # 同请求标识但数量/商品/货值冲突：按 FR-020 与 FR-022 拦截停止
+        # 同请求标识但商品/数量/货值/预算冲突：拦截停止且保留原草稿
         conflict_msg = (
             f"请求标识「{idempotency_key}」已关联模拟草稿 {existing_draft.draft_id}"
             f"（商品 {existing_draft.sku_key}，建议量 {existing_draft.suggested_qty} 件，"
-            f"货值 {format_cny(existing_draft.cargo_value_cny)}），"
+            f"货值 {format_cny(existing_draft.cargo_value_cny)}，预算 {format_cny(existing_draft.budget_cny)}），"
             f"与本次试算结果（商品 {calculation.sku_key}，建议量 {calculation.suggested_qty} 件，"
-            f"货值 {format_cny(calculation.cargo_value_cny)}）冲突；"
-            "按 FR-020 / FR-022 停止试算，原草稿保持不变，未新建草稿。"
+            f"货值 {format_cny(calculation.cargo_value_cny)}，预算 {format_cny(calculation.budget_cny)}）冲突；"
+            "按 FR-020 / FR-022 / Alpha Q5 停止试算，原草稿保持不变，未新建草稿。"
         )
         conflict_steps = calculation.calculation_steps + (f"9. 【幂等冲突拦截】{conflict_msg}",)
         stopped_calc = replace(
