@@ -585,3 +585,29 @@ console.log(JSON.stringify({ realMock, fakeMock, errorFlag }));
     assert "模拟数据" in payload["fakeMock"]
     assert "真实模型＋模拟业务数据" not in payload["errorFlag"]
     assert "真实 DeepSeek 模型" not in payload["errorFlag"]
+
+
+def test_frontend_masks_cjk_adjacent_grouped_and_mixed_separator_phones() -> None:
+    script = r"""
+const { redactSensitiveText } = require(process.argv[1]);
+const samples = [
+  "请联系138 0013.8000谢谢",
+  "请联系138 0013 8000谢谢",
+  "请联系13800138000谢谢",
+  "电话：138.00138000",
+  "邮箱buyer@example.com谢谢",
+  "SKU: 13800138000",
+  "2026-09-16 0.545181818181818",
+  "2026-12-26 09:58 UTC",
+];
+console.log(JSON.stringify(samples.map((s) => redactSensitiveText(s).text)));
+"""
+    results = _run_node_json(script)
+    assert results[0] == "请联系[电话已遮蔽]谢谢"
+    assert results[1] == "请联系[电话已遮蔽]谢谢"
+    assert results[2] == "请联系[电话已遮蔽]谢谢"
+    assert results[3] == "电话：[电话已遮蔽]"
+    assert results[4] == "邮箱[邮箱已遮蔽]谢谢"
+    assert results[5] == "SKU: 13800138000"
+    assert results[6] == "2026-09-16 0.545181818181818"
+    assert results[7] == "2026-12-26 09:58 UTC"

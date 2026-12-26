@@ -620,3 +620,80 @@ def test_mixed_separator_phones_are_masked_at_all_model_and_response_boundaries(
     )
     pos_sent = pos_client.requests[0]["messages"][-1]["content"]
     assert pos_sent == "2026-09-16 0.545181818181818；更新时间 2026-12-26 09:58 UTC；SKU: 13800138000"
+
+
+def test_cjk_adjacent_phone_email_and_grouped_numbers_are_masked_at_all_boundaries():
+    from ecommerce_agent_platform.context.agent_orchestrator.tools import ToolOutcome
+
+    cjk_cases = (
+        ("请联系13800138000谢谢", "13800138000", "[已隐去电话]"),
+        ("电话13800138000", "13800138000", "[已隐去电话]"),
+        ("电话：13800138000", "13800138000", "[已隐去电话]"),
+        ("请联系138 0013.8000谢谢", "0013.8000", "[已隐去电话]"),
+        ("请联系138 0013 8000谢谢", "138 0013 8000", "[已隐去电话]"),
+        ("电话：138.00138000", "138.00138000", "[已隐去电话]"),
+        ("请联系138.00138000谢谢", "138.00138000", "[已隐去电话]"),
+        ("电话：13800138000，请回电", "13800138000", "[已隐去电话]"),
+        ("邮箱buyer@example.com谢谢", "buyer@example.com", "[已隐去邮箱]"),
+        ("联系buyer@example.com.cn请查收", "buyer@example.com.cn", "[已隐去邮箱]"),
+        ("电话：0.13800138000", "0.13800138000", "[已隐去电话]"),
+    )
+
+    # 1. 本轮用户输入 + 历史消息均须在服务端独立遮蔽（不依赖前端）
+    for sample, forbidden, marker in cjk_cases:
+        client = ScriptedClient([{"role": "assistant", "content": "已按脱敏内容处理"}])
+        res = AgentOrchestrator(client=client).handle_turn(
+            sample,
+            history=[{"role": "user", "content": f"历史{sample}"}],
+            mode="mock",
+        ).to_dict()
+        sent = json.dumps(client.requests[0]["messages"], ensure_ascii=False)
+        assert forbidden not in sent, (sample, sent)
+        assert marker in sent, (sample, sent)
+        assert res["real_model_succeeded"] is False
+
+    # 2. 工具结果文本 + 模型返回消息均须独立遮蔽，且保留业务日期、时间、比率、SKU
+    class CjkPiiDispatcher:
+        def dispatch(self, *args, **kwargs):
+            return ToolOutcome(
+                "success",
+                {
+                    "note": "请联系138 0013.8000谢谢，邮箱buyer@example.com谢谢，观察日2026-09-16，比率0.545181818181818",
+                    "updated_at": "2026-12-26 09:58 UTC",
+                },
+                ({"label": "offline_demo"},),
+                "not_requested",
+            )
+
+    client2 = ScriptedClient([
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": "call-cjk-pii",
+                "type": "function",
+                "function": {"name": "agent_profit_reconciliation", "arguments": "{\"dataset_id\":\"normal\"}"},
+            }],
+        },
+        {
+            "role": "assistant",
+            "content": "电话13800138000及邮箱buyer@example.com谢谢，SKU: 13800138000，2026-09-16 0.545181818181818",
+            "tool_calls": [],
+        },
+    ])
+    out = AgentOrchestrator(client=client2, dispatcher=CjkPiiDispatcher()).handle_turn(
+        "检查中文紧邻脱敏",
+        mode="mock",
+    ).to_dict()
+    second_req = json.dumps(client2.requests[1]["messages"], ensure_ascii=False)
+    for frag in ("138 0013.8000", "0013.8000", "buyer@example.com"):
+        assert frag not in second_req, second_req
+    assert "2026-09-16" in second_req
+    assert "0.545181818181818" in second_req
+    assert "2026-12-26 09:58 UTC" in second_req
+    assert "[已隐去电话]" in out["reply"]
+    assert "[已隐去邮箱]" in out["reply"]
+    assert "buyer@example.com" not in out["reply"]
+    assert "电话13800138000" not in out["reply"]
+    assert "SKU: 13800138000" in out["reply"]
+    assert "2026-09-16 0.545181818181818" in out["reply"]

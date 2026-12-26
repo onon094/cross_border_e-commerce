@@ -28,10 +28,17 @@ _ISO_DATE = re.compile(
 _SINGLE_DOT_DECIMAL = re.compile(
     r"(?<![A-Za-z0-9.+_-])-?\d+\.\d+(?![A-Za-z0-9.+_-])"
 )
-_EMAIL = re.compile(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b")
-_PHONE_SPAN = re.compile(
-    r"(?<!\w)(?:\(\d{2,4}\)\s*|\+?\d)[\d .()\-]{6,}\d(?!\w)"
+_EMAIL = re.compile(
+    r"(?i)(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9_-])"
 )
+_PHONE_SPAN = re.compile(
+    r"(?<![A-Za-z0-9_])(?:\(\d{2,4}\)\s*|\+?\d)[\d .()\-]{6,}\d(?![A-Za-z0-9_])"
+)
+_PHONE_PREFIX_LABEL = re.compile(
+    r"(?:联系电话|手机号|手机|电话|座机|传真|tel|phone|mobile|call|fax)\s*(?:[:：]|是)?\s*$",
+    re.IGNORECASE,
+)
+_CN_DOT_MOBILE = re.compile(r"^1[3-9]\d\.\d{8}$")
 _STRUCTURED_DATE_KEYS = frozenset({
     "as_of",
     "date",
@@ -146,14 +153,18 @@ class AddressRedactionRequired(ValueError):
     """Raised when address-like text remains after conservative redaction."""
 
 
-def _is_safe_phone_span(span: str) -> bool:
-    """仅当整个号码跨度的每一段均为合法 ISO 日期或单点有限小数时才豁免脱敏。"""
+def _is_safe_phone_span(span: str, *, prefix: str = "") -> bool:
+    """仅当整段号码跨度未紧跟电话标签、非点分手机号，且每段均为合法日期或单点小数时才豁免。"""
+    if _PHONE_PREFIX_LABEL.search(prefix):
+        return False
     tokens = span.split()
     if not tokens:
         return False
     for token in tokens:
         if _ISO_DATE.fullmatch(token) and _is_valid_calendar_date(token):
             continue
+        if _CN_DOT_MOBILE.fullmatch(token):
+            return False
         if _is_valid_finite_decimal(token):
             continue
         return False
@@ -175,8 +186,9 @@ def anonymize_text(text: str) -> str:
         return hold(match) if _is_valid_iso_datetime(candidate) else candidate
 
     def handle_phone_span(match: re.Match[str]) -> str:
-        # 必须按完整候选跨度判定，严禁把号码内部的「555.2671」「0013.8000」提前豁免为小数
-        return hold(match) if _is_safe_phone_span(match.group(0)) else "[已隐去电话]"
+        # 必须按完整候选跨度与前导标签判定，严禁把号码内部片段豁免为小数
+        prefix = match.string[max(0, match.start() - 24):match.start()]
+        return hold(match) if _is_safe_phone_span(match.group(0), prefix=prefix) else "[已隐去电话]"
 
     value = _IDENTIFIER.sub(hold, text)
     value = _EMAIL.sub("[已隐去邮箱]", value)
