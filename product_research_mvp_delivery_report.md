@@ -57,3 +57,35 @@ PYTHONPATH=src ~/pr-venv/bin/python -X utf8 -m pytest -q tests/
 
 ## 文件清单
 见包内目录；核心：money.py / models.py / profit.py / scoring.py / providers.py / pipeline.py / __init__.py / DEPENDENCIES.md、product_research_tab.py、3 份 fixtures JSON、config.json、4 份测试文件、README.md、本报告。
+
+## 返修 PR-01/PR-02（2026-12-26）
+
+依据 Codex 独立功能测试（集成提交 3e9a9c0，837 项全过但异常场景未过）一次性返修两项，只改 product_research 独占目录与本模块测试，金额继续 Decimal 禁 float，未改公共文件与他线模块。
+
+### PR-01（阻断）：费用空白/非法按 0 兜底高估利润
+- 问题：默认售价 30、采购价 8、非采购费用 15 改为空或 `bad` 运行，状态 ok、利润 7→22。
+- 根因：页面 `fees={"其他费用": fees_total} if fees_total else {}`，空白/非法时 `_money_input` 返回 None → `fees={}`；`profit.calculate_profit` 空 fees 按 0 合计。
+- 修复：`profit.py` 中 fees 为 None/空 dict/任一值为 None → missing 记「非采购费用缺失，利润待核实（不按 0 兜底）」，fees_total/最高采购价/净利润/利润率全 None，status=pending_verification；明确填 Money(0) 合法正常计算。页面恒传 `{"其他费用": fees_total}`（含 None），非法文本保留 st.error 且与空白同为缺失阻断。流水线第 9 步：profit.status != ok 时建议强制「待核实」、step9 pending（总分可保留展示），修正费用后恢复确定建议。
+- 验证：空白/非法 → 利润步 pending、无 22 利润、建议待核实；费用明确 0 → 净利 22.00 USD 合法；改回 15 → 净利 7.00 USD、利润率 23.33%、建议恢复谨慎。
+
+### PR-02（高）：换关键词仍串用演示商品数据
+- 问题：输入 `wireless keyboard` 仍返回 pet water fountain 趋势与饮水机竞品，报告沿用新关键词。
+- 根因：`providers.collect_sources` 无条件加载 Mock、`pipeline` 无条件加载 extras，均不校验关键词/站点与夹具匹配。
+- 修复：定义演示样例匹配（`pet water fountain` + `US`，规范化 strip/小写/多空格折叠）。需要 Mock 时（离线或在线失败降级）先校验，未命中 → 该源不返回演示数据（candidates 空、trend 空序列），SourceStatus mode=「未命中」、status=pending_verification、simulated=False，原因明确「无对应模拟样例…请切回演示词或待核实，禁止串用其他商品数据」；在线真实成功数据不受影响，单源失败降级同样校验、另一源真实数据保留。extras 仅命中演示样例才加载，未命中类目/评论/关键词/供应商各步待核实（显式传入 extras 尊重调用方）。页面未命中明确报错提示并引导切回 pet water fountain/US，竞品为空显示待核实文案。跨站点（pet water fountain + UK）离线同样未命中。
+- 验证：wireless keyboard 离线 → 候选/趋势/extras 全待核实、报告不含 B0DEMO/DemoPaws 演示竞品；在线单源失败+未命中不串用、双源失败+未命中双源均不串用；演示词+US 离线原行为不变（九步、72.75、净利 7）。
+
+### 改动文件
+- `src/ecommerce_agent_platform/context/product_research/profit.py`
+- `src/ecommerce_agent_platform/context/product_research/providers.py`
+- `src/ecommerce_agent_platform/context/product_research/pipeline.py`
+- `src/ecommerce_agent_platform/interface/streamlit/pages/product_research_tab.py`
+- 新增回归测试 `tests/integration/test_product_research_pr01_pr02_regression.py`（14 项：PR-01 单元/页面、PR-02 单元/集成/页面、跨站点、单源/双源失败）
+- 本报告
+
+### 测试结果（如实）
+```bash
+cd ~/workspace/product-research-mvp
+PYTHONPATH=src ~/pr-venv/bin/python -X utf8 -m pytest -q tests/
+# 34 passed（原 20 + 新增 14），0 失败
+```
+全仓库 837 项全量在云端独立包无法运行，**未声称已跑 837**；请 Codex 在集成分支复验全量 `python -X utf8 -m pytest -q` 并按 PR-01/PR-02 复现步骤回归异常场景。

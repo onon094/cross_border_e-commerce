@@ -59,6 +59,26 @@ def load_mock_trends() -> dict:
     return json.loads((d / "google_trends_mock.json").read_text(encoding="utf-8"))
 
 
+DEMO_KEYWORD = "pet water fountain"
+DEMO_MARKETPLACE = "US"
+
+
+def _normalize_keyword(keyword: str) -> str:
+    return " ".join((keyword or "").strip().lower().split())
+
+
+def matches_demo_sample(keyword: str, marketplace: str = "US") -> bool:
+    """PR-02：离线/降级模拟样例仅对应演示词+演示站点，规范化后严格匹配。"""
+    return (_normalize_keyword(keyword) == DEMO_KEYWORD
+            and (marketplace or "").strip().upper() == DEMO_MARKETPLACE)
+
+
+def _unmatched_reason(keyword: str, marketplace: str, failure: str | None) -> str:
+    base = (f"无对应模拟样例：关键词「{keyword}」/站点「{marketplace}」未命中演示样例"
+            f"（{DEMO_KEYWORD} / {DEMO_MARKETPLACE}），请切回演示词或待核实，禁止串用其他商品数据")
+    return f"{failure}；{base}" if failure else base
+
+
 def load_mock_extras() -> dict:
     """评论/关键词/供应商等演示夹具（全部模拟标注）。"""
     d = _fixtures_dir()
@@ -263,11 +283,18 @@ def collect_sources(keyword: str, marketplace: str = "US", online: bool = False,
         else:
             amazon_failure = amazon_failure or getattr(crawler, "last_error", None) or "Amazon 无结果"
     if not candidates:
-        mock = load_mock_amazon()
-        candidates = [Candidate.from_dict(d) for d in mock]
-        reason = amazon_failure if online else "离线模式（默认），使用模拟数据"
-        statuses.append(SourceStatus("amazon", "模拟", now_iso(), reason, True,
-                                     "stop" if online else "ok"))
+        if matches_demo_sample(keyword, marketplace):
+            mock = load_mock_amazon()
+            candidates = [Candidate.from_dict(d) for d in mock]
+            reason = amazon_failure if online else "离线模式（默认），使用模拟数据"
+            statuses.append(SourceStatus("amazon", "模拟", now_iso(), reason, True,
+                                         "stop" if online else "ok"))
+        else:
+            # PR-02：未命中演示样例不串用其他商品数据，候选为空标待核实
+            statuses.append(SourceStatus(
+                "amazon", "未命中", now_iso(),
+                _unmatched_reason(keyword, marketplace, amazon_failure),
+                False, "pending_verification"))
 
     # --- Google Trends ---
     trend: TrendSeries | None = None
@@ -284,14 +311,28 @@ def collect_sources(keyword: str, marketplace: str = "US", online: bool = False,
         else:
             trends_failure = trends_failure or getattr(provider, "last_error", None) or "Google Trends 无结果"
     if trend is None:
-        trend = TrendSeries.from_dict(load_mock_trends())
-        reason = trends_failure if online else "离线模式（默认），使用模拟数据"
-        statuses.append(SourceStatus("google_trends", "模拟", now_iso(), reason, True,
-                                     "stop" if online else "ok"))
+        if matches_demo_sample(keyword, marketplace):
+            trend = TrendSeries.from_dict(load_mock_trends())
+            reason = trends_failure if online else "离线模式（默认），使用模拟数据"
+            statuses.append(SourceStatus("google_trends", "模拟", now_iso(), reason, True,
+                                         "stop" if online else "ok"))
+        else:
+            trend = TrendSeries(keyword=keyword, points=[], direction=None,
+                                evidence="无对应模拟样例，趋势待核实，不串用其他商品趋势")
+            statuses.append(SourceStatus(
+                "google_trends", "未命中", now_iso(),
+                _unmatched_reason(keyword, marketplace, trends_failure),
+                False, "pending_verification"))
 
     contains_simulated = any(s.simulated for s in statuses)
+    if contains_simulated:
+        overall_label = "含模拟"
+    elif any(s.mode == "未命中" for s in statuses):
+        overall_label = "待核实（未命中演示样例）"
+    else:
+        overall_label = "实时"
     return {
         "candidates": candidates, "trend": trend, "statuses": statuses,
         "contains_simulated": contains_simulated,
-        "overall_label": "含模拟" if contains_simulated else "实时",
+        "overall_label": overall_label,
     }
