@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "provider": "deepseek",
+  "model": "deepseek-chat",
+  "api_key_env": "DEEPSEEK_API_KEY",
+  "base_url_env": "DEEPSEEK_BASE_URL",
+  "timeout_seconds": 30,
+  "simulation_default_selected": false,
+  "max_tool_rounds": 3,
+  "max_tool_calls_per_turn": 8,
+  "enabled_modules": [
+    "supply_chain",
+    "product_research",
+    "profit_reconciliation",
+    "advertising_operations",
+    "customer_service"
+  ],
+  "external_writes_enabled": false,
+  "allowed_external_actions": []
+}

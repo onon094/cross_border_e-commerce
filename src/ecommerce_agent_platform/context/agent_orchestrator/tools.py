@@ -1,0 +1,429 @@
+"""Strict, side-effect-limited dispatch to the five existing business modules."""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Mapping
+
+from ecommerce_agent_platform.context.agent_orchestrator.anonymization import anonymize_text
+from ecommerce_agent_platform.context.customer_service.application.service import CustomerService
+from ecommerce_agent_platform.context.customer_service.domain.models import Period
+from ecommerce_agent_platform.context.product_research.pipeline import ResearchInput, run_research
+from ecommerce_agent_platform.context.profit_reconciliation.application.service import (
+    DashboardQuery,
+    ProfitReconciliationService,
+)
+from ecommerce_agent_platform.context.supply_chain.domain.replenishment.calculator import calculate_replenishment
+from ecommerce_agent_platform.context.supply_chain.infrastructure.mock_snapshot_repository import (
+    JsonFileReplenishmentSnapshotRepository,
+)
+from ecommerce_agent_platform.context.advertising_operations.decisions import (
+    diagnose_advertising,
+    propose_change,
+)
+from ecommerce_agent_platform.context.agent_orchestrator.contracts import json_safe
+
+
+@dataclass(frozen=True)
+class ToolOutcome:
+    status: str
+    result: Any
+    sources: tuple[dict[str, Any], ...]
+    approval_status: str = "not_requested"
+
+
+class ToolCallValidationError(ValueError):
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        super().__init__(message)
+
+
+_TOOLS: tuple[dict[str, Any], ...] = (
+    {
+        "type": "function",
+        "function": {
+            "name": "agent_supply_chain",
+            "description": "列出本地补货快照或计算补货建议；只读现有快照，不生成订单、不提交采购、不执行 ERP 或付款。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "operation": {"type": "string", "enum": ["list_snapshots", "replenishment_preview"]},
+                    "snapshot_id": {"type": "string"},
+                },
+                "required": ["operation"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "agent_product_research",
+            "description": "运行指定关键词的离线选品分析。只在用户已显式选择模拟数据时调用；不联网、不下单，供应商仅为线索。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "keyword": {"type": "string"},
+                    "marketplace": {"type": "string"},
+                    "as_of": {"type": "string", "description": "ISO 日期 YYYY-MM-DD"},
+                },
+                "required": ["keyword"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "agent_profit_reconciliation",
+            "description": "读取本地利润/对账数据集并进行确定性分析；不执行退款、财务修正或资金操作。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "dataset_id": {"type": "string", "enum": ["normal", "missing"]},
+                    "store_id": {"type": "string"},
+                    "sku_key": {"type": "string"},
+                    "currency": {"type": "string", "enum": ["USD", "CNY"]},
+                    "period_start": {"type": "string", "description": "ISO 日期 YYYY-MM-DD"},
+                    "period_end": {"type": "string", "description": "ISO 日期 YYYY-MM-DD"},
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "agent_advertising_operations",
+            "description": "可诊断用户输入或本地演示记录，也可生成广告变更提案；绝不改动广告账户或投放。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "operation": {"type": "string", "enum": ["diagnose", "propose_change"]},
+                    "records": {"type": "array", "items": {"type": "object"}},
+                    "change_type": {"type": "string", "enum": ["bid", "budget", "negative_keyword"]},
+                    "target_id": {"type": "string"},
+                    "proposed_value": {},
+                    "rationale": {"type": "string"},
+                    "owner": {"type": "string"},
+                },
+                "required": ["operation"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "agent_customer_service",
+            "description": "列出演示工单、分析客服工单并生成脱敏回复草稿，或计算退货指标；不发送消息、不退款。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "operation": {"type": "string", "enum": ["list_tickets", "analyze_ticket", "return_metrics"]},
+                    "ticket_id": {"type": "string"},
+                    "store_id": {"type": "string"},
+                    "sku_key": {"type": "string"},
+                    "period_start": {"type": "string", "description": "ISO 日期 YYYY-MM-DD"},
+                    "period_end": {"type": "string", "description": "ISO 日期 YYYY-MM-DD"},
+                },
+                "required": ["operation"],
+                "additionalProperties": False,
+            },
+        },
+    },
+)
+
+_TOOL_BY_NAME = {item["function"]["name"]: item for item in _TOOLS}
+
+
+def tool_definitions() -> list[dict[str, Any]]:
+    """Return fresh provider-schema copies for the five fixed allowlisted tools."""
+    return json.loads(json.dumps(_TOOLS))
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _redact_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return anonymize_text(value)
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _redact_value(item) for key, item in value.items()}
+    return value
+
+
+def parse_and_validate_arguments(tool_name: str, raw_arguments: Any) -> dict[str, Any]:
+    if tool_name not in _TOOL_BY_NAME:
+        raise ToolCallValidationError("illegal_tool_call", "工具不在 allowlist 中")
+    if isinstance(raw_arguments, str):
+        try:
+            arguments = json.loads(raw_arguments)
+        except json.JSONDecodeError:
+            raise ToolCallValidationError("invalid_tool_arguments", "工具参数不是有效 JSON") from None
+    else:
+        arguments = raw_arguments
+    if not isinstance(arguments, dict):
+        raise ToolCallValidationError("invalid_tool_arguments", "工具参数必须是 JSON 对象")
+    spec = _TOOL_BY_NAME[tool_name]["function"]["parameters"]
+    allowed = set(spec["properties"])
+    unknown = sorted(set(arguments) - allowed)
+    if unknown:
+        raise ToolCallValidationError("invalid_tool_arguments", f"包含未允许参数：{', '.join(unknown)}")
+    missing = [name for name in spec.get("required", []) if name not in arguments]
+    if missing:
+        raise ToolCallValidationError("missing_required_fields", "缺少必填参数")
+    for name, value in arguments.items():
+        expected = spec["properties"].get(name, {}).get("type")
+        if expected == "string" and not isinstance(value, str):
+            raise ToolCallValidationError("invalid_tool_arguments", f"{name} 必须是字符串")
+        if expected == "array" and (not isinstance(value, list) or any(not isinstance(item, dict) for item in value)):
+            raise ToolCallValidationError("invalid_tool_arguments", f"{name} 必须是对象数组")
+        enum = spec["properties"].get(name, {}).get("enum")
+        if enum is not None and value not in enum:
+            raise ToolCallValidationError("invalid_tool_arguments", f"{name} 不是允许值")
+    return _redact_value(arguments)
+
+
+def required_fields(tool_name: str, arguments: Mapping[str, Any]) -> tuple[str, ...]:
+    operation = arguments.get("operation")
+    required: tuple[str, ...] = ()
+    if tool_name == "agent_supply_chain" and operation == "replenishment_preview":
+        required = ("snapshot_id",)
+    elif tool_name == "agent_product_research":
+        required = ("keyword",)
+    elif tool_name == "agent_advertising_operations" and operation == "propose_change":
+        required = ("change_type", "target_id", "proposed_value", "rationale")
+    elif tool_name == "agent_customer_service":
+        if operation == "analyze_ticket":
+            required = ("ticket_id",)
+        elif operation == "return_metrics":
+            required = ("store_id", "sku_key", "period_start", "period_end")
+    return tuple(field for field in required if field not in arguments or arguments[field] in (None, ""))
+
+
+def needs_simulation_selection(tool_name: str, arguments: Mapping[str, Any]) -> bool:
+    """Only a user-provided ad proposal is runnable without local demo data."""
+    return not (
+        tool_name == "agent_advertising_operations"
+        and arguments.get("operation") == "propose_change"
+    )
+
+
+def _root() -> Path:
+    return Path(__file__).resolve().parents[4]
+
+
+def _read_advertising_demo() -> dict[str, Any]:
+    path = _root() / "config" / "agent_chat" / "advertising_demo.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _parse_date(value: Any, field: str) -> date:
+    if not isinstance(value, str):
+        raise ValueError(f"{field} 必须是 YYYY-MM-DD 日期")
+    return date.fromisoformat(value)
+
+
+class AgentToolDispatcher:
+    """Invoke only the five existing modules, under an explicit simulation gate."""
+
+    def dispatch(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        *,
+        simulation_selected: bool,
+    ) -> ToolOutcome:
+        if tool_name not in _TOOL_BY_NAME:
+            raise ToolCallValidationError("illegal_tool_call", "工具不在 allowlist 中")
+        if needs_simulation_selection(tool_name, arguments) and not simulation_selected:
+            raise ToolCallValidationError(
+                "simulation_required",
+                "该模块只提供本地演示数据；请先由用户显式选择模拟数据",
+            )
+        handler = {
+            "agent_supply_chain": self._supply_chain,
+            "agent_product_research": self._product_research,
+            "agent_profit_reconciliation": self._profit_reconciliation,
+            "agent_advertising_operations": self._advertising_operations,
+            "agent_customer_service": self._customer_service,
+        }[tool_name]
+        return handler(arguments)
+
+    @staticmethod
+    def _supply_chain(arguments: Mapping[str, Any]) -> ToolOutcome:
+        from ecommerce_agent_platform.context.supply_chain.domain.replenishment.calculator import calculate_replenishment
+        from ecommerce_agent_platform.context.supply_chain.infrastructure.mock_snapshot_repository import JsonFileReplenishmentSnapshotRepository
+
+        repo = JsonFileReplenishmentSnapshotRepository()
+        operation = arguments.get("operation")
+        if operation == "list_snapshots":
+            snapshots = repo.list_snapshots()
+            rows = [
+                {
+                    "snapshot_id": str(getattr(item, "snapshot_id", getattr(item, "sku_key", ""))),
+                    "sku_key": str(getattr(item, "sku_key", "")),
+                }
+                for item in snapshots
+            ]
+            return ToolOutcome(
+                "success",
+                {"snapshots": rows, "note": "本地模拟快照；只读列出"},
+                ({"label": "config/demo_replenishment_snapshots.json", "is_mock": True},),
+            )
+        snapshot_id = str(arguments["snapshot_id"])
+        snapshot = repo.get_by_id(snapshot_id)
+        calculation = calculate_replenishment(snapshot)
+        return ToolOutcome(
+            "success",
+            {
+                "snapshot_id": snapshot_id,
+                "calculation": json_safe(calculation),
+                "note": "确定性补货建议；本次未创建采购单或草稿、未提交审批、未下单",
+            },
+            ({"label": "config/demo_replenishment_snapshots.json", "is_mock": True},),
+        )
+
+    @staticmethod
+    def _product_research(arguments: Mapping[str, Any]) -> ToolOutcome:
+        keyword = arguments["keyword"].strip()
+        if not keyword:
+            raise ValueError("keyword 不能为空")
+        as_of = arguments.get("as_of") or date.today().isoformat()
+        result = run_research(
+            ResearchInput(
+                keyword=keyword,
+                marketplace=arguments.get("marketplace", "US").upper(),
+                as_of=as_of,
+                online=False,
+            )
+        )
+        statuses = getattr(result, "statuses", [])
+        sources = []
+        for status in statuses:
+            label = getattr(status, "source", None) or getattr(status, "name", None) or "offline research"
+            sources.append({"label": str(label), "is_mock": bool(getattr(status, "is_mock", result.contains_simulated))})
+        if not sources:
+            sources = [{"label": "product_research offline pipeline", "is_mock": bool(result.contains_simulated)}]
+        return ToolOutcome(
+            "success",
+            json_safe(result),
+            tuple(sources),
+            "not_requested",
+        )
+
+    @staticmethod
+    def _profit_reconciliation(arguments: Mapping[str, Any]) -> ToolOutcome:
+        dataset_id = arguments.get("dataset_id", "normal")
+        query_values: dict[str, Any] = {
+            "dataset_id": dataset_id,
+            "store_id": arguments.get("store_id"),
+            "sku_key": arguments.get("sku_key"),
+            "currency": arguments.get("currency", "USD"),
+            "restore_missing": False,
+        }
+        if arguments.get("period_start"):
+            query_values["period_start"] = _parse_date(arguments["period_start"], "period_start")
+        if arguments.get("period_end"):
+            query_values["period_end"] = _parse_date(arguments["period_end"], "period_end")
+        query = DashboardQuery(**query_values)
+        result = ProfitReconciliationService().analyze(query)
+        source_label = str(getattr(result, "source", f"profit_reconciliation:{dataset_id}"))
+        return ToolOutcome(
+            "success",
+            json_safe(result),
+            ({"label": source_label, "is_mock": bool(getattr(result, "is_mock", True))},),
+            "not_requested",
+        )
+
+    @staticmethod
+    def _advertising_operations(arguments: Mapping[str, Any]) -> ToolOutcome:
+        operation = arguments["operation"]
+        if operation == "propose_change":
+            proposal = propose_change(
+                change_type=arguments["change_type"],
+                target_id=arguments["target_id"],
+                proposed_value=arguments["proposed_value"],
+                rationale=arguments["rationale"],
+                owner=arguments.get("owner", "advertising_owner"),
+                authorized=False,
+            )
+            return ToolOutcome(
+                "suggestion_only",
+                json_safe(proposal),
+                ({"label": "advertising_operations.propose_change", "is_mock": False},),
+                "not_submitted",
+            )
+        if "records" in arguments:
+            records = arguments["records"]
+            source = "user_provided_records"
+            is_mock = False
+        else:
+            demo = _read_advertising_demo()
+            records = demo["records"]
+            source = demo["source"]
+            is_mock = True
+        normalized = []
+        for raw in records:
+            row = dict(raw)
+            for field in ("spend", "attributed_sales", "acos"):
+                if isinstance(row.get(field), str):
+                    row[field] = Decimal(row[field])
+            normalized.append(row)
+        result = diagnose_advertising(normalized, source=source, is_mock=is_mock)
+        return ToolOutcome(
+            "success",
+            json_safe(result),
+            ({"label": source, "is_mock": is_mock},),
+            "not_requested",
+        )
+
+    @staticmethod
+    def _customer_service(arguments: Mapping[str, Any]) -> ToolOutcome:
+        service = CustomerService()
+        operation = arguments["operation"]
+        if operation == "list_tickets":
+            return ToolOutcome(
+                "success",
+                {"ticket_ids": list(service.ticket_ids()), "note": "脱敏离线演示工单"},
+                ({"label": service.bundle.source, "is_mock": service.bundle.is_mock},),
+                "not_requested",
+            )
+        if operation == "analyze_ticket":
+            analysis = service.analyze_ticket(arguments["ticket_id"])
+            audit = getattr(analysis, "audit_record", {}) or {}
+            approval = str(audit.get("native_approval_status", "not_requested"))
+            return ToolOutcome(
+                "success",
+                json_safe(analysis),
+                ({"label": service.bundle.source, "is_mock": service.bundle.is_mock},),
+                approval,
+            )
+        period = Period(
+            _parse_date(arguments["period_start"], "period_start"),
+            _parse_date(arguments["period_end"], "period_end"),
+        )
+        metrics = service.metrics(
+            store_id=arguments["store_id"],
+            sku_key=arguments["sku_key"],
+            period=period,
+        )
+        segments = service.segments(
+            store_id=arguments["store_id"],
+            sku_key=arguments["sku_key"],
+            period=period,
+        )
+        return ToolOutcome(
+            "success",
+            {"metrics": json_safe(metrics), "segments": json_safe(segments)},
+            ({"label": service.bundle.source, "is_mock": service.bundle.is_mock},),
+            "not_requested",
+        )
