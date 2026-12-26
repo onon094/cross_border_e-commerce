@@ -466,6 +466,24 @@
         responseTags.push({ text: `审批状态：${statusLabel(payload.approval_status)}`, variant: pendingApproval ? "is-warn" : "is-ok" });
       }
       if (payload.is_mock === true || responseMode === "mock") responseTags.push({ text: "模拟数据", variant: "is-mock" });
+      if (
+        payload.real_model_succeeded === true &&
+        !payload.error_code &&
+        !payload.error &&
+        status !== "error" &&
+        status !== "missing_api_key" &&
+        status !== "timeout" &&
+        status !== "network_error" &&
+        status !== "provider_error" &&
+        status !== "http_error" &&
+        status !== "invalid_response"
+      ) {
+        if (payload.is_mock === true || responseMode === "mock") {
+          responseTags.push({ text: "真实模型＋模拟业务数据", variant: "is-mock" });
+        } else {
+          responseTags.push({ text: "真实 DeepSeek 模型", variant: "is-ok" });
+        }
+      }
       if (responseTags.length) {
         const statusWrap = el("div", "ac-results");
         appendStatusTags(statusWrap, responseTags);

@@ -78,6 +78,7 @@ class AgentResponse:
     mode: str = "live"
     error_code: str | None = None
     conversation_id: str | None = None
+    real_model_succeeded: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         calls = [call.to_dict() for call in self.tool_calls]
@@ -118,6 +119,7 @@ class AgentResponse:
             "mode": self.mode,
             "error_code": self.error_code,
             "conversation_id": self.conversation_id,
+            "real_model_succeeded": self.real_model_succeeded,
         }
         if self.error_code:
             payload["error"] = self.error_code

@@ -536,3 +536,52 @@ app.destroy();
     assert [set(item["request"]) for item in requests] == [
         {"message", "conversation_id", "mode"}
     ] * 5
+
+
+def test_real_model_label_only_renders_after_verified_real_model_success() -> None:
+    script = _DOM_SHIM + r"""
+const { mount } = require(process.argv[1]);
+async function render(resp) {
+  const root = makeRoot();
+  const app = mount(root, {
+    initialMode: "mock",
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => resp }),
+  });
+  root.querySelector(".ac-input").value = "测试";
+  await root.querySelector(".ac-compose").requestSubmit();
+  const text = root.textContent;
+  app.destroy();
+  return text;
+}
+const realMock = await render({
+  status: "completed",
+  reply: "ok",
+  mode: "mock",
+  is_mock: true,
+  real_model_succeeded: true,
+});
+const fakeMock = await render({
+  status: "completed",
+  reply: "ok",
+  mode: "mock",
+  is_mock: true,
+  real_model_succeeded: false,
+});
+const errorFlag = await render({
+  status: "missing_api_key",
+  reply: "缺密钥",
+  mode: "mock",
+  is_mock: true,
+  error_code: "missing_api_key",
+  real_model_succeeded: true,
+});
+console.log(JSON.stringify({ realMock, fakeMock, errorFlag }));
+"""
+    payload = _run_node_json(script)
+    assert "真实模型＋模拟业务数据" in payload["realMock"]
+    assert "模拟数据" in payload["realMock"]
+    assert "真实模型＋模拟业务数据" not in payload["fakeMock"]
+    assert "真实 DeepSeek 模型" not in payload["fakeMock"]
+    assert "模拟数据" in payload["fakeMock"]
+    assert "真实模型＋模拟业务数据" not in payload["errorFlag"]
+    assert "真实 DeepSeek 模型" not in payload["errorFlag"]

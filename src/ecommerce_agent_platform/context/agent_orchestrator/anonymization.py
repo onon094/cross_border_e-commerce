@@ -1,6 +1,8 @@
 """Buyer-data anonymization that preserves explicitly labeled business identifiers."""
 from __future__ import annotations
 
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 import re
 from typing import Any
 
@@ -10,6 +12,108 @@ from ecommerce_agent_platform.context.customer_service.application.privacy impor
 _IDENTIFIER = re.compile(
     r"(?i)\b(?:SKU|ASIN|ticket(?:\s+id)?|order(?:\s+id)?|record(?:\s+id)?|seller\s+sku|ID)\s*[:：#-]?\s*[A-Z0-9][A-Z0-9_-]{2,}\b"
 )
+_ISO_DATETIME = re.compile(
+    r"(?<![A-Za-z0-9.+-])"
+    r"(?P<y>\d{4})-(?P<m>0[1-9]|1[0-2])-(?P<d>0[1-9]|[12]\d|3[01])"
+    r"[T ](?P<hh>[01]\d|2[0-3]):(?P<mm>[0-5]\d)"
+    r"(?::(?P<ss>[0-5]\d)(?:\.\d+)?)?"
+    r"(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d|\s*UTC)?"
+    r"(?![A-Za-z0-9_-])"
+)
+_ISO_DATE = re.compile(
+    r"(?<![A-Za-z0-9.+_-])"
+    r"(?P<y>\d{4})-(?P<m>0[1-9]|1[0-2])-(?P<d>0[1-9]|[12]\d|3[01])"
+    r"(?![A-Za-z0-9.+_-])"
+)
+_SINGLE_DOT_DECIMAL = re.compile(
+    r"(?<![A-Za-z0-9.+_-])-?\d+\.\d+(?![A-Za-z0-9.+_-])"
+)
+_STRUCTURED_DATE_KEYS = frozenset({
+    "as_of",
+    "date",
+    "listed_on",
+    "target_arrival_date",
+    "estimated_arrival_date",
+    "available_date",
+    "period_start",
+    "period_end",
+    "sales_window_start_date",
+    "sales_window_end_date",
+    "valid_from",
+    "valid_to",
+})
+_STRUCTURED_DATETIME_KEYS = frozenset({
+    "updated_at",
+    "created_at",
+    "collected_at",
+    "generated_at",
+    "decided_at",
+    "timestamp",
+    "order_time",
+    "cached_at",
+})
+_STRUCTURED_DECIMAL_KEYS = frozenset({
+    "contribution_margin",
+    "margin_rate",
+    "acos",
+    "roas",
+    "ctr",
+    "cvr",
+    "growth_rate",
+    "rate",
+    "ratio",
+    "fx_rate",
+    "tax_rate",
+})
+
+
+def _is_valid_calendar_date(text: str) -> bool:
+    try:
+        parsed = date.fromisoformat(text)
+    except ValueError:
+        return False
+    return 1900 <= parsed.year <= 2100
+
+
+def _is_valid_iso_datetime(text: str) -> bool:
+    normalized = text.strip()
+    if normalized.endswith(" UTC"):
+        normalized = normalized[:-4] + "+00:00"
+    elif normalized.endswith("UTC"):
+        normalized = normalized[:-3] + "+00:00"
+    elif normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    normalized = normalized.replace(" ", "T", 1)
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return False
+    return 1900 <= parsed.year <= 2100
+
+
+def _is_valid_finite_decimal(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped or not _SINGLE_DOT_DECIMAL.fullmatch(stripped):
+        return False
+    try:
+        return Decimal(stripped).is_finite()
+    except InvalidOperation:
+        return False
+
+
+def _is_structured_safe_value(field_key: str | None, value: str) -> bool:
+    """结构化字段仅在值严格匹配日期、时间戳或有限小数时跳过电话正则误伤。"""
+    if not field_key:
+        return False
+    low = field_key.lower()
+    stripped = value.strip()
+    if low in _STRUCTURED_DATE_KEYS and _is_valid_calendar_date(stripped):
+        return True
+    if low in _STRUCTURED_DATETIME_KEYS and _is_valid_iso_datetime(stripped):
+        return True
+    if low in _STRUCTURED_DECIMAL_KEYS and _is_valid_finite_decimal(stripped):
+        return True
+    return False
 _JP_PREFECTURE = r"(?:北海道|東京都|京都府|大阪府|[\u4e00-\u9fffぁ-んァ-ヶ]{2,3}県)"
 _ADDRESS_FIELD = re.compile(
     r"(?P<label>shipping\s+address|delivery\s+address|recipient\s+address|postal\s+address|address|住所(?:地)?|所在地|配送先(?:住所)?|お届け先(?:住所)?|届け先|宛先|送付先|配達先|納品先|受取先|郵便番号)"
@@ -48,7 +152,18 @@ def anonymize_text(text: str) -> str:
         protected.append(match.group(0))
         return f"AGENTCHATIDENTIFIER{len(protected) - 1}TOKEN"
 
+    def hold_datetime(match: re.Match[str]) -> str:
+        candidate = match.group(0)
+        return hold(match) if _is_valid_iso_datetime(candidate) else candidate
+
+    def hold_date(match: re.Match[str]) -> str:
+        candidate = match.group(0)
+        return hold(match) if _is_valid_calendar_date(candidate) else candidate
+
     value = _IDENTIFIER.sub(hold, text)
+    value = _ISO_DATETIME.sub(hold_datetime, value)
+    value = _ISO_DATE.sub(hold_date, value)
+    value = _SINGLE_DOT_DECIMAL.sub(hold, value)
     value = redact_pii(value)
     value = _ADDRESS_FIELD.sub(
         lambda match: f"{match.group('label')}{match.group('separator')}[已隐去地址]",
@@ -66,6 +181,15 @@ def has_unredacted_address_like_text(text: str) -> bool:
     if not isinstance(text, str):
         raise TypeError("地址检查只接受字符串")
     candidate = text.replace("[已隐去地址]", "")
+    # 先移除合法 ISO 日期/时间戳，防止「上市日（2026-06-19）」误触发日本「市...1-2-3」地址正则
+    candidate = _ISO_DATETIME.sub(
+        lambda m: " " if _is_valid_iso_datetime(m.group(0)) else m.group(0),
+        candidate,
+    )
+    candidate = _ISO_DATE.sub(
+        lambda m: " " if _is_valid_calendar_date(m.group(0)) else m.group(0),
+        candidate,
+    )
     return any(
         pattern.search(candidate)
         for pattern in (
@@ -87,30 +211,37 @@ def prepare_text_for_model(text: str) -> str:
     return safe
 
 
-def prepare_tree_for_model(value: Any) -> Any:
+def prepare_tree_for_model(value: Any, *, field_key: str | None = None) -> Any:
     """Recursively redact and validate strings before model/UI/tool propagation."""
     if isinstance(value, str):
+        if _is_structured_safe_value(field_key, value):
+            return value
         return prepare_text_for_model(value)
     if isinstance(value, list):
-        return [prepare_tree_for_model(item) for item in value]
+        return [prepare_tree_for_model(item, field_key=field_key) for item in value]
     if isinstance(value, tuple):
-        return [prepare_tree_for_model(item) for item in value]
+        return [prepare_tree_for_model(item, field_key=field_key) for item in value]
     if isinstance(value, dict):
         return {
-            prepare_text_for_model(str(key)): prepare_tree_for_model(item)
+            prepare_text_for_model(str(key)): prepare_tree_for_model(item, field_key=str(key))
             for key, item in value.items()
         }
     return value
 
 
-def anonymize_tree(value: Any) -> Any:
+def anonymize_tree(value: Any, *, field_key: str | None = None) -> Any:
     """Recursively redact string leaves before traces or tool results reach the UI."""
     if isinstance(value, str):
+        if _is_structured_safe_value(field_key, value):
+            return value
         return anonymize_text(value)
     if isinstance(value, list):
-        return [anonymize_tree(item) for item in value]
+        return [anonymize_tree(item, field_key=field_key) for item in value]
     if isinstance(value, tuple):
-        return [anonymize_tree(item) for item in value]
+        return [anonymize_tree(item, field_key=field_key) for item in value]
     if isinstance(value, dict):
-        return {anonymize_text(str(key)): anonymize_tree(item) for key, item in value.items()}
+        return {
+            anonymize_text(str(key)): anonymize_tree(item, field_key=str(key))
+            for key, item in value.items()
+        }
     return value

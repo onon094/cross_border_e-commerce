@@ -214,3 +214,118 @@ def test_supply_chain_preview_resolves_unique_sku_key_and_rejects_missing():
         dispatcher=dispatcher,
     ).handle_turn("试算不存在的 SKU", mode="mock")
     assert missing_res.to_dict()["tool_calls"][0]["status"] == "invalid_tool_arguments"
+
+
+def test_supply_chain_preview_rejects_snapshot_scope_conflicts_and_ambiguity(monkeypatch, tmp_path):
+    from ecommerce_agent_platform.context.supply_chain.infrastructure import mock_snapshot_repository as msr
+
+    dispatcher = AgentToolDispatcher()
+
+    def _run_via_orchestrator(args: dict):
+        class OneCallClient:
+            def __init__(self):
+                self.step = 0
+
+            def complete(self, messages, **kwargs):
+                self.step += 1
+                if self.step == 1:
+                    return {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": "call-scope",
+                            "type": "function",
+                            "function": {
+                                "name": "agent_supply_chain",
+                                "arguments": json.dumps(args, ensure_ascii=False),
+                            },
+                        }],
+                    }
+                return {"role": "assistant", "content": "已返回白色商品结果", "tool_calls": []}
+
+        return AgentOrchestrator(client=OneCallClient(), dispatcher=dispatcher).handle_turn(
+            "试算补货", mode="mock"
+        ).to_dict()
+
+    # 1. Codex 反例组合冲突 + 三类单字段冲突
+    for bad_args, expected_field in (
+        (
+            {
+                "operation": "replenishment_preview",
+                "snapshot_id": "white_tshirt_m",
+                "sku_key": "TEE-RD-S",
+                "warehouse_id": "absent",
+            },
+            "sku_key",
+        ),
+        (
+            {
+                "operation": "replenishment_preview",
+                "snapshot_id": "white_tshirt_m",
+                "sku_key": "TEE-RD-S",
+            },
+            "sku_key",
+        ),
+        (
+            {
+                "operation": "replenishment_preview",
+                "snapshot_id": "white_tshirt_m",
+                "store_id": "store-OTHER",
+            },
+            "store_id",
+        ),
+        (
+            {
+                "operation": "replenishment_preview",
+                "snapshot_id": "white_tshirt_m",
+                "warehouse_id": "absent",
+            },
+            "warehouse_id",
+        ),
+        (
+            {
+                "operation": "replenishment_preview",
+                "snapshot_id": "no_such_snapshot",
+            },
+            "no_such_snapshot",
+        ),
+    ):
+        payload = _run_via_orchestrator(bad_args)
+        assert payload["status"] == "error", bad_args
+        assert payload["error_code"] == "data_read_failed", bad_args
+        assert payload["tool_calls"][0]["status"] == "invalid_tool_arguments", bad_args
+        assert expected_field in payload["tool_calls"][0]["result"]["message"], bad_args
+        assert "calculation" not in payload["tool_calls"][0]["result"], bad_args
+        assert "已返回白色商品结果" not in payload["reply"], bad_args
+
+    # 2. 全字段一致 / 仅 snapshot_id / 仅 sku_key 均正常通过
+    for ok_args in (
+        {
+            "operation": "replenishment_preview",
+            "snapshot_id": "white_tshirt_m",
+            "sku_key": "store-A_T恤_白_M",
+            "store_id": "store-A",
+            "warehouse_id": "US-FBA-01",
+        },
+        {"operation": "replenishment_preview", "snapshot_id": "white_tshirt_m"},
+        {"operation": "replenishment_preview", "sku_key": "TEE-RD-S"},
+    ):
+        outcome = dispatcher.dispatch("agent_supply_chain", ok_args, simulation_selected=True, mode="mock")
+        assert outcome.status == "success", ok_args
+
+    # 3. 同一 sku_key 匹配多条快照且未指定唯一 snapshot_id/店仓时必须受控拒绝
+    orig_path = msr.default_demo_snapshot_path()
+    raw_doc = json.loads(orig_path.read_text(encoding="utf-8"))
+    dup = json.loads(json.dumps(raw_doc["snapshots"][0]))
+    dup["snapshot_id"] = "white_tshirt_m_store_b"
+    dup["store_id"] = "store-B"
+    raw_doc["snapshots"].append(dup)
+    dup_file = tmp_path / "dup_snapshots.json"
+    dup_file.write_text(json.dumps(raw_doc, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(msr, "default_demo_snapshot_path", lambda: dup_file)
+    ambiguous = _run_via_orchestrator(
+        {"operation": "replenishment_preview", "sku_key": "store-A_T恤_白_M"}
+    )
+    assert ambiguous["status"] == "error"
+    assert ambiguous["tool_calls"][0]["status"] == "invalid_tool_arguments"
+    assert "多条本地快照" in ambiguous["tool_calls"][0]["result"]["message"]

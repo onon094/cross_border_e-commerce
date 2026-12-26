@@ -215,6 +215,8 @@ class AgentOrchestrator:
 
         traces: list[ToolTrace] = []
         total_calls = 0
+        model_called_ok = False
+        is_real_deepseek = isinstance(self.client, DeepSeekClient)
         if data_mode in {"erp", "online", "import", "mock"}:
             mode = data_mode
         else:
@@ -241,6 +243,7 @@ class AgentOrchestrator:
                     error_code="invalid_response",
                     mode=mode,
                 )
+            model_called_ok = True
             tool_calls = assistant_message.get("tool_calls") or []
             if not isinstance(tool_calls, list):
                 return self._response("invalid_response", "DeepSeek 的工具调用结构无效。", traces=traces, error_code="invalid_response", mode=mode)
@@ -263,7 +266,13 @@ class AgentOrchestrator:
                 status = "completed"
                 if any(trace.status == "suggestion_only" for trace in traces):
                     status = "suggestion_only"
-                return self._response(status, safe_content, traces=traces, mode=mode)
+                return self._response(
+                    status,
+                    safe_content,
+                    traces=traces,
+                    mode=mode,
+                    real_model_succeeded=(model_called_ok and is_real_deepseek),
+                )
 
             if total_calls + len(tool_calls) > self.max_tool_calls:
                 return self._response(
@@ -629,6 +638,7 @@ class AgentOrchestrator:
         missing_fields: Sequence[str] = (),
         error_code: str | None = None,
         mode: str = "live",
+        real_model_succeeded: bool = False,
     ) -> AgentResponse:
         approval = "not_requested"
         approvals = [trace.approval_status for trace in traces]
@@ -648,6 +658,11 @@ class AgentOrchestrator:
             approval_status=approval,
             mode=mode,
             error_code=error_code,
+            real_model_succeeded=bool(
+                real_model_succeeded
+                and error_code is None
+                and status in {"completed", "suggestion_only", "clarification_needed", "pending_verification"}
+            ),
         )
 
 

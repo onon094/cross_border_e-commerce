@@ -453,3 +453,92 @@ def test_simulation_selection_rejects_truthy_and_falsy_non_boolean_values():
         assert result.to_dict()["is_mock"] is False
 
     assert client.requests == []
+
+
+def test_anonymizer_preserves_valid_dates_times_and_decimals_while_masking_pii():
+    from ecommerce_agent_platform.context.agent_orchestrator.anonymization import (
+        anonymize_text,
+        prepare_tree_for_model,
+    )
+
+    assert anonymize_text("观察日 2026-09-16") == "观察日 2026-09-16"
+    assert anonymize_text("更新时间 2026-12-26T09:58:27Z") == "更新时间 2026-12-26T09:58:27Z"
+    assert anonymize_text("更新时间 2026-12-26 09:58:27+08:00") == "更新时间 2026-12-26 09:58:27+08:00"
+    assert anonymize_text("更新时间 2026-12-26 09:58 UTC") == "更新时间 2026-12-26 09:58 UTC"
+    assert anonymize_text("贡献率 0.545181818181818，利润 1499.25，同比 -0.0323") == (
+        "贡献率 0.545181818181818，利润 1499.25，同比 -0.0323"
+    )
+    # 「上市日（2026-06-19）」不得因合法 ISO 日期被误判为日文地址
+    from ecommerce_agent_platform.context.agent_orchestrator.anonymization import (
+        has_unredacted_address_like_text,
+    )
+    assert not has_unredacted_address_like_text(
+        "90 天窗口起点（2026-06-19）早于上市日（2026-08-18），上市天数不足，淘汰该候选。"
+    )
+    assert has_unredacted_address_like_text("かくう区かくう町1丁目2-3")
+    assert has_unredacted_address_like_text("東京都港区1-2-3")
+
+    # 真实电话、多点电话格式、伪日期长串、邮箱与地址仍须严格遮蔽
+    for raw_pii, marker in (
+        ("电话 13800138000", "[已隐去电话]"),
+        ("致电 +1 (415) 555-2671", "[已隐去电话]"),
+        ("备用 415.555.2671", "[已隐去电话]"),
+        ("编号 1999-01-01-1234", "[已隐去电话]"),
+        ("伪日期 9999-99-99", "[已隐去电话]"),
+        ("联系 buyer@example.com", "[已隐去邮箱]"),
+        ("地址 123 Main Street", "[已隐去地址]"),
+    ):
+        masked = anonymize_text(raw_pii)
+        assert marker in masked, (raw_pii, masked)
+
+    # 结构化字段仅在值合法时放行；伪装在字段名里的 PII 仍必须被遮蔽
+    safe_tree = prepare_tree_for_model({
+        "as_of": "2026-09-16",
+        "updated_at": "2026-12-26 09:58 UTC",
+        "contribution_margin": "0.545181818181818",
+        "bad_date_phone": "138-0013-8000",
+    })
+    assert safe_tree["as_of"] == "2026-09-16"
+    assert safe_tree["updated_at"] == "2026-12-26 09:58 UTC"
+    assert safe_tree["contribution_margin"] == "0.545181818181818"
+    assert "[已隐去电话]" in safe_tree["bad_date_phone"]
+
+    smuggled = prepare_tree_for_model({
+        "as_of": "138-0013-8000",
+        "updated_at": "buyer@example.com",
+        "contribution_margin": "415.555.2671",
+    })
+    assert "[已隐去电话]" in smuggled["as_of"]
+    assert "[已隐去邮箱]" in smuggled["updated_at"]
+    assert "[已隐去电话]" in smuggled["contribution_margin"]
+
+
+def test_real_model_succeeded_flag_distinguishes_real_deepseek_from_fakes_and_errors(monkeypatch):
+    import io
+    from ecommerce_agent_platform.infrastructure.llm.deepseek_client import DeepSeekClient
+
+    # 脚本替身永不标记为真实模型成功
+    fake_res = AgentOrchestrator(
+        client=ScriptedClient([{"role": "assistant", "content": "替身回复"}])
+    ).handle_turn("你好", mode="mock").to_dict()
+    assert fake_res["status"] == "completed"
+    assert fake_res["real_model_succeeded"] is False
+
+    # 缺密钥永不标记为真实模型成功
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    missing_res = AgentOrchestrator(
+        client=DeepSeekClient(opener=lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("不应联网")))
+    ).handle_turn("你好", mode="mock").to_dict()
+    assert missing_res["status"] == "missing_api_key"
+    assert missing_res["real_model_succeeded"] is False
+
+    # DeepSeekClient 成功返回 assistant 消息时才置 True
+    def ok_opener(request, timeout):
+        return io.BytesIO(json.dumps({"choices": [{"message": {"role": "assistant", "content": "真实回复"}}]}).encode("utf-8"))
+
+    real_res = AgentOrchestrator(
+        client=DeepSeekClient(api_key="unit-test-placeholder", opener=ok_opener)
+    ).handle_turn("你好", mode="mock").to_dict()
+    assert real_res["status"] == "completed"
+    assert real_res["real_model_succeeded"] is True
+    assert real_res["is_mock"] is True

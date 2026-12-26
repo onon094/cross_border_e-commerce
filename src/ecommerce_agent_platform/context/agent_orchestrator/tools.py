@@ -427,7 +427,13 @@ class AgentToolDispatcher:
         raw_snapshot_id = arguments.get("snapshot_id")
         if isinstance(raw_snapshot_id, str) and raw_snapshot_id.strip():
             snapshot_id = raw_snapshot_id.strip()
-            snapshot = repo.get_by_id(snapshot_id)
+            try:
+                snapshot = repo.get_by_id(snapshot_id)
+            except KeyError:
+                raise ToolCallValidationError(
+                    "invalid_tool_arguments",
+                    f"未找到编号为 {snapshot_id!r} 的本地快照，请先列出快照并核实 snapshot_id",
+                ) from None
         else:
             sku_key = str(arguments.get("sku_key") or "").strip()
             if not sku_key:
@@ -456,6 +462,26 @@ class AgentToolDispatcher:
                 )
             snapshot = matches[0]
             snapshot_id = snapshot.snapshot_id
+
+        # 无论按 snapshot_id 还是按 sku_key 定位，都逐项校验所有显式传入的范围字段，防止串商品返回
+        scope_conflicts: list[str] = []
+        for field_name, actual_value in (
+            ("sku_key", snapshot.sku_key),
+            ("store_id", snapshot.store_id),
+            ("warehouse_id", snapshot.warehouse_id),
+        ):
+            if field_name in arguments and arguments[field_name] is not None:
+                expected_value = str(arguments[field_name]).strip()
+                if expected_value != actual_value:
+                    scope_conflicts.append(
+                        f"{field_name}(请求={expected_value!r} vs 快照={actual_value!r})"
+                    )
+        if scope_conflicts:
+            raise ToolCallValidationError(
+                "invalid_tool_arguments",
+                f"快照 {snapshot_id} 与指定商品范围冲突（{'；'.join(scope_conflicts)}），"
+                "请核实后重试，已停止计算且未返回其他商品结果",
+            )
         calculation = calculate_replenishment(snapshot)
         return ToolOutcome(
             "success",
