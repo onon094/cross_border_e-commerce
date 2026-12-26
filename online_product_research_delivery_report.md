@@ -103,3 +103,12 @@ PYTHONPATH=src ~/pr-venv/bin/python -X utf8 -m pytest -q tests/
 - 真实在线采集成功未取得（见上 503/429 记录）；Amazon 非 US 站在线
   本轮明确不支持，后续如需支持须补对应币种与价格解析再开放。
 - 评论正文、1688/Alibaba 供应商在线数据无来源，当前标缺失待核实。
+
+## Codex 复验回归返修（2026-12-26）
+
+- 问题：本线提交 c939f46 的 product_research_tab.py 覆盖了集成基线 96dab7b 页面，丢失 `_display_text` 与 `competitor_display_rows`，导致 tests/integration/test_mvp_three_line_integration.py 第 14 行导入 ImportError、该文件 10 项无法执行（Codex 三期三线独立复验）。
+- 修复：按基线原文恢复 `_display_text`、`competitor_display_rows` 及竞品表 `st.dataframe(competitor_display_rows(result.candidates), width="stretch")` 调用；保留本轮在线失败提示与 mode 逻辑；未删除或放宽任何原有测试。
+- 新增回归测试 tests/integration/test_online_research_competitor_rows_regression.py（3 项，复刻原集成测试竞品表全字符串/待核实/源码调用断言）。
+- 测试：本包全量 `PYTHONPATH=src python -X utf8 -m pytest -q tests/` → 50 passed，0 失败。原集成文件 test_mvp_three_line_integration.py 依赖其他两线模块，云端独立包无法整文件复跑，待 Codex/SWE 在集成环境复跑（Codex 诊断副本此前全量 1035 passed、1 failed，失败为 SWE/AGY 错误码 erp_client_unconfigured vs erp_client_missing，非选品线）。
+- 实际采集状态复核（2026-12-26 返修时再次真实尝试）：Amazon HTTP 503、Google Trends HTTP 429（pytrends 未安装），status=error、completeness=missing、未填模拟、建议待核实。**尚无在线采集成功证据**，不绕过限流/拦截，真实成功待合规网络与 pytrends 依赖入根依赖后复测。
+- 通知 SWE 集成：本分支新提交即修复版，请 SWE 按报告上文接入 POST /api/product-research/online 并以 mode 分发、禁止携带演示默认价格/评分（Codex 复验 SWE 项 1）。
