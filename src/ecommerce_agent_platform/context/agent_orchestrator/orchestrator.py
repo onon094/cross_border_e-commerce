@@ -88,7 +88,7 @@ class AgentOrchestrator:
         self.dispatcher = dispatcher or AgentToolDispatcher()
         self.max_tool_rounds = max_tool_rounds or int(config["max_tool_rounds"])
         self.max_tool_calls = max_tool_calls or int(config["max_tool_calls_per_turn"])
-        self._conversations: dict[str, list[dict[str, str]]] = {}
+        self._conversations: dict[tuple[str, str], list[dict[str, str]]] = {}
         self._conversation_lock = threading.RLock()
         if self.max_tool_rounds < 1 or self.max_tool_calls < 1:
             raise ValueError("工具轮次和调用数量上限必须为正整数")
@@ -112,11 +112,16 @@ class AgentOrchestrator:
         if mode is not None and (not isinstance(mode, str) or mode not in {"erp", "online", "import", "mock"}):
             return self._response("invalid_mode", "数据模式无效。", error_code="invalid_mode", mode="live")
         if mode in {"erp", "online", "import"}:
-            labels = {"erp": "教学 ERP", "online": "在线采集", "import": "报表导入"}
+            unavailable = {
+                "erp": ("教学 ERP", "erp_source_unavailable"),
+                "online": ("在线采集", "online_source_unavailable"),
+                "import": ("报表导入", "import_source_unavailable"),
+            }
+            label, error_code = unavailable[mode]
             return self._response(
                 "mode_not_available",
-                f"{labels[mode]}数据源尚未接入；没有自动切换到本地模拟数据。请接入该数据源，或由你显式选择“本地模拟”。",
-                error_code="mode_not_available",
+                f"{label}数据源目前不可用；没有自动切换到本地模拟数据。接入该数据源后重试，或由你显式选择“本地模拟”。",
+                error_code=error_code,
                 mode=mode,
             )
         if mode == "mock" and simulation_selected is False:
@@ -131,8 +136,9 @@ class AgentOrchestrator:
         ):
             return self._response("invalid_input", "conversation_id 格式无效。", error_code="invalid_conversation_id", mode=response_mode)
         active_id = conversation_id or uuid.uuid4().hex
+        conversation_key = (response_mode, active_id)
         with self._conversation_lock:
-            prior = list(self._conversations.get(active_id, [])) if not history else list(history)
+            prior = list(self._conversations.get(conversation_key, [])) if not history else list(history)
         result = self._handle_turn(
             user_message,
             history=prior,
@@ -140,12 +146,12 @@ class AgentOrchestrator:
         )
         if result.status not in {"unsafe_input_blocked", "address_input_blocked", "address_data_blocked"} and isinstance(user_message, str) and user_message.strip():
             with self._conversation_lock:
-                conversation = self._conversations.setdefault(active_id, [])
+                conversation = self._conversations.setdefault(conversation_key, [])
                 conversation.extend([
                     {"role": "user", "content": prepare_text_for_model(user_message.strip())},
                     {"role": "assistant", "content": anonymize_text(result.text)},
                 ])
-                self._conversations[active_id] = conversation[-40:]
+                self._conversations[conversation_key] = conversation[-40:]
         return replace(result, mode=response_mode, conversation_id=active_id)
 
     def _handle_turn(
@@ -528,7 +534,7 @@ class AgentOrchestrator:
             text=anonymize_text(text),
             tool_calls=tuple(traces),
             missing_fields=tuple(missing_fields),
-            source="deepseek" if status not in {"unsafe_input_blocked", "invalid_input", "simulation_required", "address_input_blocked", "address_data_blocked"} else "agent_orchestrator",
+            source="deepseek" if status not in {"unsafe_input_blocked", "invalid_input", "simulation_required", "mode_not_available", "address_input_blocked", "address_data_blocked"} else "agent_orchestrator",
             updated_at=_now(),
             approval_status=approval,
             mode=mode,
