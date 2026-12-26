@@ -912,47 +912,29 @@ def calculate_replenishment(snapshot: SkuReplenishmentSnapshot) -> Replenishment
         f"{suggested_cartons} 箱，共 {suggested_qty} 件。"
     )
 
-    # ===== 阶段六：货值计算与预算停止检测（FR-020）=====
+    # ===== 阶段六：货值计算与超预算风险判定（D-2026-1226-01 / 01-R12d）=====
     cargo_value_cny = Decimal(suggested_qty) * unit_cost_cny
     steps.append(
         f"7. 补货货值 = 建议量 {suggested_qty} 件 × 单件成本 {format_cny(unit_cost_cny)} "
         f"= {format_cny(cargo_value_cny)}（币种：{CURRENCY_CNY}）。"
     )
 
+    risk_reasons: tuple[str, ...] = ()
+    over_budget_amount_cny = Decimal("0.00")
     if cargo_value_cny > budget_cny:
-        stop_msg = (
-            f"整箱后货值 {format_cny(cargo_value_cny)} 超过预算上限 {format_cny(budget_cny)}，"
-            "按 FR-020 停止试算；不自动减量，本轮不转审批，未创建模拟草稿。"
+        over_budget_amount_cny = cargo_value_cny - budget_cny
+        risk_reasons = (StopReason.BUDGET_CONFLICT.value,)
+        steps.append(
+            f"8. 【超预算风险｜待审批】整箱后货值 {format_cny(cargo_value_cny)} 超过预算上限 "
+            f"{format_cny(budget_cny)}（超支 {format_cny(over_budget_amount_cny)}）；"
+            "按 D-2026-1226-01 保留原建议数量且不自动减量，标记风险原因 budget_conflict，"
+            "强制升级至至少人工审批（原 multi_approval 不降级），批准前禁止执行采购。"
         )
-        steps.append(f"8. 【预算校验拦截】{stop_msg}")
-        return _build_stopped_result(
-            snapshot,
-            stop_reason=StopReason.BUDGET_CONFLICT,
-            stop_message=stop_msg,
-            steps=steps,
-            target_arrival_date=target_arrival_date,
-            daily_avg_sales=daily_avg_sales,
-            target_inventory=target_inventory,
-            effective_in_transit=effective_in_transit,
-            in_transit_evaluations=in_transit_evaluations,
-            net_gap=net_gap,
-            suggested_cartons=suggested_cartons,
-            suggested_qty=suggested_qty,
-            cargo_value_cny=cargo_value_cny,
-            sales_window_start_date=selected_start,
-            sales_window_end_date=selected_end,
-            sales_window_days=selected_window_days,
-            sales_valid_days=selected_valid_days,
-            sales_valid_net_sales=selected_valid_net,
-            sales_excluded_days=selected_excluded_days,
-            sales_is_new_product_fallback=selected_is_fallback,
-            sales_cleaning_items=selected_cleaning_items,
-            sales_window_evaluations=selected_evaluations,
+    else:
+        steps.append(
+            f"8. 预算校验通过：货值 {format_cny(cargo_value_cny)} ≤ 预算上限 {format_cny(budget_cny)}。"
         )
 
-    steps.append(
-        f"8. 预算校验通过：货值 {format_cny(cargo_value_cny)} ≤ 预算上限 {format_cny(budget_cny)}。"
-    )
     return ReplenishmentCalculation(
         sku_key=snapshot.sku_key,
         product_name=snapshot.product_name,
@@ -995,4 +977,6 @@ def calculate_replenishment(snapshot: SkuReplenishmentSnapshot) -> Replenishment
         sales_is_new_product_fallback=selected_is_fallback,
         sales_cleaning_items=selected_cleaning_items,
         sales_window_evaluations=selected_evaluations,
+        risk_reasons=risk_reasons,
+        over_budget_amount_cny=over_budget_amount_cny,
     )

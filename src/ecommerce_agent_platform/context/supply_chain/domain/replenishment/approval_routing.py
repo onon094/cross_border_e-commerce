@@ -48,3 +48,23 @@ def determine_approval_route(cargo_value_cny: Decimal | int | str | float) -> Ap
     if amount <= APPROVAL_MAX_INCLUSIVE_CNY:
         return ApprovalRoute.APPROVAL
     return ApprovalRoute.MULTI_APPROVAL
+
+
+def determine_effective_approval_route(
+    cargo_value_cny: Decimal | int | str | float,
+    *,
+    over_budget: bool = False,
+) -> ApprovalRoute:
+    """结合超预算风险（D-2026-1226-01）判定最终生效审批路由。
+
+    规则：
+    - 先调用 determine_approval_route 保持金额档位校验与精度一致；
+    - 若 over_budget=True：原 auto 强制升级为 approval；原 approval / multi_approval 绝不降级。
+    """
+    if type(over_budget) is not bool:
+        raise ValueError(f"over_budget 必须为布尔值，实际为 {over_budget!r}")
+
+    base_route = determine_approval_route(cargo_value_cny)
+    if over_budget and base_route is ApprovalRoute.AUTO:
+        return ApprovalRoute.APPROVAL
+    return base_route

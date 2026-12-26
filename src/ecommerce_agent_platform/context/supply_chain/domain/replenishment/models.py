@@ -322,6 +322,13 @@ class ReplenishmentCalculation:
     sales_window_failure_reason: str | None = None
     sales_cleaning_items: tuple[Any, ...] = ()
     sales_window_evaluations: tuple[Any, ...] = ()
+    risk_reasons: tuple[str, ...] = ()
+    over_budget_amount_cny: Decimal | None = None
+
+    @property
+    def is_over_budget(self) -> bool:
+        """是否触发超预算风险（D-2026-1226-01：与计算 STOP 分离）。"""
+        return StopReason.BUDGET_CONFLICT.value in self.risk_reasons
 
     @property
     def daily_avg_sales_display(self) -> str:
@@ -368,3 +375,11 @@ class ReplenishmentDraft:
     created_at: datetime
     is_simulated: bool = True
     notice: str = "模拟试算，未下单（仅内存保存，未写入 ERP 或数据库）"
+    risk_reasons: tuple[str, ...] = ()
+    over_budget_amount_cny: Decimal | None = None
+    approval_route: str | None = None
+
+    @property
+    def is_over_budget(self) -> bool:
+        """草稿是否包含超预算风险标记。"""
+        return StopReason.BUDGET_CONFLICT.value in self.risk_reasons

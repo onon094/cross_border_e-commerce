@@ -1,0 +1,114 @@
+{
+  "schema_version": "1.0",
+  "is_mock": true,
+  "description": "供应链 MVP 演示专用模拟供应商与模拟 ERP 供应商主数据（严格隔离，不代表真实报价或真实主数据）",
+  "erp_supplier_master_ids": [
+    "SUP-STD-01",
+    "SUP-FAST-02",
+    "SUP-QUAL-03",
+    "SUP-RD-01",
+    "SUP-RD-02"
+  ],
+  "suppliers_by_sku": {
+    "store-A_T恤_白_M": [
+      {
+        "supplier_id": "SUP-STD-01",
+        "supplier_name": "星辰服饰（标准合规）",
+        "price": "20.00",
+        "currency": "CNY",
+        "lead_time_days": 21,
+        "moq": 120,
+        "compliance": "ok",
+        "quality_note": "",
+        "in_erp_master": true,
+        "is_mock": true
+      },
+      {
+        "supplier_id": "SUP-FAST-02",
+        "supplier_name": "迅捷织造（快交期溢价）",
+        "price": "21.00",
+        "currency": "CNY",
+        "lead_time_days": 14,
+        "moq": 100,
+        "compliance": "ok",
+        "quality_note": "",
+        "in_erp_master": true,
+        "is_mock": true
+      },
+      {
+        "supplier_id": "SUP-QUAL-03",
+        "supplier_name": "宏远制衣（低价有质量备注）",
+        "price": "19.00",
+        "currency": "CNY",
+        "lead_time_days": 25,
+        "moq": 150,
+        "compliance": "ok",
+        "quality_note": "近期缝线返工率偏高",
+        "in_erp_master": true,
+        "is_mock": true
+      },
+      {
+        "supplier_id": "SUP-BAD-04",
+        "supplier_name": "灰名单工厂（不合规拦截）",
+        "price": "15.00",
+        "currency": "CNY",
+        "lead_time_days": 10,
+        "moq": 50,
+        "compliance": "blocked",
+        "quality_note": "资质过期，合规未通过",
+        "in_erp_master": false,
+        "is_mock": true
+      },
+      {
+        "supplier_id": "SUP-NOERP-05",
+        "supplier_name": "本地新厂（合规但ERP未建档）",
+        "price": "20.50",
+        "currency": "CNY",
+        "lead_time_days": 18,
+        "moq": 100,
+        "compliance": "ok",
+        "quality_note": "",
+        "in_erp_master": false,
+        "is_mock": true
+      }
+    ],
+    "TEE-RD-S": [
+      {
+        "supplier_id": "SUP-RD-01",
+        "supplier_name": "恒信针织（标准合规）",
+        "price": "39.00",
+        "currency": "CNY",
+        "lead_time_days": 20,
+        "moq": 24,
+        "compliance": "ok",
+        "quality_note": "",
+        "in_erp_master": true,
+        "is_mock": true
+      },
+      {
+        "supplier_id": "SUP-RD-02",
+        "supplier_name": "明达服饰（快交期溢价）",
+        "price": "41.00",
+        "currency": "CNY",
+        "lead_time_days": 14,
+        "moq": 24,
+        "compliance": "ok",
+        "quality_note": "",
+        "in_erp_master": true,
+        "is_mock": true
+      },
+      {
+        "supplier_id": "SUP-RD-BAD",
+        "supplier_name": "待整改工厂（不合规拦截）",
+        "price": "30.00",
+        "currency": "CNY",
+        "lead_time_days": 12,
+        "moq": 24,
+        "compliance": "pending_review",
+        "quality_note": "验厂未通过",
+        "in_erp_master": false,
+        "is_mock": true
+      }
+    ]
+  }
+}
