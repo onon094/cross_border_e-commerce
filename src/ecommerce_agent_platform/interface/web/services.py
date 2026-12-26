@@ -10,8 +10,10 @@ import copy
 import csv
 import io
 import os
+import secrets
 import sys
 import threading
+import time
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -141,7 +143,143 @@ def _money_amount(m: Any) -> str | None:
 
 # ---------------------------------------------------------------- 选品调研
 _LAST_RESEARCH: dict[str, Any] = {}
+_ONLINE_RESULTS: dict[str, tuple[float, str | None, dict[str, Any]]] = {}
+_ONLINE_RESULT_TTL_S = 1800.0
+_MAX_ONLINE_RESULTS = 200
 _RESEARCH_LOCK = threading.Lock()
+
+
+def _clean_session_id(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    val = str(raw).strip()
+    return val or None
+
+
+def _prune_online_results_locked(now_ts: float) -> None:
+    expired = [rid for rid, (exp, _sid, _payload) in _ONLINE_RESULTS.items() if exp <= now_ts]
+    for rid in expired:
+        _ONLINE_RESULTS.pop(rid, None)
+    while len(_ONLINE_RESULTS) >= _MAX_ONLINE_RESULTS:
+        oldest = min(_ONLINE_RESULTS.items(), key=lambda item: item[1][0])[0]
+        _ONLINE_RESULTS.pop(oldest, None)
+
+
+def _store_online_result(payload: dict[str, Any], session_id: str | None) -> str:
+    now_ts = time.monotonic()
+    result_id = secrets.token_urlsafe(24)
+    snapshot = copy.deepcopy(payload)
+    with _RESEARCH_LOCK:
+        _prune_online_results_locked(now_ts)
+        _ONLINE_RESULTS[result_id] = (now_ts + _ONLINE_RESULT_TTL_S, session_id, snapshot)
+    return result_id
+
+
+def _get_online_result(result_id: str | None, session_id: str | None) -> dict[str, Any]:
+    rid = (result_id or "").strip()
+    if not rid:
+        raise ApiError("导出在线选品报告必须提供查询对应的 result_id，禁止读取全局最新结果或重新采集", status=400, code="missing_result_id")
+    now_ts = time.monotonic()
+    with _RESEARCH_LOCK:
+        entry = _ONLINE_RESULTS.get(rid)
+        if entry is None:
+            raise ApiError("未找到对应的在线选品结果（可能已过期或编号无效），已拒绝导出且未重新采集", status=404, code="online_result_not_found")
+        exp, owner_sid, snapshot = entry
+        if exp <= now_ts:
+            _ONLINE_RESULTS.pop(rid, None)
+            raise ApiError("该在线选品结果已过期，请重新发起查询后再导出", status=404, code="online_result_expired")
+        if owner_sid != session_id:
+            raise ApiError("该在线选品结果不属于当前会话，已拒绝导出", status=404, code="online_result_not_found")
+        return copy.deepcopy(snapshot)
+
+
+def _render_online_markdown(online: dict[str, Any], result_id: str) -> str:
+    meta = online.get("meta") if isinstance(online.get("meta"), dict) else {}
+    data = online.get("data") if isinstance(online.get("data"), dict) else {}
+    sources = data.get("sources") if isinstance(data.get("sources"), list) else []
+    steps = data.get("steps") if isinstance(data.get("steps"), list) else []
+    candidates = data.get("candidates") if isinstance(data.get("candidates"), list) else []
+    warnings_raw = list(meta.get("warnings") or []) + list(data.get("missing") or [])
+    warnings: list[str] = []
+    for item in warnings_raw:
+        text = str(item).strip()
+        if text and text not in warnings:
+            warnings.append(text)
+    keyword = data.get("keyword") or online.get("keyword") or ""
+    marketplace = data.get("marketplace") or ""
+    recommendation = data.get("recommendation") or online.get("recommendation") or "待核实"
+    lines = [
+        f"# 在线选品报告：{keyword}" + (f"（{marketplace} 站）" if marketplace else ""),
+        "",
+        f"- 查询结果 ID：`{result_id}`",
+        f"- 关键词：{keyword}",
+        f"- 站点：{marketplace or '待核实'}",
+        "- 数据模式：online（在线采集，绝不自动切换模拟）",
+        f"- 总体标注：{data.get('overall_label') or '待核实'}",
+        f"- 整体状态：{online.get('status') or 'error'}",
+        f"- 完整度：{meta.get('completeness') or 'missing'}",
+        f"- 含模拟数据：{bool(data.get('contains_simulated'))}",
+        f"- 来源标识：{meta.get('source') or 'online:amazon+google_trends'}",
+        f"- 报告更新时间：{meta.get('updated_at') or '待核实'}",
+        f"- 是否命中缓存：{bool(meta.get('cache_hit'))}",
+        "",
+        "## 各数据源状态与原采集时间",
+        "",
+    ]
+    if sources:
+        for src in sources:
+            if not isinstance(src, dict):
+                continue
+            detail_parts = [
+                f"状态={src.get('status') or 'unknown'}",
+                f"模式={src.get('mode') or 'unknown'}" + ("（缓存）" if src.get("cached") else ""),
+                f"原采集时间={src.get('collected_at') or '待核实'}",
+            ]
+            if src.get("http_status") is not None:
+                detail_parts.append(f"HTTP={src.get('http_status')}")
+            if src.get("error_code"):
+                detail_parts.append(f"错误码={src.get('error_code')}")
+            if src.get("retry_after_seconds") is not None:
+                detail_parts.append(f"Retry-After={src.get('retry_after_seconds')}s")
+            if src.get("dependency_missing"):
+                detail_parts.append(f"缺依赖={src.get('dependency_missing')}")
+            if src.get("failure_reason"):
+                detail_parts.append(f"原因={src.get('failure_reason')}")
+            lines.append(f"- {src.get('source') or 'unknown'}：" + "；".join(detail_parts))
+    else:
+        lines.append("- 无数据源状态记录")
+    if steps:
+        lines += ["", "## 九步调研摘要", ""]
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            lines.append(f"- 第 {step.get('index')} 步 {step.get('name')}（{step.get('status')}）：{step.get('summary')}")
+    lines += ["", "## 真实竞品候选（仅展示实际返回，销量无证据为 null）", ""]
+    if candidates:
+        for item in candidates[:10]:
+            if not isinstance(item, dict):
+                continue
+            price_txt = f"{item.get('price')} {item.get('currency') or ''}".strip() if item.get("price") is not None else "待核实"
+            lines.append(
+                f"- 排名 {item.get('rank') or '—'} | {item.get('asin') or '待核实'} | {item.get('title') or '待核实'} | "
+                f"价格 {price_txt} | 评分 {item.get('rating') if item.get('rating') is not None else '待核实'} | "
+                f"评论数 {item.get('review_count') if item.get('review_count') is not None else '待核实'} | "
+                f"原采集时间 {item.get('collected_at') or '待核实'}"
+            )
+    else:
+        lines.append("- 无真实候选")
+    lines += ["", "## 缺项与警告", ""]
+    if warnings:
+        lines.extend(f"- {w}" for w in warnings)
+    else:
+        lines.append("- 无")
+    lines += [
+        "",
+        f"## 结论：{recommendation}",
+        "",
+        "说明：仅基于本次查询绑定的真实结果导出；失败源不填模拟数据，缺失字段不补零。",
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def _research_mode(body: dict[str, Any]) -> str:
@@ -161,8 +299,12 @@ def product_research(body: dict[str, Any]) -> dict[str, Any]:
     if mode == "online":
         from .research_online import handle_online_research
 
+        raw_keyword = body.get("keyword")
+        if raw_keyword is None or not str(raw_keyword).strip():
+            raise ApiError("在线选品必须输入非空关键词（不允许空值或纯空格），未代填演示词", status=400, code="missing_keyword")
+        session_id = _clean_session_id(body.get("session_id"))
         online_body = {
-            "keyword": body.get("keyword"),
+            "keyword": str(raw_keyword).strip(),
             "marketplace": body.get("marketplace") or "US",
             "mode": "online",
         }
@@ -170,14 +312,19 @@ def product_research(body: dict[str, Any]) -> dict[str, Any]:
             if key in body and body.get(key) not in (None, ""):
                 online_body[key] = body.get(key)
         result = handle_online_research(online_body)
-        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        data = result.get("data") if isinstance(result.get("data"), dict) else None
         payload = dict(result)
         payload["is_mock"] = False
-        payload["keyword"] = data.get("keyword") or body.get("keyword")
-        payload["recommendation"] = data.get("recommendation")
-        payload["contains_simulated"] = bool(data.get("contains_simulated"))
-        with _RESEARCH_LOCK:
-            _LAST_RESEARCH["online"] = payload
+        payload["keyword"] = (data.get("keyword") if data else None) or str(raw_keyword).strip()
+        payload["recommendation"] = data.get("recommendation") if data else None
+        payload["contains_simulated"] = bool(data.get("contains_simulated")) if data else False
+        if data is not None:
+            result_id = _store_online_result(payload, session_id)
+            payload["result_id"] = result_id
+            payload["export_url"] = f"/api/product-research/export-markdown?dataset=online&result_id={result_id}"
+        else:
+            payload["result_id"] = None
+            payload["export_url"] = None
         return payload
     if mode in {"erp", "import"}:
         labels = {"erp": "教学 ERP", "import": "报表导入"}
@@ -312,21 +459,17 @@ def product_research(body: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def product_research_markdown(dataset: str) -> str:
+def product_research_markdown(
+    dataset: str,
+    *,
+    result_id: str | None = None,
+    session_id: str | None = None,
+) -> str:
+    if dataset == "online":
+        online = _get_online_result(result_id, _clean_session_id(session_id))
+        return _render_online_markdown(online, str(result_id).strip())
     with _RESEARCH_LOCK:
-        online = _LAST_RESEARCH.get("online")
         result = _LAST_RESEARCH.get(dataset)
-    if isinstance(online, dict) and (online.get("meta") or {}).get("mode") == "online" and dataset == "online":
-        data = online.get("data") or {}
-        lines = [
-            "# 在线选品报告",
-            f"- 关键词：{data.get('keyword') or ''}",
-            f"- 模式：online",
-            f"- 来源：{(online.get('meta') or {}).get('source')}",
-            f"- 建议：{data.get('recommendation') or '待核实'}",
-            f"- 状态：{online.get('status')}",
-        ]
-        return "\n".join(lines) + "\n"
     if result is None:
         product_research({"dataset": dataset})
         with _RESEARCH_LOCK:

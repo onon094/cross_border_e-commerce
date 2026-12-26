@@ -357,6 +357,10 @@ svg.chart{display:block;width:100%;height:auto}
 "use strict";
 
 /* ======================= state ======================= */
+const RESEARCH_SESSION_ID = (typeof crypto !== "undefined" && crypto.randomUUID)
+  ? crypto.randomUUID()
+  : ("tab-" + Math.random().toString(36).slice(2) + "-" + Date.now().toString(36));
+const ONLINE_KEYWORD_EXAMPLE = "pet water fountain";
 const S = {
   page: "research",
   ds: "normal",
@@ -1358,6 +1362,7 @@ document.addEventListener("input", (e) => {
   const el = e.target;
   if (el.dataset && el.dataset.field){ S[el.dataset.field] = el.value; return; }
   if (el.id === "aprComment"){ S.aprComment = el.value; return; }
+  if (el.id === "rKeywordInput"){ S.rKeyword = el.value; return; }
   const map = { rSearch:"rSearch", scSearch:"scSearch", pfSearch:"pfSearch", adSearch:"adSearch", csSearch:"csSearch" };
   if (map[el.id]){ S[map[el.id]] = el.value; rerenderKeepFocus(); }
 });
@@ -1373,7 +1378,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.drawer
 /* ======================= 路线 A：实时接通 Python 业务层 ======================= */
 const LIVE = {
   on: false, checked: false, health: null,
-  research: { normal: null, missing: null }, researchErr: null,
+  research: { normal: null, missing: null }, researchErr: null, rOnlineValidationErr: null,
   supply: null, supplyErr: null, supplyCatalog: null, scState: null,
   profit: { key: null, data: null }, profitErr: null,
   ads: null, adsErr: null, cs: null, csErr: null, importResult: null, importErr: null,
@@ -1409,13 +1414,18 @@ function srcChip(engine){ return '<span class="chip" title="' + esc(engine || ""
 
 function researchBody(){
   const mode = S.dataMode || "mock";
+  const kw = mode === "online"
+    ? String(S.rKeyword ?? "").trim()
+    : (String(S.rKeyword ?? "").trim() || ONLINE_KEYWORD_EXAMPLE);
   const body = {
     dataset: S.ds,
     marketplace: S.site.split(" ")[0],
     mode: mode,
-    keyword: (S.rKeyword || "pet water fountain").trim()
+    keyword: kw
   };
-  if (mode !== "online"){
+  if (mode === "online"){
+    body.session_id = RESEARCH_SESSION_ID;
+  } else {
     body.sale_price = S.rSale;
     body.fees_total = S.rFees;
     body.target_profit = S.rTarget;
@@ -1424,7 +1434,15 @@ function researchBody(){
   return body;
 }
 async function loadResearch(){
-  try { LIVE.research[S.ds] = await apiPost("/api/product-research", researchBody()); LIVE.researchErr = null; }
+  const body = researchBody();
+  if (body.mode === "online" && !body.keyword){
+    const msg = "请输入在线查询关键词（不能为空或纯空格），已停止请求且未代填演示词。";
+    LIVE.rOnlineValidationErr = msg;
+    LIVE.researchErr = msg;
+    return;
+  }
+  LIVE.rOnlineValidationErr = null;
+  try { LIVE.research[S.ds] = await apiPost("/api/product-research", body); LIVE.researchErr = null; }
   catch (e){ LIVE.researchErr = e.message; if (e.status !== 400) LIVE.research[S.ds] = null; }
 }
 async function loadSupplyCatalog(){
@@ -1580,10 +1598,25 @@ async function bootLive(){
   if (S.drawer) renderDrawer();
 }
 
+function onlineToolbarHtml(){
+  return '<section class="card mb"><div class="card-b"><div class="btn-row" style="gap:8px;align-items:flex-end;flex-wrap:wrap">' +
+    '<label class="fld" style="min-width:260px"><span>在线查询关键词</span><input id="rKeywordInput" value="' + esc(S.rKeyword) + '" placeholder="请输入关键词，例如：pet water fountain"></label>' +
+    '<button class="btn primary sm" id="rOnlineRun">发起在线采集</button>' +
+    '<button class="btn sm" id="rUseExampleKw">填入示例词</button>' +
+    '<button class="btn sm" id="rExportMd">导出 Markdown 报告</button>' +
+    '<span class="note">仅 US 站在线 · 限频保护 + 本地 TTL 缓存 · 遇 429/503/验证码立即停止，绝不改用模拟数据</span>' +
+  '</div>' + (LIVE.rOnlineValidationErr ? '<div class="callout err mt">' + esc(LIVE.rOnlineValidationErr) + '</div>' : '') + '</div></section>';
+}
 /* ---------- 选品调研（真实 run_research） ---------- */
 function renderResearchLive(){
   const d = LIVE.research[S.ds];
-  if (!d) return pageHead("选品调研", "正在从 Python 业务层读取…", "") + '<div class="callout ' + (LIVE.researchErr ? "err" : "info") + '">' + (LIVE.researchErr ? "运行异常：" + esc(LIVE.researchErr) : "加载中") + '</div>';
+  if (!d){
+    if ((S.dataMode || "mock") === "online"){
+      return pageHead("选品调研", "按当前数据模式读取 · 失败不改用模拟", "") + onlineToolbarHtml() +
+        '<div class="callout ' + (LIVE.researchErr ? "err" : "info") + '">' + (LIVE.researchErr ? esc(LIVE.researchErr) : "请输入关键词后点击“发起在线采集”") + '</div>';
+    }
+    return pageHead("选品调研", "正在从 Python 业务层读取…", "") + '<div class="callout ' + (LIVE.researchErr ? "err" : "info") + '">' + (LIVE.researchErr ? "运行异常：" + esc(LIVE.researchErr) : "加载中") + '</div>';
+  }
   if ((d.meta && d.meta.mode && d.meta.mode !== "mock") || d.status === "error" || !d.profit_view){
     const data = d.data || {};
     const meta = d.meta || {};
@@ -1596,15 +1629,10 @@ function renderResearchLive(){
     const warnings = (meta.warnings || []).concat(data.missing || []);
     const sel = steps.find(s => s.index === S.rStep) || steps[0];
     const cacheTag = meta.cache_hit ? " · 含本地缓存" : "";
-    let html = pageHead("选品调研", "按当前数据模式读取 · 失败不改用模拟" + cacheTag, isOnline ? '<span class="chip">关键词 <code>' + esc(data.keyword || S.rKeyword) + '</code></span>' + srcChip(meta.source || "online:amazon+google_trends") : "");
+    let html = pageHead("选品调研", "按当前数据模式读取 · 失败不改用模拟" + cacheTag, isOnline ? '<span class="chip">关键词 <code>' + esc(data.keyword || d.keyword || "") + '</code></span>' + srcChip(meta.source || "online:amazon+google_trends") : "");
     html += metaBanner(meta, d.message);
     if (isOnline){
-      html += '<section class="card mb"><div class="card-b"><div class="btn-row" style="gap:8px;align-items:flex-end;flex-wrap:wrap">' +
-        '<label class="fld" style="min-width:260px"><span>在线查询关键词</span><input id="rKeywordInput" value="' + esc(S.rKeyword) + '" placeholder="例如：pet water fountain"></label>' +
-        '<button class="btn primary sm" id="rOnlineRun">发起在线采集</button>' +
-        '<button class="btn sm" id="rExportMd">导出 Markdown 报告</button>' +
-        '<span class="note">仅 US 站在线 · 限频保护 + 本地 TTL 缓存 · 遇 429/503/验证码立即停止，绝不改用模拟数据</span>' +
-      '</div></div></section>';
+      html += onlineToolbarHtml();
     }
     html += '<div class="callout ' + (d.status === "error" || d.status === "stop" ? "err" : "pv") + ' mb"><b>' + esc(d.status || "error") + '：</b>' + esc(d.message || (d.status === "error" ? "部分或全部在线数据源失败，已停止给出经营建议" : "当前证据不齐，相关指标标待核实")) + '。不会自动改用模拟数据。</div>';
     html += '<div class="kpis k5">' +
@@ -2203,10 +2231,46 @@ document.addEventListener("click", async (e) => {
   if (t.dataset.erp){ stop(); try { const r = await apiPost("/api/supply-chain/erp/execute", { approval_id: t.dataset.erp }); S.aprNotice = { id: t.dataset.erp, ok: r.status === "ok", msg: r.message }; toast(r.message); } catch (err){ toast("运行异常：" + err.message); } await loadScState(); render(); return; }
   if (t.dataset.apr){ stop(); S.aprSel = t.dataset.apr; S.aprComment = ""; S.aprRole = ""; renderDrawer(); return; }
 
-  if (t.id === "rOnlineRun"){ stop(); const el = document.getElementById("rKeywordInput"); if (el) S.rKeyword = el.value.trim(); await loadResearch(); render(); toast(LIVE.researchErr ? "后端返回：" + LIVE.researchErr : "已完成在线采集请求"); return; }
+  if (t.id === "rUseExampleKw"){ stop(); S.rKeyword = ONLINE_KEYWORD_EXAMPLE; LIVE.rOnlineValidationErr = null; render(); return; }
+  if (t.id === "rOnlineRun"){
+    stop();
+    const el = document.getElementById("rKeywordInput");
+    const kw = el ? el.value.trim() : String(S.rKeyword ?? "").trim();
+    S.rKeyword = kw;
+    if (!kw){
+      const msg = "请输入在线查询关键词（不能为空或纯空格），已停止请求且未代填演示词。";
+      LIVE.rOnlineValidationErr = msg;
+      LIVE.researchErr = msg;
+      render();
+      toast(msg);
+      return;
+    }
+    LIVE.rOnlineValidationErr = null;
+    await loadResearch();
+    render();
+    toast(LIVE.researchErr ? "后端返回：" + LIVE.researchErr : "已完成在线采集请求");
+    return;
+  }
   if (t.id === "rRecalc"){ stop(); ["rSale","rFees","rTarget","rQuote"].forEach(k => { const el = document.getElementById(k); if (el && !el.disabled) S[k] = el.value; }); await loadResearch(); render(); const p = LIVE.research[S.ds] && LIVE.research[S.ds].profit_view; toast(LIVE.researchErr ? "后端返回：" + LIVE.researchErr : "后端已复算：最高可接受采购价 " + (p && p.max_purchase_price !== null ? p.max_purchase_price + " USD" : "未知 / 待核实")); return; }
   if (t.id === "rReset"){ stop(); S.rSale = "30.00"; S.rFees = "15.00"; S.rTarget = "6.00"; S.rQuote = "8.00"; await loadResearch(); render(); return; }
-  if (t.id === "rExportMd"){ stop(); const dsParam = S.dataMode === "online" ? "online" : S.ds; const r = await downloadFrom("/api/product-research/export-markdown?dataset=" + dsParam, "product_research_" + dsParam + ".md"); if (r) toast("已从后端导出 " + r.name); return; }
+  if (t.id === "rExportMd"){
+    stop();
+    if (S.dataMode === "online"){
+      const cur = LIVE.research[S.ds];
+      if (!cur || !cur.meta || cur.meta.mode !== "online" || !cur.result_id || !cur.export_url){
+        toast("当前没有可导出的在线查询结果，请先发起在线采集");
+        return;
+      }
+      const sep = cur.export_url.includes("?") ? "&" : "?";
+      const url = cur.export_url + sep + "session_id=" + encodeURIComponent(RESEARCH_SESSION_ID);
+      const r = await downloadFrom(url, "product_research_online.md");
+      if (r) toast("已从后端导出 " + r.name);
+      return;
+    }
+    const r = await downloadFrom("/api/product-research/export-markdown?dataset=" + S.ds, "product_research_" + S.ds + ".md");
+    if (r) toast("已从后端导出 " + r.name);
+    return;
+  }
 
   if (t.dataset.sku){ stop(); S.scSku = t.dataset.sku; S.scSupplier = null; await loadSupply(); render(); return; }
   if (t.id === "scApplyBudget"){ stop(); const el = $("#scBudget"); if (el) S.scBudget = el.value; await loadSupply(); render(); toast(LIVE.supplyErr ? "后端返回：" + LIVE.supplyErr : "后端已按预算上限 " + S.scBudget + " CNY 重算"); return; }

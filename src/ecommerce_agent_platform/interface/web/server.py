@@ -122,7 +122,8 @@ class Handler(BaseHTTPRequestHandler):
                 ds = params.get("dataset") or "normal"
                 if ds not in ("normal", "missing", "online"):
                     raise svc.ApiError("dataset 只能是 normal、missing 或 online")
-                md = svc.product_research_markdown(ds).encode("utf-8")
+                sid = params.get("session_id") or self.headers.get("X-Research-Session")
+                md = svc.product_research_markdown(ds, result_id=params.get("result_id"), session_id=sid).encode("utf-8")
                 self._send(200, md, "text/markdown; charset=utf-8",
                            {"Content-Disposition": f'attachment; filename="product_research_{ds}.md"'})
             elif path == "/api/supply-chain/catalog":
