@@ -74,27 +74,34 @@ def test_offline_both_mock_contains_simulated():
     assert all(s.mode == "模拟" for s in r["statuses"])
 
 
-def test_amazon_single_failure_fallback_trends_real():
+def test_amazon_single_failure_no_mock_fill_trends_real():
+    # 三期口径变更：在线失败不切 Mock（旧断言 模拟/含模拟 已更新）
     r = collect_sources("pet water fountain", online=True,
                         amazon_crawler=FakeAmazonFail(), trends_provider=FakeTrendsOK())
     modes = {s.source: s.mode for s in r["statuses"]}
-    assert modes == {"amazon": "模拟", "google_trends": "实时"}
-    assert r["overall_label"] == "含模拟"
+    assert modes == {"amazon": "失败", "google_trends": "实时"}
+    assert r["contains_simulated"] is False and r["candidates"] == []
+    assert r["overall_label"] == "实时（部分源失败）"
     assert "验证码" in [s for s in r["statuses"] if s.source == "amazon"][0].failure_reason
 
 
-def test_trends_single_failure_fallback_amazon_real():
+def test_trends_single_failure_no_mock_fill_amazon_real():
+    # 三期口径变更：在线失败不切 Mock
     r = collect_sources("pet water fountain", online=True,
                         amazon_crawler=FakeAmazonOK(), trends_provider=FakeTrendsFail())
     modes = {s.source: s.mode for s in r["statuses"]}
-    assert modes == {"amazon": "实时", "google_trends": "模拟"}
-    assert r["overall_label"] == "含模拟"
+    assert modes == {"amazon": "实时", "google_trends": "失败"}
+    assert r["contains_simulated"] is False and r["trend"].points == []
+    assert r["candidates"]  # 真实源保留
 
 
-def test_both_fail_fallback():
+def test_both_fail_no_mock_fill():
+    # 三期口径变更：双源失败不兜底 Mock，候选/趋势为空标失败
     r = collect_sources("pet water fountain", online=True,
                         amazon_crawler=FakeAmazonFail(), trends_provider=FakeTrendsFail())
-    assert all(s.mode == "模拟" for s in r["statuses"]) and r["candidates"] and r["trend"].points
+    assert all(s.mode == "失败" and s.status == "error" for s in r["statuses"])
+    assert r["candidates"] == [] and r["trend"].points == []
+    assert r["contains_simulated"] is False and r["overall_label"] == "在线采集失败"
 
 
 def test_provider_signatures_compatible():

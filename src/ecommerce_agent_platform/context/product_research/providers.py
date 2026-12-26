@@ -4,9 +4,10 @@
 - AmazonSearchCrawler.search(keyword, marketplace="US", limit=10) -> list[dict]
 - GoogleTrendsProvider.fetch(keyword, marketplace="US", timeframe="12m") -> dict | None
 
-真实采集用标准库 urllib（带超时/UA）；httpx/bs4/pytrends 为可选依赖，缺失时
-安全降级并在 last_error / 失败原因中标注。遇验证码/限流/空结果/解析失败：
-立即停止该源、切该源 Mock，绝不绕过验证码或平台访问限制，不用代理凭据。
+真实采集用标准库 urllib（带超时/UA）；pytrends 为可选依赖，缺失时尝试公开
+explore 接口并在 last_error 中标注。三期口径：mode="online" 采集失败只返回
+失败原因，不填模拟数据、不自动切换模拟；模拟仅用户主动选择 mode="mock"。
+遇验证码/限流/空结果/解析失败立即停止该源，绝不绕过限制，不用代理凭据。
 """
 from __future__ import annotations
 import json
@@ -21,7 +22,27 @@ from pathlib import Path
 from .models import Candidate, SourceStatus, TrendSeries, now_iso
 
 MARKETPLACE_DOMAINS = {"US": "com", "UK": "co.uk", "DE": "de", "JP": "co.jp", "CA": "ca", "AU": "com.au"}
-MARKETPLACE_CURRENCY = {"US": "USD", "UK": "USD", "DE": "USD", "JP": "USD", "CA": "USD", "AU": "USD"}
+# 三期：Amazon 在线本轮仅支持美国站演示，非 US 不按 USD 乱解析（见 search 守卫）
+MARKETPLACE_CURRENCY = {"US": "USD"}
+ONLINE_SUPPORTED_MARKETPLACES = {"US"}
+# Google Trends 地区代码：英国站 marketplace=UK 对应 geo=GB（pytrends 与 explore 均用 GB）
+TRENDS_GEO = {"US": "", "GLOBAL": "", "UK": "GB", "GB": "GB", "DE": "DE",
+              "JP": "JP", "CA": "CA", "AU": "AU"}
+TRENDS_HL = {"US": "en-US", "UK": "en-GB", "GB": "en-GB", "DE": "de-DE",
+             "JP": "ja-JP", "CA": "en-CA", "AU": "en-AU"}
+
+
+def trends_geo(marketplace: str) -> str:
+    """marketplace → Google Trends geo 代码（UK→GB；US 为空串表示美国默认）。"""
+    return TRENDS_GEO.get((marketplace or "").strip().upper(), (marketplace or "").strip().upper())
+
+
+def trends_hl(marketplace: str) -> str:
+    return TRENDS_HL.get((marketplace or "").strip().upper(), "en-US")
+
+
+def online_marketplace_supported(marketplace: str) -> bool:
+    return (marketplace or "").strip().upper() in ONLINE_SUPPORTED_MARKETPLACES
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 
 
@@ -95,6 +116,10 @@ class AmazonSearchCrawler:
 
     def search(self, keyword: str, marketplace: str = "US", limit: int = 10) -> list[dict]:
         self.last_error = None
+        if not online_marketplace_supported(marketplace):
+            self.last_error = (f"Amazon 在线采集本轮仅支持美国站（US）演示，站点「{marketplace}」不支持，"
+                               "未按 USD 解析其他站点价格；请切换 US 站在线，或由用户主动选择模拟模式")
+            return []
         domain = MARKETPLACE_DOMAINS.get(marketplace.upper(), "com")
         url = f"https://www.amazon.{domain}/s?k={urllib.parse.quote_plus(keyword)}&ref=nb_sb_noss"
         req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept-Language": "en-US,en;q=0.9"})
@@ -179,14 +204,15 @@ class GoogleTrendsProvider:
 
     def fetch(self, keyword: str, marketplace: str = "US", timeframe: str = "12m") -> dict | None:
         self.last_error = None
-        geo = "" if marketplace.upper() in ("US", "GLOBAL") else marketplace.upper()
-        # 优先 pytrends（可选依赖）；缺失则尝试公开 explore 接口；都失败返回 None 切 Mock
+        geo = trends_geo(marketplace)  # UK→GB
+        hl = trends_hl(marketplace)
+        # 优先 pytrends（可选依赖）；缺失则尝试公开 explore 接口；失败返回 None，不填模拟
         try:
             from pytrends.request import TrendReq  # type: ignore
         except ImportError:
-            return self._fetch_via_explore(keyword, geo, timeframe)
+            return self._fetch_via_explore(keyword, geo, timeframe, hl=hl)
         try:
-            pytrends = TrendReq(hl="en-US", tz=0, timeout=(self.timeout, self.timeout))
+            pytrends = TrendReq(hl=hl, tz=0, timeout=(self.timeout, self.timeout))
             tf = {"12m": "today 12-m", "3m": "today 3-m", "5y": "today 5-y"}.get(timeframe, "today 12-m")
             pytrends.build_payload([keyword], geo=geo, timeframe=tf)
             df = pytrends.interest_over_time()
@@ -200,10 +226,10 @@ class GoogleTrendsProvider:
             self.last_error = f"Google Trends 采集失败（可能限流 429）：{type(e).__name__}: {e}"
             return None
 
-    def _fetch_via_explore(self, keyword: str, geo: str, timeframe: str) -> dict | None:
+    def _fetch_via_explore(self, keyword: str, geo: str, timeframe: str, hl: str = "en-US") -> dict | None:
         req_obj = {"comparisonItem": [{"keyword": keyword, "geo": geo, "time": "today 12-m"}],
                    "category": 0, "property": ""}
-        url = ("https://trends.google.com/trends/api/explore?hl=en-US&tz=0&req="
+        url = (f"https://trends.google.com/trends/api/explore?hl={hl}&tz=0&req="
                + urllib.parse.quote(json.dumps(req_obj)))
         req = urllib.request.Request(url, headers={"User-Agent": _UA})
         try:
@@ -219,7 +245,7 @@ class GoogleTrendsProvider:
             payload = json.loads(text[text.index("{"):])
             widget = next(w for w in payload["widgets"] if w.get("id") == "TIMESERIES")
             token, wreq = widget["token"], widget["request"]
-            wurl = ("https://trends.google.com/trends/api/widgetdata/multiline?hl=en-US&tz=0&req="
+            wurl = (f"https://trends.google.com/trends/api/widgetdata/multiline?hl={hl}&tz=0&req="
                     + urllib.parse.quote(json.dumps(wreq)) + f"&token={token}")
             req2 = urllib.request.Request(wurl, headers={"User-Agent": _UA})
             with urllib.request.urlopen(req2, timeout=self.timeout) as resp:
@@ -264,75 +290,94 @@ class GoogleTrendsProvider:
 
 def collect_sources(keyword: str, marketplace: str = "US", online: bool = False,
                     amazon_crawler=None, trends_provider=None,
-                    amazon_timeout: float = 15.0, trends_timeout: float = 15.0) -> dict:
-    """双源独立隔离采集。任一模拟 → contains_simulated=True，整份标「含模拟」。"""
-    statuses: list[SourceStatus] = []
+                    amazon_timeout: float = 15.0, trends_timeout: float = 15.0,
+                    mode: str | None = None) -> dict:
+    """双源独立隔离采集（三期 mode 语义）。
 
-    # --- Amazon ---
+    mode="online"：真实采集；任一源失败只返回失败原因，该源候选/趋势为空，
+        不填模拟数据、不自动切换模拟（覆盖上一轮「在线失败切 Mock」旧口径）。
+    mode="mock"：用户主动选择的离线模拟；仅命中演示样例（PR-02）才返回模拟
+        数据，未命中标待核实不串用。
+    mode=None 时兼容旧参数：online=True→"online"，online=False→"mock"。
+    """
+    if mode is None:
+        mode = "online" if online else "mock"
+    if mode not in ("online", "mock"):
+        raise ValueError(f"mode 须为 online/mock，收到 {mode!r}")
+    statuses: list[SourceStatus] = []
     candidates: list[Candidate] = []
-    amazon_failure = None
-    if online:
+    trend: TrendSeries | None = None
+
+    if mode == "online":
+        # --- Amazon（真实） ---
         crawler = amazon_crawler or AmazonSearchCrawler(timeout=amazon_timeout)
         try:
             raw = crawler.search(keyword, marketplace=marketplace, limit=10)
         except Exception as e:
-            raw, amazon_failure = [], f"Amazon 异常隔离：{type(e).__name__}: {e}"
+            raw = []
+            amazon_failure = f"Amazon 异常隔离：{type(e).__name__}: {e}"
+        else:
+            amazon_failure = None if raw else (
+                getattr(crawler, "last_error", None) or "Amazon 无结果")
         if raw:
             candidates = [Candidate.from_dict(d) for d in raw]
             statuses.append(SourceStatus("amazon", "实时", now_iso(), None, False, "ok"))
         else:
-            amazon_failure = amazon_failure or getattr(crawler, "last_error", None) or "Amazon 无结果"
-    if not candidates:
-        if matches_demo_sample(keyword, marketplace):
-            mock = load_mock_amazon()
-            candidates = [Candidate.from_dict(d) for d in mock]
-            reason = amazon_failure if online else "离线模式（默认），使用模拟数据"
-            statuses.append(SourceStatus("amazon", "模拟", now_iso(), reason, True,
-                                         "stop" if online else "ok"))
-        else:
-            # PR-02：未命中演示样例不串用其他商品数据，候选为空标待核实
             statuses.append(SourceStatus(
-                "amazon", "未命中", now_iso(),
-                _unmatched_reason(keyword, marketplace, amazon_failure),
-                False, "pending_verification"))
-
-    # --- Google Trends ---
-    trend: TrendSeries | None = None
-    trends_failure = None
-    if online:
+                "amazon", "失败", now_iso(),
+                f"{amazon_failure}；在线模式不填模拟数据、不自动切换模拟，"
+                "如需演示请由用户主动选择模拟模式",
+                False, "error"))
+        # --- Google Trends（真实） ---
         provider = trends_provider or GoogleTrendsProvider(timeout=trends_timeout)
         try:
             raw_t = provider.fetch(keyword, marketplace=marketplace, timeframe="12m")
         except Exception as e:
-            raw_t, trends_failure = None, f"Google Trends 异常隔离：{type(e).__name__}: {e}"
+            raw_t = None
+            trends_failure = f"Google Trends 异常隔离：{type(e).__name__}: {e}"
+        else:
+            trends_failure = None if raw_t else (
+                getattr(provider, "last_error", None) or "Google Trends 无结果")
         if raw_t:
             trend = TrendSeries.from_dict(raw_t)
             statuses.append(SourceStatus("google_trends", "实时", now_iso(), None, False, "ok"))
         else:
-            trends_failure = trends_failure or getattr(provider, "last_error", None) or "Google Trends 无结果"
-    if trend is None:
-        if matches_demo_sample(keyword, marketplace):
-            trend = TrendSeries.from_dict(load_mock_trends())
-            reason = trends_failure if online else "离线模式（默认），使用模拟数据"
-            statuses.append(SourceStatus("google_trends", "模拟", now_iso(), reason, True,
-                                         "stop" if online else "ok"))
-        else:
             trend = TrendSeries(keyword=keyword, points=[], direction=None,
-                                evidence="无对应模拟样例，趋势待核实，不串用其他商品趋势")
+                                evidence="在线采集失败，趋势数据缺失，不填模拟数据")
             statuses.append(SourceStatus(
-                "google_trends", "未命中", now_iso(),
-                _unmatched_reason(keyword, marketplace, trends_failure),
-                False, "pending_verification"))
+                "google_trends", "失败", now_iso(),
+                f"{trends_failure}；在线模式不填模拟数据、不自动切换模拟，"
+                "如需演示请由用户主动选择模拟模式",
+                False, "error"))
+        failures = [s for s in statuses if s.status == "error"]
+        if len(failures) == 2:
+            overall_label = "在线采集失败"
+        elif failures:
+            overall_label = "实时（部分源失败）"
+        else:
+            overall_label = "实时"
+        return {"candidates": candidates, "trend": trend, "statuses": statuses,
+                "contains_simulated": False, "overall_label": overall_label,
+                "mode": mode}
 
-    contains_simulated = any(s.simulated for s in statuses)
-    if contains_simulated:
+    # --- mode="mock"：用户主动离线模拟（PR-02 演示样例匹配） ---
+    if matches_demo_sample(keyword, marketplace):
+        candidates = [Candidate.from_dict(d) for d in load_mock_amazon()]
+        statuses.append(SourceStatus("amazon", "模拟", now_iso(),
+                                     "用户主动选择模拟模式，使用演示模拟数据", True, "ok"))
+        trend = TrendSeries.from_dict(load_mock_trends())
+        statuses.append(SourceStatus("google_trends", "模拟", now_iso(),
+                                     "用户主动选择模拟模式，使用演示模拟数据", True, "ok"))
         overall_label = "含模拟"
-    elif any(s.mode == "未命中" for s in statuses):
-        overall_label = "待核实（未命中演示样例）"
     else:
-        overall_label = "实时"
-    return {
-        "candidates": candidates, "trend": trend, "statuses": statuses,
-        "contains_simulated": contains_simulated,
-        "overall_label": overall_label,
-    }
+        trend = TrendSeries(keyword=keyword, points=[], direction=None,
+                            evidence="无对应模拟样例，趋势待核实，不串用其他商品趋势")
+        for source in ("amazon", "google_trends"):
+            statuses.append(SourceStatus(
+                source, "未命中", now_iso(),
+                _unmatched_reason(keyword, marketplace, None),
+                False, "pending_verification"))
+        overall_label = "待核实（未命中演示样例）"
+    return {"candidates": candidates, "trend": trend, "statuses": statuses,
+            "contains_simulated": any(s.simulated for s in statuses),
+            "overall_label": overall_label, "mode": mode}

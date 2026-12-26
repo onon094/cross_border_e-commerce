@@ -117,7 +117,7 @@ class _DownTrends:
 def test_pr02_online_single_source_failure_unmatched_no_mix():
     r = collect_sources("wireless keyboard", online=True,
                         amazon_crawler=_DownAmazon(), trends_provider=_OKTrends())
-    assert r["candidates"] == []          # Amazon 降级不串用演示竞品
+    assert r["candidates"] == []          # Amazon 在线失败不填模拟/不串用演示竞品
     assert len(r["trend"].points) == 12   # Trends 真实数据保留
     assert r["contains_simulated"] is False
 
@@ -127,7 +127,8 @@ def test_pr02_online_both_fail_unmatched_no_mix():
                         amazon_crawler=_DownAmazon(), trends_provider=_DownTrends())
     assert r["candidates"] == [] and r["trend"].points == []
     assert r["contains_simulated"] is False
-    assert all(s.mode == "未命中" for s in r["statuses"])
+    # 三期口径：在线双源失败标「失败」error，不再标未命中/不切模拟
+    assert all(s.mode == "失败" and s.status == "error" for s in r["statuses"])
 
 
 # ---------- PR-01/PR-02 页面 AppTest ----------
