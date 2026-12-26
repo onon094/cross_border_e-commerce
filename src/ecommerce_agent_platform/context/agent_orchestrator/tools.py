@@ -424,8 +424,38 @@ class AgentToolDispatcher:
                 {"snapshots": rows, "note": "本地模拟快照；只读列出"},
                 ({"label": "config/demo_replenishment_snapshots.json", "is_mock": True},),
             )
-        snapshot_id = str(arguments["snapshot_id"])
-        snapshot = repo.get_by_id(snapshot_id)
+        raw_snapshot_id = arguments.get("snapshot_id")
+        if isinstance(raw_snapshot_id, str) and raw_snapshot_id.strip():
+            snapshot_id = raw_snapshot_id.strip()
+            snapshot = repo.get_by_id(snapshot_id)
+        else:
+            sku_key = str(arguments.get("sku_key") or "").strip()
+            if not sku_key:
+                raise ToolCallValidationError(
+                    "missing_required_fields",
+                    "缺少 snapshot_id 或 sku_key，无法定位本地补货快照",
+                )
+            store_filter = str(arguments.get("store_id") or "").strip()
+            warehouse_filter = str(arguments.get("warehouse_id") or "").strip()
+            matches = [
+                item
+                for item in repo.list_snapshots()
+                if item.sku_key == sku_key
+                and (not store_filter or item.store_id == store_filter)
+                and (not warehouse_filter or item.warehouse_id == warehouse_filter)
+            ]
+            if len(matches) == 0:
+                raise ToolCallValidationError(
+                    "invalid_tool_arguments",
+                    f"未找到精确匹配 SKU {sku_key!r} 的本地快照，请先列出快照并确认 snapshot_id",
+                )
+            if len(matches) > 1:
+                raise ToolCallValidationError(
+                    "invalid_tool_arguments",
+                    f"SKU {sku_key!r} 匹配到多条本地快照，请补充 store_id / warehouse_id 或指定 snapshot_id",
+                )
+            snapshot = matches[0]
+            snapshot_id = snapshot.snapshot_id
         calculation = calculate_replenishment(snapshot)
         return ToolOutcome(
             "success",
