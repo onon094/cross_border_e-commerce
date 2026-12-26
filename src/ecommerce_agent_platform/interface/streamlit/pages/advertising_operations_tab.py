@@ -136,6 +136,28 @@ def _blocked_rows(rows: list[dict[str, Any]], selected_window: int, currency: st
     return blocked
 
 
+_DEFAULT_MODE_ADVICE = {
+    "铺货": "优先分散风险并将预算保留给库存充足的 SKU",
+    "精品": "围绕少量核心 SKU 控制 ACOS，并先验证库存覆盖",
+    "品牌": "优先保护品牌词和长期转化，按归因成熟度分阶段观察",
+}
+
+
+def _inventory_mode_advice(inventory: dict[str, Any], mode: str) -> str:
+    """读取离线库存的模式建议，兼容字符串、action 对象和旧 action 字段。"""
+    recommendations = inventory.get("mode_recommendations")
+    value: Any = recommendations.get(mode) if isinstance(recommendations, dict) else None
+    if value is None:
+        value = inventory.get("action")
+        if isinstance(value, dict):
+            value = value.get(mode)
+    if isinstance(value, dict):
+        value = value.get("action")
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return _DEFAULT_MODE_ADVICE[mode]
+
+
 def _csv_bytes(headers: list[str], rows: list[list[Any]]) -> bytes:
     output = io.StringIO()
     writer = csv.writer(output)
@@ -216,12 +238,14 @@ def render() -> None:
     sample = next((r for r in rows if r.get("currency") == st.session_state["ad_currency"] and r.get("window") == st.session_state["ad_window"] and r.get("inventory")), None)
     if selected_group and sample and not group_blocked and selected_group.status == "ok" and selected_group.revenue > 0 and selected_group.acos is not None:
         inv = sample["inventory"]
-        for mode, action in (("铺货", "维持预算并转移至可售库存 SKU"), ("精品", "先补货/确认 ETA"), ("品牌", "降低出价或设置保守日预算")):
-            decision = decide_inventory_budget(attributed_sales=selected_group.revenue, advertising_contribution_rate=_dec(inv.get("advertising_contribution_rate")), acos=selected_group.acos, sellable_days=inv.get("sellable_days"), replenishment_eta_days=inv.get("replenishment_eta_days"), mode=mode, owner=inv.get("owner", "advertising_owner"), currency=selected_group.currency, attribution_window=str(selected_group.attribution_window_days), sales_currency=selected_group.currency, sales_window=str(selected_group.attribution_window_days), source="offline_mock")
-            mode_advice = (inv.get("mode_recommendations", {}).get(mode)
-                           if isinstance(inv.get("mode_recommendations"), dict)
-                           else inv.get("mode_recommendation"))
-            alternatives = decision["alternatives"] or [mode_advice or action]
+        for mode in ("铺货", "精品", "品牌"):
+            mode_advice = _inventory_mode_advice(inv, mode)
+            decision = decide_inventory_budget(attributed_sales=selected_group.revenue, advertising_contribution_rate=_dec(inv.get("advertising_contribution_rate")), acos=selected_group.acos, sellable_days=inv.get("sellable_days"), replenishment_eta_days=inv.get("replenishment_eta_days"), mode=mode, mode_advice=mode_advice, owner=inv.get("owner", "advertising_owner"), currency=selected_group.currency, attribution_window=str(selected_group.attribution_window_days), sales_currency=selected_group.currency, sales_window=str(selected_group.attribution_window_days), source="offline_mock")
+            alternatives = [str(item) for item in (decision.get("alternatives") or [])]
+            # 新版决策层会把 mode_advice 放在首项；旧版仍返回固定通用首项时，
+            # 页面保留兼容并将离线只读建议置于首项，避免被通用动作覆盖。
+            if not alternatives or alternatives[0] != mode_advice:
+                alternatives.insert(0, mode_advice)
             inventory_cards.append({"经营模式": mode, "预算上限": _fmt(decision["budget_cap"], currency=decision["currency"] or ""), "库存风险": decision["stockout_risk"], "盲增预算": decision["blind_budget_increase"], "可售天数": _fmt(inv.get("sellable_days")), "补货ETA": _fmt(inv.get("replenishment_eta_days")), "仓库": inv.get("warehouse", "待核实"), "同口径假设": decision["assumption"], "负责人": decision["owner"], "备选动作": "；".join(alternatives), "结论": decision["rationale"], "status": decision["status"], "source": "offline_mock", "is_mock": True})
     else:
         st.warning("库存决策阻断（status=stop）：当前币种/归因窗口没有成熟有效分组或匹配离线库存样例；不伪造销售额、ACOS、可售天数或预算。")

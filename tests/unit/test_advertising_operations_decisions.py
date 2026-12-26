@@ -38,9 +38,18 @@ def test_diagnosis_drills_dimensions_and_preserves_zero_id():
 
 
 @pytest.mark.parametrize("impressions, expected", [(29, "low_exposure_low_sample"), (30, "shown_no_click"), (31, "shown_no_click")])
-def test_low_sample_cutoff_below_equal_above_is_configurable(impressions, expected):
+def test_low_exposure_cutoff_below_equal_above_is_configurable(impressions, expected):
     result = diagnose_advertising([{"id": "0001", "keyword": "k", "impressions": impressions, "clicks": 0, "conversions": 0}], low_sample_cutoff=30)
     assert result["dimensions"]["keyword"][0]["funnel_status"] == expected
+
+
+@pytest.mark.parametrize("clicks, expected", [(29, True), (30, False), (31, False)])
+def test_low_sample_warning_uses_click_threshold(clicks, expected):
+    result = diagnose_advertising([{"id": "0001", "keyword": "k", "impressions": 100, "clicks": clicks, "conversions": 0}], low_sample_cutoff=30)
+    warning = result["dimensions"]["keyword"][0]["low_sample_warning"]
+    assert warning["triggered"] is expected
+    assert warning["metric"] == "clicks"
+    assert warning["threshold"] == 30
 
 
 def test_missing_data_has_none_reason_source_and_pending_status():
@@ -96,6 +105,23 @@ def test_budget_missing_inventory_is_pending_and_never_increases():
     assert result["budget_cap"] is None and result["blind_budget_increase"] is False
     assert result["stockout_risk"] is None
     assert {x["field"] for x in result["missing_data"]} == {"basis", "sellable_days", "replenishment_eta_days"}
+
+
+def test_budget_default_mode_advice_differs_for_each_mode():
+    advice = [
+        decide_inventory_budget(attributed_sales=100, advertising_contribution_rate=Decimal(".2"), mode=mode)["alternatives"][0]
+        for mode in ("铺货", "精品", "品牌")
+    ]
+    assert len(set(advice)) == 3
+
+
+def test_budget_mode_advice_can_override_default_and_must_be_nonempty_string():
+    result = decide_inventory_budget(attributed_sales=100, advertising_contribution_rate=Decimal(".2"), mode="精品", mode_advice="先验证新品素材")
+    assert result["alternatives"][0] == "先验证新品素材"
+    with pytest.raises(ContractError):
+        decide_inventory_budget(attributed_sales=100, advertising_contribution_rate=Decimal(".2"), mode_advice=" ")
+    with pytest.raises(ContractError):
+        decide_inventory_budget(attributed_sales=100, advertising_contribution_rate=Decimal(".2"), mode_advice=123)
 
 
 def test_budget_rejects_mixed_currency_or_window_and_string_numbers():

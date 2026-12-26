@@ -143,13 +143,15 @@ def diagnose_advertising(records: Sequence[Mapping[str, Any]], *, filters: Mappi
     return result
 
 
-def decide_inventory_budget(*, attributed_sales: Any, advertising_contribution_rate: Any, acos: Any | None = None, sellable_days: Any | None = None, replenishment_eta_days: Any | None = None, mode: str = "铺货", owner: str = "advertising_owner", currency: str = "", attribution_window: str | None = None, sales_currency: str | None = None, sales_window: str | None = None, source: str = "mock", is_mock: bool | None = None) -> dict[str, Any]:
+def decide_inventory_budget(*, attributed_sales: Any, advertising_contribution_rate: Any, acos: Any | None = None, sellable_days: Any | None = None, replenishment_eta_days: Any | None = None, mode: str = "铺货", mode_advice: str | None = None, owner: str = "advertising_owner", currency: str = "", attribution_window: str | None = None, sales_currency: str | None = None, sales_window: str | None = None, source: str = "mock", is_mock: bool | None = None) -> dict[str, Any]:
     """同一币种/归因窗口计算预算；库存信息不完整时禁止增加预算。"""
     sales, rate = as_decimal(attributed_sales, field="attributed_sales"), as_decimal(advertising_contribution_rate, field="advertising_contribution_rate")
     if sales < 0 or rate < 0:
         raise ContractError("销售额与贡献率必须非负")
     if not isinstance(mode, str) or mode not in _MODES:
         raise ContractError("mode 必须区分铺货/精品/品牌模式")
+    if mode_advice is not None and (not isinstance(mode_advice, str) or not mode_advice.strip()):
+        raise ContractError("mode_advice 必须是非空字符串")
     basis_errors: list[str] = []
     if currency not in {"USD", "CNY"}:
         basis_errors.append("缺失或无效币种（仅支持 USD/CNY）")
@@ -171,11 +173,12 @@ def decide_inventory_budget(*, attributed_sales: Any, advertising_contribution_r
     stock_risk = None if missing else days < eta
     low_acos = acos is not None and acos < rate
     blocked = bool(missing or (low_acos and stock_risk))
-    mode_advice = {"铺货": "优先分散风险并将预算保留给库存充足的 SKU", "精品": "围绕少量核心 SKU 控制 ACOS，并先验证库存覆盖", "品牌": "优先保护品牌词和长期转化，按归因成熟度分阶段观察"}
+    default_mode_advice = {"铺货": "优先分散风险并将预算保留给库存充足的 SKU", "listing": "优先分散风险并将预算保留给库存充足的 SKU", "精品": "围绕少量核心 SKU 控制 ACOS，并先验证库存覆盖", "精品模式": "围绕少量核心 SKU 控制 ACOS，并先验证库存覆盖", "品牌": "优先保护品牌词和长期转化，按归因成熟度分阶段观察", "品牌模式": "优先保护品牌词和长期转化，按归因成熟度分阶段观察"}
+    selected_mode_advice = mode_advice if mode_advice is not None else default_mode_advice[mode]
     budget_cap = None if basis_errors else (rate * sales if not missing else None)
     status = "stop" if basis_errors else ("pending_verification" if missing else "ok")
     rationale = "；".join(basis_errors) if basis_errors else ("库存数据不完整，禁止无依据增加预算" if missing else ("低 ACOS 但可售天数不足以覆盖补货 ETA，禁止盲增预算" if blocked else "未同时满足低 ACOS 与库存风险条件"))
-    result = {"status": status, "ok": status == "ok", "currency": currency or None, "attribution_window": attribution_window, "owner": string_id(owner, field="owner"), "mode": mode, "budget_cap": budget_cap, "assumption": "预算上限 = 广告前贡献率 × 归因销售额，二者必须同一归因窗口、币种及口径；仅为简化上限，不是平台预算建议", "blind_budget_increase": False if blocked else True, "stockout_risk": None if missing or basis_errors else stock_risk, "alternatives": [mode_advice[mode], "补齐库存可售天数与补货 ETA后复核", "先补货/确认 ETA", "维持预算并转移至可售库存 SKU", "降低出价或设置保守日预算"], "rationale": rationale, "missing_data": missing}
+    result = {"status": status, "ok": status == "ok", "currency": currency or None, "attribution_window": attribution_window, "owner": string_id(owner, field="owner"), "mode": mode, "budget_cap": budget_cap, "assumption": "预算上限 = 广告前贡献率 × 归因销售额，二者必须同一归因窗口、币种及口径；仅为简化上限，不是平台预算建议", "blind_budget_increase": False if blocked else True, "stockout_risk": None if missing or basis_errors else stock_risk, "alternatives": [selected_mode_advice, "补齐库存可售天数与补货 ETA后复核", "先补货/确认 ETA", "维持预算并转移至可售库存 SKU", "降低出价或设置保守日预算"], "rationale": rationale, "missing_data": missing}
     result.update(_source_fields(source, missing, is_mock=is_mock))
     return result
 

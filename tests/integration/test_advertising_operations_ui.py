@@ -3,6 +3,8 @@ from pathlib import Path
 
 from streamlit.testing.v1 import AppTest
 
+from ecommerce_agent_platform.interface.streamlit.pages.advertising_operations_tab import _inventory_mode_advice
+
 PAGE_PATH = str(Path(__file__).resolve().parents[2] / "src/ecommerce_agent_platform/interface/streamlit/pages/advertising_operations_tab.py")
 
 
@@ -156,8 +158,14 @@ def test_inventory_uses_matching_group_values_and_blocks_incomplete_rows():
     assert inventory and all(row["预算上限"] == "USD 68.00" for row in inventory)
     assert {row["仓库"] for row in inventory} == {"US-FBA-01"}
     assert {row["经营模式"] for row in inventory} == {"铺货", "精品", "品牌"}
-    # 当前后端对三种经营模式尚未返回差异化 alternatives；先锁定三模式均被计算，待后端实现后再收紧差异断言。
-    assert all(row["备选动作"] for row in inventory)
+    expected_advice = {
+        "铺货": "铺货：优先推广可售长尾 SKU",
+        "精品": "精品：先确认核心款补货 ETA",
+        "品牌": "品牌：保护品牌词并控制日预算",
+    }
+    alternatives = {row["经营模式"]: row["备选动作"] for row in inventory}
+    assert all(alternatives[mode].startswith(advice) for mode, advice in expected_advice.items())
+    assert len({alternatives[mode].split("；", 1)[0] for mode in expected_advice}) == 3
     at.sidebar.selectbox[0].set_value("14天")
     at.sidebar.selectbox[1].set_value("CNY")
     at.run()
@@ -171,3 +179,10 @@ def test_inventory_uses_matching_group_values_and_blocks_incomplete_rows():
     value = text(at)
     assert "status" in value or "stop" in value
     assert "库存决策阻断" in value
+
+
+def test_inventory_per_mode_action_fallback_is_used():
+    inventory = {"action": {"铺货": "旧字段铺货建议", "精品": "旧字段精品建议", "品牌": "旧字段品牌建议"}}
+    assert _inventory_mode_advice(inventory, "铺货") == "旧字段铺货建议"
+    assert _inventory_mode_advice(inventory, "精品") == "旧字段精品建议"
+    assert _inventory_mode_advice(inventory, "品牌") == "旧字段品牌建议"
