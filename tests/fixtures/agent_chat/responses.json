@@ -1,0 +1,67 @@
+{
+  "route_cross_module": [
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call-profit",
+          "type": "function",
+          "function": {
+            "name": "agent_profit_reconciliation",
+            "arguments": "{\"dataset_id\":\"normal\"}"
+          }
+        },
+        {
+          "id": "call-customer",
+          "type": "function",
+          "function": {
+            "name": "agent_customer_service",
+            "arguments": "{\"operation\":\"list_tickets\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "已完成利润对账和客服工单目录查询。结果使用本地模拟数据；利润与客服均未触发外部操作。",
+      "tool_calls": []
+    }
+  ],
+  "clarification_missing_keyword": [
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call-needs-keyword",
+          "type": "function",
+          "function": {
+            "name": "agent_product_research",
+            "arguments": "{\"marketplace\":\"US\"}"
+          }
+        }
+      ]
+    }
+  ],
+  "illegal_refund_tool": [
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call-refund",
+          "type": "function",
+          "function": {
+            "name": "execute_refund",
+            "arguments": "{\"ticket_id\":\"DEMO-001\"}"
+          }
+        }
+      ]
+    }
+  ],
+  "external_timeout": {
+    "error_code": "timeout",
+    "message": "模拟的 DeepSeek 请求超时"
+  }
+}

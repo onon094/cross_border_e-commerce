@@ -1,0 +1,124 @@
+"""Public data contracts shared with the chat UI."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, is_dataclass
+from datetime import date, datetime
+from decimal import Decimal
+from enum import Enum
+from typing import Any, Mapping
+
+
+def json_safe(value: Any) -> Any:
+    """Convert business result objects to JSON-safe values without rounding money."""
+    if is_dataclass(value):
+        return {key: json_safe(item) for key, item in asdict(value).items()}
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, Mapping):
+        return {str(key): json_safe(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list, set, frozenset)):
+        return [json_safe(item) for item in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    if hasattr(value, "to_dict") and callable(value.to_dict):
+        return json_safe(value.to_dict())
+    return str(value)
+
+
+@dataclass(frozen=True)
+class ToolTrace:
+    """One allowlisted tool call and its UI-visible audit metadata."""
+
+    call_id: str
+    tool_name: str
+    arguments: dict[str, Any]
+    status: str
+    result: Any
+    sources: tuple[dict[str, Any], ...]
+    updated_at: str
+    approval_status: str
+    mode: str
+
+    def to_dict(self) -> dict[str, Any]:
+        normalized_sources = []
+        for source in self.sources:
+            item = dict(source)
+            if "name" not in item:
+                item["name"] = item.get("label", item.get("source", ""))
+            normalized_sources.append(item)
+        return {
+            "call_id": self.call_id,
+            "tool_name": self.tool_name,
+            "name": self.tool_name,
+            "arguments": json_safe(self.arguments),
+            "status": self.status,
+            "result": json_safe(self.result),
+            "sources": json_safe(normalized_sources),
+            "updated_at": self.updated_at,
+            "approval_status": self.approval_status,
+            "mode": self.mode,
+        }
+
+
+@dataclass(frozen=True)
+class AgentResponse:
+    """One user-facing agent turn, ready for JSON serialization by the UI."""
+
+    status: str
+    text: str
+    tool_calls: tuple[ToolTrace, ...] = ()
+    missing_fields: tuple[str, ...] = ()
+    source: str = "deepseek"
+    updated_at: str = ""
+    approval_status: str = "not_requested"
+    mode: str = "live"
+    error_code: str | None = None
+    conversation_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        calls = [call.to_dict() for call in self.tool_calls]
+        result_cards = []
+        sources: list[dict[str, Any]] = []
+        for call in calls:
+            call_sources = call["sources"]
+            sources.extend(call_sources)
+            result_cards.append({
+                "title": call["tool_name"],
+                "status": call["status"],
+                "result": call["result"],
+                "fields": call["result"],
+                "sources": call_sources,
+                "updated_at": call["updated_at"],
+                "completeness": "complete" if call["status"] in {"success", "suggestion_only"} else "partial",
+                "approval_status": call["approval_status"],
+                "is_mock": call["mode"] == "mock" or any(item.get("is_mock") is True for item in call_sources),
+                "mode": call["mode"],
+            })
+        completeness = "partial" if self.missing_fields or self.error_code else "complete"
+        payload = {
+            "status": self.status,
+            "text": self.text,
+            "reply": self.text,
+            "message": self.text,
+            "tool_calls": calls,
+            "tools": calls,
+            "result_cards": result_cards,
+            "sources": sources,
+            "missing_fields": list(self.missing_fields),
+            "follow_up_question": self.text if self.status == "clarification_needed" else None,
+            "source": self.source,
+            "updated_at": self.updated_at,
+            "completeness": completeness,
+            "approval_status": self.approval_status,
+            "is_mock": self.mode == "mock",
+            "mode": self.mode,
+            "error_code": self.error_code,
+            "conversation_id": self.conversation_id,
+        }
+        if self.error_code:
+            payload["error"] = self.error_code
+        return payload

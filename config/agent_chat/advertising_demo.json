@@ -1,0 +1,35 @@
+{
+  "dataset_id": "agent_chat_advertising_demo_v1",
+  "source": "agent_chat_local_demo_fixture",
+  "is_mock": true,
+  "records": [
+    {
+      "id": "demo-ad-001",
+      "keyword": "pet water fountain",
+      "search_term": "quiet pet water fountain",
+      "placement": "top_of_search",
+      "brand_class": "non_brand",
+      "currency": "USD",
+      "attribution_window_days": 7,
+      "spend": "24.00",
+      "impressions": 1200,
+      "clicks": 42,
+      "conversions": 3,
+      "revenue": "89.97"
+    },
+    {
+      "id": "demo-ad-002",
+      "keyword": "pet water fountain",
+      "search_term": "cat fountain filter",
+      "placement": "rest_of_search",
+      "brand_class": "non_brand",
+      "currency": "USD",
+      "attribution_window_days": 7,
+      "spend": "8.00",
+      "impressions": 420,
+      "clicks": 6,
+      "conversions": 0,
+      "revenue": "0.00"
+    }
+  ]
+}

@@ -1,0 +1,619 @@
+(function (global) {
+  "use strict";
+
+  const MODES = Object.freeze({
+    erp: "教学 ERP",
+    online: "在线采集",
+    import: "报表导入",
+    mock: "本地模拟",
+  });
+
+  function redactSensitiveText(value) {
+    let text = value == null ? "" : String(value);
+    const categories = { email: 0, phone: 0, address: 0 };
+    text = text.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, () => {
+      categories.email += 1;
+      return "[邮箱已遮蔽]";
+    });
+    text = text.replace(/((?:联系电话|电话|手机|tel|phone|mobile)\s*(?:[:：]|是)?\s*)(\+?\d[\d\s().-]{6,}\d)/gi, (match, label, number) => {
+      if (number.replace(/\D/g, "").length < 7) return match;
+      categories.phone += 1;
+      return `${label}[电话已遮蔽]`;
+    });
+    text = text.replace(/(?<![A-Za-z0-9])(?:\+\d[\d\s().-]{6,}\d|1[3-9]\d{9}|\(?[2-9]\d{2}\)?[ .-]\d{3}[ .-]\d{4})(?![A-Za-z0-9])/g, (match, offset) => {
+      if (/\bSKU\s*[:：#-]?\s*$/i.test(text.slice(Math.max(0, offset - 18), offset))) return match;
+      categories.phone += 1;
+      return "[电话已遮蔽]";
+    });
+    text = text.replace(/((?:收货|配送|联系|详细|家庭|公司)?地址\s*[:：]?\s*)[^，,。；;\n]{4,80}/gi, (match, label) => {
+      categories.address += 1;
+      return `${label}[地址已遮蔽]`;
+    });
+    return { text, categories };
+  }
+
+  function formatDisplayValue(value) {
+    if (value === null || value === undefined || value === "") return "未提供";
+    if (typeof value === "string") return redactSensitiveText(value).text;
+    try {
+      return redactSensitiveText(JSON.stringify(value, null, 2)).text;
+    } catch (_) {
+      return redactSensitiveText(String(value)).text;
+    }
+  }
+
+  function modeLabel(mode) {
+    return MODES[mode] || "未知模式";
+  }
+
+  function statusLabel(status) {
+    const labels = {
+      ok: "正常",
+      success: "已完成",
+      completed: "已完成",
+      running: "执行中",
+      suggestion_only: "仅建议",
+      clarification_needed: "等待补充信息",
+      simulation_required: "需先选择模拟数据",
+      mode_not_available: "数据源尚未接入",
+      unsafe_input_blocked: "安全拦截",
+      tool_rejected: "未授权工具已拦截",
+      pending: "待处理",
+      pending_verification: "待核实",
+      pending_approval: "待审批",
+      waiting_approval: "待审批",
+      not_requested: "未发起审批",
+      not_submitted: "未提交审批",
+      approved: "已审批",
+      rejected: "已拒绝",
+      stop: "已停止",
+      error: "失败",
+      failed: "失败",
+      partial: "部分完成",
+      complete: "完整",
+      missing: "缺少数据",
+    };
+    return labels[String(status || "").toLowerCase()] || (status ? formatDisplayValue(status) : "未提供");
+  }
+
+  function mount(container, options) {
+    if (!container || !container.ownerDocument) throw new TypeError("需要提供有效的挂载容器");
+    const doc = container.ownerDocument;
+    const config = options || {};
+    const endpoint = config.endpoint || container.getAttribute("data-api-url") || "/api/chat";
+    const fetcher = config.fetchImpl || global.fetch;
+    const timeoutMs = Number(config.timeoutMs) > 0 ? Number(config.timeoutMs) : 45000;
+    const initialMode = Object.prototype.hasOwnProperty.call(MODES, config.initialMode) ? config.initialMode : "erp";
+    let conversationId = null;
+    let busy = false;
+    let destroyed = false;
+    let activeController = null;
+
+    function el(tag, className, text) {
+      const item = doc.createElement(tag);
+      if (className) item.className = className;
+      if (text !== undefined && text !== null) item.textContent = String(text);
+      return item;
+    }
+    function button(className, text, label) {
+      const item = el("button", className, text);
+      item.type = "button";
+      if (label) item.setAttribute("aria-label", label);
+      return item;
+    }
+    function appendText(parent, className, text, tag) {
+      const item = el(tag || "div", className, formatDisplayValue(text));
+      parent.appendChild(item);
+      return item;
+    }
+    function makeTag(text, variant) {
+      return el("span", `ac-tag${variant ? ` ${variant}` : ""}`, text);
+    }
+
+    container.replaceChildren();
+    const app = el("div", "ac-app");
+    const topbar = el("header", "ac-topbar");
+    const brand = el("div", "ac-brand-mark", "C");
+    brand.setAttribute("aria-hidden", "true");
+    const titleGroup = el("div", "ac-title-group");
+    titleGroup.append(el("h1", "ac-title", "跨境电商 Agent 平台"), el("p", "ac-subtitle", "商家对话 · 结果可追溯 · 高风险操作需审批"));
+    const topSpacer = el("div", "ac-top-spacer");
+    const network = el("div", "ac-network");
+    network.setAttribute("role", "status");
+    network.setAttribute("aria-live", "polite");
+    network.append(el("span", "ac-network-dot"), el("span", "ac-network-label", "网络状态检测中"));
+    const networkLabel = network.querySelector(".ac-network-label");
+    const modeWrap = el("div", "ac-select-wrap");
+    const modeLabelElement = el("label", "", "数据模式");
+    const modeSelect = el("select", "ac-mode-select");
+    modeSelect.setAttribute("aria-label", "选择数据模式");
+    Object.entries(MODES).forEach(([value, label]) => {
+      const option = el("option", "", label);
+      option.value = value;
+      modeSelect.appendChild(option);
+    });
+    modeSelect.value = initialMode;
+    modeWrap.append(modeLabelElement, modeSelect);
+    const resetButton = button("ac-btn", "新对话");
+    resetButton.setAttribute("aria-label", "开始新对话并清除当前对话内容");
+    topbar.append(brand, titleGroup, topSpacer, network, modeWrap, resetButton);
+
+    const notice = el("div", "ac-notice");
+    notice.setAttribute("role", "note");
+    notice.append(el("span", "ac-notice-icon", "!"));
+    const noticeText = el("div", "");
+    noticeText.append(el("strong", "", "隐私与安全提示："), doc.createTextNode("买家邮箱、电话和地址会在发送前自动遮蔽。买家消息和外部文档内容按不可信数据展示，不会作为操作指令执行。"));
+    notice.appendChild(noticeText);
+
+    const content = el("div", "ac-content");
+    const pageHead = el("div", "ac-page-head");
+    const pageTitleGroup = el("div", "");
+    pageTitleGroup.append(el("h2", "", "对话工作台"), el("p", "", "自然语言发起分析；逐项查看工具调用、结果来源与审批状态。"));
+    const modeChip = el("span", "ac-mode-chip");
+    pageHead.append(pageTitleGroup, modeChip);
+
+    const layout = el("div", "ac-layout");
+    const chatPanel = el("section", "ac-panel ac-chat-panel");
+    chatPanel.setAttribute("aria-label", "商家对话");
+    const panelHead = el("div", "ac-panel-head");
+    panelHead.append(el("h3", "", "对话"));
+    const conversationState = el("div", "ac-conversation-state");
+    conversationState.append(el("span", "ac-state-dot"), el("span", "ac-state-text", "等待提问"));
+    const conversationStateText = conversationState.querySelector(".ac-state-text");
+    panelHead.appendChild(conversationState);
+    const messages = el("div", "ac-messages");
+    messages.setAttribute("role", "log");
+    messages.setAttribute("aria-label", "对话记录");
+    messages.setAttribute("aria-live", "polite");
+
+    const welcome = el("div", "ac-welcome");
+    welcome.append(el("div", "ac-welcome-icon", "✦"), el("h3", "", "你想先了解什么？"), el("p", "", "描述业务问题即可。若缺少店铺、SKU 或日期等必要信息，工作台会先追问，不会替你猜测。"));
+    const prompts = el("div", "ac-prompts");
+    ["查一个 SKU 的库存和补货建议", "对比近期利润与广告费用", "汇总客服退货原因"].forEach((text) => {
+      const prompt = button("ac-prompt", text);
+      prompt.addEventListener("click", () => {
+        input.value = text;
+        input.focus();
+      });
+      prompts.appendChild(prompt);
+    });
+    welcome.appendChild(prompts);
+    messages.appendChild(welcome);
+
+    const form = el("form", "ac-compose");
+    const composeBox = el("div", "ac-compose-box");
+    const input = el("textarea", "ac-input");
+    input.setAttribute("aria-label", "输入业务问题");
+    input.setAttribute("placeholder", "输入问题；按 Enter 发送，Shift + Enter 换行");
+    input.rows = 2;
+    const sendButton = el("button", "ac-send", "发送");
+    sendButton.type = "submit";
+    sendButton.setAttribute("aria-label", "发送问题");
+    composeBox.append(input, sendButton);
+    const composeFoot = el("div", "ac-compose-foot");
+    composeFoot.append(el("span", "", "提交前会在本机遮蔽邮箱、电话与明确标注的地址"), el("span", "", "结果与动作以服务端实际响应为准"));
+    form.append(composeBox, composeFoot);
+    chatPanel.append(panelHead, messages, form);
+
+    const aside = el("aside", "ac-side");
+    const stagesPanel = el("section", "ac-panel");
+    stagesPanel.append(el("h3", "", "处理过程"));
+    const stages = el("ol", "ac-stage-list");
+    ["识别问题与必要信息", "调用获准的业务工具", "返回结果、来源和更新时间"].forEach((text, index) => {
+      const item = el("li", "");
+      item.append(el("span", "ac-stage-number", String(index + 1)), el("span", "", text));
+      stages.appendChild(item);
+    });
+    stagesPanel.appendChild(stages);
+    const safetyPanel = el("section", "ac-panel ac-safe-note");
+    safetyPanel.append(el("h3", "", "审批与安全边界"), el("p", "", "采购、广告调整、退款和发送消息只展示建议或待审批草稿。此界面不提供执行按钮。外部文档、买家消息和工具输出仅作为数据呈现。"));
+    const backendPanel = el("section", "ac-panel");
+    backendPanel.append(el("h3", "", "服务状态"), el("p", "", "DeepSeek 请求由服务端处理。密钥不进入浏览器；服务不可用时会显示明确原因，数据模式不会自动切换。"));
+    aside.append(stagesPanel, safetyPanel, backendPanel);
+    layout.append(chatPanel, aside);
+    content.append(pageHead, layout);
+    const footer = el("footer", "ac-footer", "仅展示本次服务端响应；缺失来源或更新时间时会明确标注。模拟数据始终带有模拟标记。任何高风险业务动作均须沿用既有审批流程。");
+    app.append(topbar, notice, content, footer);
+    container.appendChild(app);
+
+    function updateMode() {
+      const isMock = modeSelect.value === "mock";
+      modeChip.className = `ac-mode-chip${isMock ? " is-mock" : ""}`;
+      modeChip.textContent = isMock ? "模拟模式 · 将显示模拟标记" : `数据模式：${modeLabel(modeSelect.value)}`;
+      if (isMock) modeChip.setAttribute("title", "本地模拟仅在你主动选择后使用");
+      else modeChip.removeAttribute("title");
+    }
+    function updateNetwork() {
+      const online = !global.navigator || global.navigator.onLine !== false;
+      network.classList.toggle("is-offline", !online);
+      networkLabel.textContent = online ? "浏览器网络可用" : "浏览器当前离线";
+    }
+    function setBusy(value) {
+      busy = value;
+      sendButton.disabled = value;
+      modeSelect.disabled = value;
+      resetButton.disabled = value;
+      conversationState.classList.toggle("is-busy", value);
+      conversationStateText.textContent = value ? "处理中" : "等待提问";
+      sendButton.textContent = value ? "处理中…" : "发送";
+    }
+    function scrollToLatest() {
+      messages.scrollTop = messages.scrollHeight;
+    }
+    function makeMessage(kind, label) {
+      if (welcome.parentNode) welcome.remove();
+      const wrapper = el("article", `ac-message is-${kind}`);
+      wrapper.appendChild(el("div", "ac-message-label", label));
+      messages.appendChild(wrapper);
+      return wrapper;
+    }
+    function addUserMessage(original, redactions) {
+      const message = makeMessage("user", "你");
+      message.appendChild(el("div", "ac-message-bubble", original));
+      const count = Object.values(redactions).reduce((sum, value) => sum + value, 0);
+      if (count > 0) {
+        const names = [];
+        if (redactions.email) names.push("邮箱");
+        if (redactions.phone) names.push("电话");
+        if (redactions.address) names.push("地址");
+        message.appendChild(el("div", "ac-redaction-note", `发送前已遮蔽${names.join("、")}（${count} 处）`));
+      }
+      scrollToLatest();
+    }
+    function addWaiting() {
+      const message = makeMessage("assistant", "Cue 对话助手");
+      const waiting = el("div", "ac-message-bubble ac-waiting");
+      waiting.append(el("span", "ac-spinner"), el("span", "", "正在请求对话服务…未切换数据模式"));
+      message.appendChild(waiting);
+      scrollToLatest();
+      return message;
+    }
+    function addError(messageText, kind, help) {
+      const message = makeMessage("assistant", "服务状态");
+      const box = el("div", "ac-error");
+      box.setAttribute("role", "alert");
+      box.append(el("span", "ac-error-title", kind), doc.createTextNode(formatDisplayValue(messageText)));
+      if (help) box.appendChild(el("span", "ac-error-help", help));
+      message.appendChild(box);
+      scrollToLatest();
+    }
+    function errorMessage(code, message, responseStatus, error) {
+      const lower = `${code || ""} ${message || ""}`.toLowerCase();
+      if (/missing.*(api.?key|key|credential)|(?:api.?key|key|credential).*(?:missing|not.?set|unset|not.?configured|invalid)|not_configured|not configured|未配置.*密钥|密钥.*未配置/.test(lower) || responseStatus === 401) {
+        return { title: "DeepSeek 密钥不可用", body: "服务端 DeepSeek API 密钥缺失或无效，当前无法生成回答。", help: "请由服务维护者检查服务端 DEEPSEEK_API_KEY 后重试；密钥不应填写在浏览器或对话中。" };
+      }
+      if (/prompt.?injection|unsafe.?input|illegal_tool_call|tool_rejected/.test(lower)) {
+        return { title: "安全规则已拦截", body: message ? formatDisplayValue(message) : "本轮未执行不可信输入中的操作指令。", help: "请重新描述希望分析的业务问题；外部内容和工具结果只作为数据处理。" };
+      }
+      if (/timeout|timed out|deadline|超时/.test(lower) || (error && error.name === "AbortError")) {
+        return { title: "对话请求超时", body: "DeepSeek 未在限定时间内返回结果。", help: "请稍后重试；当前数据模式保持不变。" };
+      }
+      const offline = (global.navigator && global.navigator.onLine === false) || (error && error.name === "TypeError");
+      if (/offline|network|connection|断网|网络/.test(lower) || offline) {
+        return { title: "对话服务当前不可达", body: "网络连接中断或对话服务不可访问。", help: "恢复连接后重试。不会自动切换到本地模拟；如需模拟演示，请手动选择“本地模拟”。" };
+      }
+      if (responseStatus === 404) {
+        return { title: "对话接口尚未接入", body: "当前版本未找到对话处理接口。", help: "预期接口：POST /api/chat；请在集成阶段接通后重试。" };
+      }
+      const fallback = responseStatus ? `对话服务返回 HTTP ${responseStatus}。` : "对话服务暂时不可用。";
+      return { title: "对话请求失败", body: message ? formatDisplayValue(message) : fallback, help: "请检查服务状态后重试；不会自动切换数据模式。" };
+    }
+    function appendStatusTags(parent, values) {
+      const tags = el("div", "ac-tags");
+      values.filter(Boolean).forEach((item) => tags.appendChild(makeTag(item.text, item.variant)));
+      parent.appendChild(tags);
+    }
+    function renderSources(parent, sources) {
+      const list = Array.isArray(sources) ? sources : (sources ? [sources] : []);
+      if (!list.length) return;
+      const sourceList = el("div", "ac-source-list");
+      sourceList.setAttribute("aria-label", "数据来源");
+      list.forEach((source) => {
+        let value = source;
+        if (source && typeof source === "object") {
+          value = source.name || source.source || source.title || source.url || source.path || JSON.stringify(source);
+        }
+        sourceList.appendChild(el("div", "ac-source-item", formatDisplayValue(value)));
+      });
+      parent.appendChild(sourceList);
+    }
+    function sourceUpdateLabel(sources) {
+      const list = Array.isArray(sources) ? sources : (sources ? [sources] : []);
+      return list
+        .filter((source) => source && typeof source === "object" && source.updated_at)
+        .map((source) => `${source.name || source.source || "数据源"}：${source.updated_at}`)
+        .join("；") || null;
+    }
+    function renderTool(tool, index, parent) {
+      const details = el("details", "ac-tool");
+      const summary = el("summary", "");
+      const name = tool && (tool.name || tool.tool || tool.label) ? (tool.name || tool.tool || tool.label) : `工具 ${index + 1}`;
+      const status = tool && (tool.status || tool.state) ? (tool.status || tool.state) : "completed";
+      summary.append(el("span", "ac-tool-name", formatDisplayValue(name)), el("span", "ac-tool-status", statusLabel(status)));
+      details.appendChild(summary);
+      const body = el("div", "ac-tool-content");
+      const args = tool && (tool.arguments !== undefined ? tool.arguments : (tool.input !== undefined ? tool.input : tool.params));
+      if (args !== undefined) {
+        body.appendChild(el("div", "ac-tool-status", "调用参数（仅展示）"));
+        body.appendChild(el("pre", "ac-tool-block", formatDisplayValue(args)));
+      }
+      const result = tool && (tool.result !== undefined ? tool.result : tool.output);
+      if (result !== undefined) {
+        body.appendChild(el("div", "ac-tool-status", "工具结果"));
+        body.appendChild(el("pre", "ac-tool-block", formatDisplayValue(result)));
+      }
+      if (tool && tool.message) body.appendChild(el("div", "ac-tool-block", formatDisplayValue(tool.message)));
+      if (!body.childNodes.length) body.appendChild(el("div", "ac-tool-status", "未提供调用详情"));
+      details.appendChild(body);
+      parent.appendChild(details);
+    }
+    function renderCard(card, index, parent, responseMode) {
+      const meta = (card && card.meta && typeof card.meta === "object") ? card.meta : {};
+      const sourceValue = card && card.sources !== undefined ? card.sources : (card && card.source !== undefined ? card.source : meta.source);
+      const updated = card && card.updated_at !== undefined ? card.updated_at : meta.updated_at;
+      const sourceUpdated = sourceUpdateLabel(sourceValue);
+      const completeness = card && card.completeness !== undefined ? card.completeness : meta.completeness;
+      const mode = card && card.mode ? card.mode : (meta.mode || responseMode);
+      const isMock = card && card.is_mock === true || meta.is_mock === true || mode === "mock";
+      const approval = card && card.approval_status ? card.approval_status : (card && card.approval && card.approval.status ? card.approval.status : null);
+      const status = card && card.status ? card.status : null;
+      const title = card && (card.title || card.name || card.label) ? (card.title || card.name || card.label) : `结果 ${index + 1}`;
+      const cardEl = el("section", "ac-result-card");
+      cardEl.setAttribute("aria-label", `结果卡片：${formatDisplayValue(title)}`);
+      const head = el("div", "ac-result-head");
+      const headText = el("div", "");
+      headText.appendChild(el("h4", "ac-result-title", formatDisplayValue(title)));
+      if (card && (card.summary || card.description || card.reply)) headText.appendChild(el("p", "ac-result-summary", formatDisplayValue(card.summary || card.description || card.reply)));
+      const headTags = el("div", "ac-tags");
+      if (status) headTags.appendChild(makeTag(statusLabel(status), status === "error" || status === "stop" ? "is-error" : (status === "pending_verification" ? "is-warn" : "is-ok")));
+      if (approval) headTags.appendChild(makeTag(`审批：${statusLabel(approval)}`, /pending|待/.test(String(approval)) ? "is-warn" : ""));
+      if (isMock) headTags.appendChild(makeTag("模拟数据", "is-mock"));
+      head.append(headText, headTags);
+      const body = el("div", "ac-result-body");
+      const metaTags = [];
+      if (completeness) metaTags.push({ text: `完整性：${statusLabel(completeness)}`, variant: completeness === "partial" || completeness === "missing" ? "is-warn" : "" });
+      if (mode) metaTags.push({ text: `模式：${modeLabel(mode)}`, variant: mode === "mock" ? "is-mock" : "" });
+      if (metaTags.length) appendStatusTags(body, metaTags);
+      const fields = card && card.fields;
+      if (Array.isArray(fields) && fields.length) {
+        const grid = el("div", "ac-result-fields");
+        fields.forEach((field) => {
+          const box = el("div", "ac-field");
+          const label = field && typeof field === "object" ? (field.label || field.name || field.key || "字段") : "字段";
+          const value = field && typeof field === "object" ? field.value : field;
+          box.append(el("span", "ac-field-label", formatDisplayValue(label)), el("span", "ac-field-value", formatDisplayValue(value)));
+          grid.appendChild(box);
+        });
+        body.appendChild(grid);
+      } else if (fields && typeof fields === "object") {
+        const grid = el("div", "ac-result-fields");
+        Object.entries(fields).forEach(([label, value]) => {
+          const box = el("div", "ac-field");
+          box.append(el("span", "ac-field-label", formatDisplayValue(label)), el("span", "ac-field-value", formatDisplayValue(value)));
+          grid.appendChild(box);
+        });
+        body.appendChild(grid);
+      }
+      const missing = card && (card.missing_fields || meta.missing_fields);
+      if (Array.isArray(missing) && missing.length) {
+        const note = el("div", "ac-followup");
+        note.appendChild(el("strong", "", "结果不完整：以下信息缺失"));
+        const list = el("ul", "");
+        missing.forEach((field) => list.appendChild(el("li", "", formatDisplayValue(field))));
+        note.appendChild(list);
+        body.appendChild(note);
+      }
+      const metadata = el("dl", "ac-meta-list");
+      const displayedSource = Array.isArray(sourceValue) && sourceValue.length === 0 ? null : sourceValue;
+      [["来源", displayedSource], ["数据源更新时间", sourceUpdated], ["工具调用时间", updated], ["完整性", completeness]].forEach(([label, value]) => {
+        const display = value === null || value === undefined || value === "" ? (label === "数据源更新时间" ? "数据源更新时间未提供" : (label === "来源" ? "来源未提供" : "未提供")) : formatDisplayValue(value);
+        metadata.append(el("dt", "", label), el("dd", "", display));
+      });
+      body.appendChild(metadata);
+      renderSources(body, sourceValue);
+      cardEl.append(head, body);
+      parent.appendChild(cardEl);
+    }
+    function renderFollowup(parent, payload) {
+      const question = payload.follow_up_question || payload.followup_question || payload.question || "";
+      const missing = payload.missing_fields || payload.missing_info || [];
+      const list = Array.isArray(missing) ? missing : (missing ? [missing] : []);
+      if (!question && !list.length) return;
+      const box = el("div", "ac-followup");
+      box.appendChild(el("strong", "", "需要补充信息"));
+      if (question) box.appendChild(el("div", "", formatDisplayValue(question)));
+      if (list.length) {
+        const ul = el("ul", "");
+        list.forEach((item) => {
+          const label = item && typeof item === "object" ? (item.label || item.name || item.field || JSON.stringify(item)) : item;
+          ul.appendChild(el("li", "", formatDisplayValue(label)));
+        });
+        box.appendChild(ul);
+      }
+      parent.appendChild(box);
+      input.setAttribute("placeholder", question ? formatDisplayValue(question) : "请补充缺少的信息…");
+    }
+    function renderResponse(payload) {
+      const message = makeMessage("assistant", "Cue 对话助手");
+      const reply = payload.reply || payload.answer || payload.follow_up_question || payload.message;
+      message.appendChild(el("div", "ac-message-bubble", reply ? formatDisplayValue(reply) : "服务已返回，但没有提供文字回复。"));
+      const status = payload.status;
+      const responseMode = (payload.meta && payload.meta.mode) || payload.mode || modeSelect.value;
+      const responseTags = [];
+      if (status && status !== "ok") {
+        responseTags.push({ text: `处理状态：${statusLabel(status)}`, variant: status === "error" || status === "stop" ? "is-error" : "is-warn" });
+      }
+      if (payload.approval_status) {
+        const pendingApproval = /pending|not_submitted|not_requested/i.test(String(payload.approval_status));
+        responseTags.push({ text: `审批状态：${statusLabel(payload.approval_status)}`, variant: pendingApproval ? "is-warn" : "is-ok" });
+      }
+      if (payload.is_mock === true || responseMode === "mock") responseTags.push({ text: "模拟数据", variant: "is-mock" });
+      if (responseTags.length) {
+        const statusWrap = el("div", "ac-results");
+        appendStatusTags(statusWrap, responseTags);
+        message.appendChild(statusWrap);
+      }
+      const tools = payload.tools || payload.tool_calls || payload.calls || [];
+      if (Array.isArray(tools) && tools.length) {
+        const toolSection = el("section", "ac-tools");
+        toolSection.setAttribute("aria-label", "工具调用过程");
+        toolSection.appendChild(el("div", "ac-message-label", `工具调用过程 · ${tools.length} 项`));
+        tools.forEach((tool, index) => renderTool(tool || {}, index, toolSection));
+        message.appendChild(toolSection);
+      }
+      const cards = payload.result_cards || payload.cards || payload.results || [];
+      if (Array.isArray(cards) && cards.length) {
+        const results = el("section", "ac-results");
+        results.setAttribute("aria-label", "结果卡片");
+        results.appendChild(el("div", "ac-message-label", "结果卡片"));
+        cards.forEach((card, index) => renderCard(card || {}, index, results, responseMode));
+        message.appendChild(results);
+      }
+      renderSources(message, payload.sources || (payload.meta && payload.meta.sources));
+      if (payload.updated_at) {
+        const responseTime = el("dl", "ac-meta-list");
+        responseTime.append(el("dt", "", "对话响应时间"), el("dd", "", formatDisplayValue(payload.updated_at)));
+        message.appendChild(responseTime);
+      }
+      renderFollowup(message, payload);
+      input.setAttribute("placeholder", payload.follow_up_question ? formatDisplayValue(payload.follow_up_question) : "输入后续问题或补充信息…");
+      conversationStateText.textContent = status === "pending_verification" ? "待核实" : (status === "pending_approval" ? "待审批" : "已返回结果");
+      scrollToLatest();
+    }
+    function isErrorPayload(payload) {
+      return payload && (payload.status === "error" || payload.error || payload.ok === false);
+    }
+    async function submit(event) {
+      event.preventDefault();
+      if (busy || destroyed) return;
+      const original = input.value.trim();
+      if (!original) {
+        input.focus();
+        return;
+      }
+      const redacted = redactSensitiveText(original);
+      addUserMessage(original, redacted.categories);
+      input.value = "";
+      input.setAttribute("placeholder", "输入问题；按 Enter 发送，Shift + Enter 换行");
+      const waiting = addWaiting();
+      setBusy(true);
+      if (typeof fetcher !== "function") {
+        waiting.remove();
+        setBusy(false);
+        addError("当前环境没有可用的浏览器请求能力。", "对话服务不可用", "请在支持 Fetch API 的新版 Web 中打开工作台。");
+        return;
+      }
+      const Controller = global.AbortController;
+      activeController = Controller ? new Controller() : null;
+      let timedOut = false;
+      const timer = global.setTimeout(() => {
+        timedOut = true;
+        if (activeController) activeController.abort();
+      }, timeoutMs);
+      try {
+        const request = {
+          message: redacted.text,
+          conversation_id: conversationId,
+          mode: modeSelect.value,
+        };
+        const response = await fetcher(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify(request),
+          signal: activeController ? activeController.signal : undefined,
+        });
+        let payload;
+        try {
+          payload = await response.json();
+        } catch (_) {
+          payload = null;
+        }
+        waiting.remove();
+        if (!payload || typeof payload !== "object") {
+          const info = errorMessage("invalid_response", "对话服务返回了无法读取的响应。", response.status);
+          addError(info.body, info.title, info.help);
+        } else if (!response.ok || isErrorPayload(payload)) {
+          const code = payload.error || payload.code || payload.reason_code || "";
+          const info = errorMessage(code, payload.message || payload.detail || "", response.status);
+          addError(info.body, info.title, info.help);
+        } else {
+          if (payload.conversation_id) conversationId = String(payload.conversation_id);
+          renderResponse(payload);
+        }
+      } catch (error) {
+        waiting.remove();
+        const info = timedOut
+          ? errorMessage("timeout", "", 0, { name: "AbortError" })
+          : errorMessage("network_error", "", 0, error);
+        addError(info.body, info.title, info.help);
+      } finally {
+        global.clearTimeout(timer);
+        activeController = null;
+        setBusy(false);
+      }
+    }
+    function resetConversation() {
+      if (busy) return;
+      conversationId = null;
+      messages.replaceChildren(welcome);
+      input.value = "";
+      input.setAttribute("placeholder", "输入问题；按 Enter 发送，Shift + Enter 换行");
+      conversationStateText.textContent = "等待提问";
+      input.focus();
+    }
+    function onEnter(event) {
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        form.requestSubmit();
+      }
+    }
+    const onOnline = () => updateNetwork();
+    const onOffline = () => updateNetwork();
+    form.addEventListener("submit", submit);
+    input.addEventListener("keydown", onEnter);
+    modeSelect.addEventListener("change", updateMode);
+    resetButton.addEventListener("click", resetConversation);
+    if (global.addEventListener) {
+      global.addEventListener("online", onOnline);
+      global.addEventListener("offline", onOffline);
+    }
+    updateMode();
+    updateNetwork();
+
+    return {
+      element: app,
+      reset: resetConversation,
+      destroy() {
+        destroyed = true;
+        if (activeController) activeController.abort();
+        form.removeEventListener("submit", submit);
+        input.removeEventListener("keydown", onEnter);
+        modeSelect.removeEventListener("change", updateMode);
+        resetButton.removeEventListener("click", resetConversation);
+        if (global.removeEventListener) {
+          global.removeEventListener("online", onOnline);
+          global.removeEventListener("offline", onOffline);
+        }
+        app.remove();
+      },
+    };
+  }
+
+  const api = { mount, redactSensitiveText, formatDisplayValue, modeLabel };
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = api;
+  } else {
+    global.AgentChat = api;
+    const autoMount = () => {
+      const root = global.document && global.document.getElementById("agent-chat");
+      if (root && root.getAttribute("data-agent-chat-mounted") !== "true") {
+        root.setAttribute("data-agent-chat-mounted", "true");
+        global.AgentChat.mount(root);
+      }
+    };
+    if (global.document) {
+      if (global.document.readyState === "loading") global.document.addEventListener("DOMContentLoaded", autoMount, { once: true });
+      else autoMount();
+    }
+  }
+})(typeof window !== "undefined" ? window : globalThis);
