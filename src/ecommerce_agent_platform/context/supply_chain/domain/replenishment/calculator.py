@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
@@ -18,12 +19,18 @@ from typing import Any
 
 from ecommerce_agent_platform.context.supply_chain.domain.replenishment.models import (
     CalculationStatus,
+    DailySalesValidationError,
     InTransitEvaluationItem,
     InTransitShipment,
     ReplenishmentCalculation,
     SkuReplenishmentSnapshot,
     StopReason,
     format_exact_quantity,
+)
+from ecommerce_agent_platform.context.supply_chain.domain.replenishment.sales_window_selection import (
+    SalesWindowFailureReason,
+    SalesWindowSelectionStatus,
+    select_longest_sales_window,
 )
 from ecommerce_agent_platform.share.money import CURRENCY_CNY, format_cny, to_decimal
 
@@ -96,6 +103,16 @@ def _build_stopped_result(
     suggested_cartons: int | None = None,
     suggested_qty: int | None = None,
     cargo_value_cny: Decimal | None = None,
+    sales_window_start_date: date | None = None,
+    sales_window_end_date: date | None = None,
+    sales_window_days: int | None = None,
+    sales_valid_days: int | None = None,
+    sales_valid_net_sales: int | None = None,
+    sales_excluded_days: int | None = None,
+    sales_is_new_product_fallback: bool = False,
+    sales_window_failure_reason: str | None = None,
+    sales_cleaning_items: tuple[Any, ...] = (),
+    sales_window_evaluations: tuple[Any, ...] = (),
 ) -> ReplenishmentCalculation:
     """构造带完整上下文与中文说明的停止结果。"""
     return ReplenishmentCalculation(
@@ -109,7 +126,9 @@ def _build_stopped_result(
         stop_message=stop_message,
         target_arrival_date=target_arrival_date,
         net_sales_30d=snapshot.sales.net_sales_30d,
-        window_days=snapshot.sales.window_days,
+        window_days=(
+            sales_window_days if sales_window_days is not None else snapshot.sales.window_days
+        ),
         lead_time_days=snapshot.rule.lead_time_days,
         safety_days=snapshot.rule.safety_days,
         daily_avg_sales=daily_avg_sales,
@@ -130,6 +149,17 @@ def _build_stopped_result(
         cargo_value_cny=cargo_value_cny,
         currency=snapshot.rule.currency,
         calculation_steps=tuple(steps),
+        listed_on=snapshot.sales.listed_on,
+        sales_window_start_date=sales_window_start_date,
+        sales_window_end_date=sales_window_end_date,
+        sales_window_days=sales_window_days,
+        sales_valid_days=sales_valid_days,
+        sales_valid_net_sales=sales_valid_net_sales,
+        sales_excluded_days=sales_excluded_days,
+        sales_is_new_product_fallback=sales_is_new_product_fallback,
+        sales_window_failure_reason=sales_window_failure_reason,
+        sales_cleaning_items=sales_cleaning_items,
+        sales_window_evaluations=sales_window_evaluations,
     )
 
 
@@ -528,8 +558,8 @@ def calculate_replenishment(snapshot: SkuReplenishmentSnapshot) -> Replenishment
             steps=steps,
         )
 
-    # ===== 阶段一：计算前校验（FR-020）=====
-    if snapshot.as_of is None:
+    # ===== 阶段一：计算前校验（FR-020 / 01-R12c-4 自然销量窗口）=====
+    if snapshot.as_of is None or not isinstance(snapshot.as_of, date) or isinstance(snapshot.as_of, datetime):
         msg = "缺少关键观察日（as_of），无法推算目标到仓日，待核实，不冒猜，已停止试算。"
         steps.append(f"【前置校验拦截】{msg}")
         return _build_stopped_result(
@@ -539,37 +569,23 @@ def calculate_replenishment(snapshot: SkuReplenishmentSnapshot) -> Replenishment
             steps=steps,
         )
 
-    if sales.net_sales_30d is None:
-        msg = "近 30 天净销量数据缺失（与真实零销量不同），禁止编造或按 0 补齐，按 FR-020 停止试算。"
+    # 以逐日销量记录（daily_sales）和上市日（listed_on）为唯一销量依据，绝不使用旧 30 天汇总兜底
+    if sales.daily_sales is None:
+        msg = "未提供逐日销量数据（与真实零销量不同），禁止编造、补零或使用旧汇总兜底，按 FR-020 停止试算。"
         steps.append(f"【前置校验拦截】{msg}")
         return _build_stopped_result(
             snapshot,
             stop_reason=StopReason.MISSING_SALES,
             stop_message=msg,
             steps=steps,
+            sales_window_failure_reason=SalesWindowFailureReason.MISSING_SALES_DATA.value,
         )
 
-    if isinstance(sales.net_sales_30d, bool) or not isinstance(sales.net_sales_30d, int):
-        msg = (
-            f"近 30 天净销量必须为整件（非负整数），禁止小数截断、四舍五入或补零"
-            f"（当前输入：{sales.net_sales_30d!r}），按 FR-020 停止试算。"
-        )
-        steps.append(f"【前置校验拦截】{msg}")
-        return _build_stopped_result(
-            snapshot,
-            stop_reason=StopReason.INVALID_SALES,
-            stop_message=msg,
-            steps=steps,
-        )
-
-    if (
-        isinstance(sales.window_days, bool)
-        or not isinstance(sales.window_days, int)
-        or sales.window_days != DEMO_SALES_WINDOW_DAYS
+    if isinstance(sales.daily_sales, (str, bytes, bytearray)) or not isinstance(
+        sales.daily_sales, Sequence
     ):
         msg = (
-            f"本次试算要求 {DEMO_SALES_WINDOW_DAYS} 天销量窗口（整数 {DEMO_SALES_WINDOW_DAYS}），"
-            f"当前输入窗口为 {sales.window_days!r}，禁止小数截断或静默改为 {DEMO_SALES_WINDOW_DAYS} 天，"
+            f"逐日销量数据容器类型非法（期望 DailySalesRecord 序列，实际为 {type(sales.daily_sales).__name__}），"
             "按 FR-020 停止试算。"
         )
         steps.append(f"【前置校验拦截】{msg}")
@@ -580,11 +596,25 @@ def calculate_replenishment(snapshot: SkuReplenishmentSnapshot) -> Replenishment
             steps=steps,
         )
 
-    if sales.net_sales_30d < 0:
-        msg = (
-            f"销量输入非法（统计窗口 {sales.window_days} 天，净销量 {sales.net_sales_30d} 件），"
-            "已停止试算。"
+    if len(sales.daily_sales) == 0:
+        msg = "逐日销量记录为空集合（与真实零销量不同），无法选择合格自然窗口，禁止补零或使用旧汇总兜底，按 FR-020 停止试算。"
+        steps.append(f"【前置校验拦截】{msg}")
+        return _build_stopped_result(
+            snapshot,
+            stop_reason=StopReason.MISSING_SALES,
+            stop_message=msg,
+            steps=steps,
+            sales_window_failure_reason=SalesWindowFailureReason.MISSING_SALES_DATA.value,
         )
+
+    try:
+        window_result = select_longest_sales_window(
+            sales.daily_sales,
+            as_of=snapshot.as_of,
+            listed_on=sales.listed_on,
+        )
+    except DailySalesValidationError as exc:
+        msg = f"逐日销量数据非法（{exc.code}）：{exc}，按 FR-020 停止试算。"
         steps.append(f"【前置校验拦截】{msg}")
         return _build_stopped_result(
             snapshot,
@@ -592,6 +622,50 @@ def calculate_replenishment(snapshot: SkuReplenishmentSnapshot) -> Replenishment
             stop_message=msg,
             steps=steps,
         )
+
+    if window_result.status != SalesWindowSelectionStatus.OK:
+        failure = window_result.failure_reason
+        if failure in (
+            SalesWindowFailureReason.MISSING_AS_OF,
+            SalesWindowFailureReason.MISSING_LISTED_ON,
+        ):
+            mapped_stop = StopReason.MISSING_KEY_DATE
+        elif failure == SalesWindowFailureReason.LISTED_AFTER_AS_OF:
+            mapped_stop = StopReason.INVALID_SALES
+        else:
+            mapped_stop = StopReason.MISSING_SALES
+
+        detail_parts = [ev.reason_text for ev in window_result.candidate_evaluations]
+        base_msg = window_result.failure_message or "未选出合格自然销量窗口，已停止试算。"
+        msg = (
+            f"{base_msg}（候选核验：{'；'.join(detail_parts)}）"
+            if detail_parts
+            else base_msg
+        )
+        steps.append(f"【前置校验拦截】{msg}")
+        return _build_stopped_result(
+            snapshot,
+            stop_reason=mapped_stop,
+            stop_message=msg,
+            steps=steps,
+            sales_window_failure_reason=failure.value if failure is not None else None,
+            sales_window_evaluations=window_result.candidate_evaluations,
+        )
+
+    assert window_result.daily_avg_sales is not None
+    assert window_result.selected_window_days is not None
+    assert window_result.valid_days is not None
+    assert window_result.valid_net_sales is not None
+    assert window_result.cleaning_result is not None
+    selected_window_days = window_result.selected_window_days
+    selected_valid_days = window_result.valid_days
+    selected_valid_net = window_result.valid_net_sales
+    selected_excluded_days = window_result.cleaning_result.excluded_days
+    selected_start = window_result.start_date
+    selected_end = window_result.end_date
+    selected_cleaning_items = window_result.cleaning_result.items
+    selected_evaluations = window_result.candidate_evaluations
+    selected_is_fallback = window_result.is_new_product_fallback
 
     if (
         _is_finite_negative_number(inv.on_hand_available)
@@ -692,15 +766,22 @@ def calculate_replenishment(snapshot: SkuReplenishmentSnapshot) -> Replenishment
         f"= {target_arrival_date.isoformat()}。"
     )
 
-    daily_avg_sales = Fraction(sales.net_sales_30d, sales.window_days)
-    if sales.net_sales_30d == 0:
+    daily_avg_sales = window_result.daily_avg_sales
+    rejected_notes = [ev.reason_text for ev in selected_evaluations if not ev.qualified]
+    fallback_note = "（新品上市不足 7 天兜底区间）" if selected_is_fallback else ""
+    reject_suffix = f"；候选回退说明：{'；'.join(rejected_notes)}" if rejected_notes else ""
+    if selected_valid_net == 0:
         steps.append(
-            f"2. 日均销量 = 近 {sales.window_days} 天净销量（0 件，确认零销量而非缺失）÷ {sales.window_days} = 0 件/天。"
+            f"2. 日均销量 = 窗口 {selected_start.isoformat()} 至 {selected_end.isoformat()}"
+            f"（自然 {selected_window_days} 天{fallback_note}，有效 {selected_valid_days} 天，剔除 {selected_excluded_days} 天）"
+            f"有效净销量（0 件，确认零销量而非缺失）÷ {selected_valid_days} = 0 件/天{reject_suffix}。"
         )
     else:
         steps.append(
-            f"2. 日均销量 = 近 {sales.window_days} 天净销量（{sales.net_sales_30d} 件）÷ {sales.window_days} "
-            f"= {format_exact_quantity(daily_avg_sales)} 件/天（保留精确值，中间不提前取整）。"
+            f"2. 日均销量 = 窗口 {selected_start.isoformat()} 至 {selected_end.isoformat()}"
+            f"（自然 {selected_window_days} 天{fallback_note}，有效 {selected_valid_days} 天，剔除 {selected_excluded_days} 天）"
+            f"有效净销量（{selected_valid_net} 件）÷ {selected_valid_days} "
+            f"= {format_exact_quantity(daily_avg_sales)} 件/天（保留 Fraction 精确值，中间不提前取整）{reject_suffix}。"
         )
 
     coverage_days = rule.lead_time_days + rule.safety_days
@@ -728,6 +809,15 @@ def calculate_replenishment(snapshot: SkuReplenishmentSnapshot) -> Replenishment
             target_inventory=target_inventory,
             effective_in_transit=None,
             in_transit_evaluations=in_transit_evaluations,
+            sales_window_start_date=selected_start,
+            sales_window_end_date=selected_end,
+            sales_window_days=selected_window_days,
+            sales_valid_days=selected_valid_days,
+            sales_valid_net_sales=selected_valid_net,
+            sales_excluded_days=selected_excluded_days,
+            sales_is_new_product_fallback=selected_is_fallback,
+            sales_cleaning_items=selected_cleaning_items,
+            sales_window_evaluations=selected_evaluations,
         )
 
     if not in_transit_evaluations:
@@ -780,7 +870,7 @@ def calculate_replenishment(snapshot: SkuReplenishmentSnapshot) -> Replenishment
             stop_message=None,
             target_arrival_date=target_arrival_date,
             net_sales_30d=sales.net_sales_30d,
-            window_days=sales.window_days,
+            window_days=selected_window_days,
             lead_time_days=rule.lead_time_days,
             safety_days=rule.safety_days,
             daily_avg_sales=daily_avg_sales,
@@ -801,6 +891,16 @@ def calculate_replenishment(snapshot: SkuReplenishmentSnapshot) -> Replenishment
             cargo_value_cny=cargo_value_cny,
             currency=CURRENCY_CNY,
             calculation_steps=tuple(steps),
+            listed_on=sales.listed_on,
+            sales_window_start_date=selected_start,
+            sales_window_end_date=selected_end,
+            sales_window_days=selected_window_days,
+            sales_valid_days=selected_valid_days,
+            sales_valid_net_sales=selected_valid_net,
+            sales_excluded_days=selected_excluded_days,
+            sales_is_new_product_fallback=selected_is_fallback,
+            sales_cleaning_items=selected_cleaning_items,
+            sales_window_evaluations=selected_evaluations,
         )
 
     order_base = max(net_gap, Fraction(rule.moq))
@@ -839,6 +939,15 @@ def calculate_replenishment(snapshot: SkuReplenishmentSnapshot) -> Replenishment
             suggested_cartons=suggested_cartons,
             suggested_qty=suggested_qty,
             cargo_value_cny=cargo_value_cny,
+            sales_window_start_date=selected_start,
+            sales_window_end_date=selected_end,
+            sales_window_days=selected_window_days,
+            sales_valid_days=selected_valid_days,
+            sales_valid_net_sales=selected_valid_net,
+            sales_excluded_days=selected_excluded_days,
+            sales_is_new_product_fallback=selected_is_fallback,
+            sales_cleaning_items=selected_cleaning_items,
+            sales_window_evaluations=selected_evaluations,
         )
 
     steps.append(
@@ -855,7 +964,7 @@ def calculate_replenishment(snapshot: SkuReplenishmentSnapshot) -> Replenishment
         stop_message=None,
         target_arrival_date=target_arrival_date,
         net_sales_30d=sales.net_sales_30d,
-        window_days=sales.window_days,
+        window_days=selected_window_days,
         lead_time_days=rule.lead_time_days,
         safety_days=rule.safety_days,
         daily_avg_sales=daily_avg_sales,
@@ -876,4 +985,14 @@ def calculate_replenishment(snapshot: SkuReplenishmentSnapshot) -> Replenishment
         cargo_value_cny=cargo_value_cny,
         currency=CURRENCY_CNY,
         calculation_steps=tuple(steps),
+        listed_on=sales.listed_on,
+        sales_window_start_date=selected_start,
+        sales_window_end_date=selected_end,
+        sales_window_days=selected_window_days,
+        sales_valid_days=selected_valid_days,
+        sales_valid_net_sales=selected_valid_net,
+        sales_excluded_days=selected_excluded_days,
+        sales_is_new_product_fallback=selected_is_fallback,
+        sales_cleaning_items=selected_cleaning_items,
+        sales_window_evaluations=selected_evaluations,
     )

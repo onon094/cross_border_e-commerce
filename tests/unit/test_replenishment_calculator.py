@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -23,6 +23,7 @@ from ecommerce_agent_platform.context.supply_chain.domain.replenishment.calculat
 )
 from ecommerce_agent_platform.context.supply_chain.domain.replenishment.models import (
     CalculationStatus,
+    DailySalesRecord,
     InTransitShipment,
     InventorySnapshot,
     ReplenishmentRule,
@@ -48,6 +49,27 @@ def _load_golden_cases() -> list[dict]:
     return payload["cases"]
 
 
+def _distribute_daily_sales(
+    end_date: date,
+    total_qty: int,
+    days: int = 30,
+) -> tuple[date, tuple[DailySalesRecord, ...]]:
+    """测试夹具专用：构造总和精确等于 total_qty 的连续自然日销量序列（不代表生产代码反推）。"""
+    start_date = end_date - timedelta(days=days - 1)
+    base, rem = divmod(total_qty, days)
+    records = tuple(
+        DailySalesRecord(
+            date=start_date + timedelta(days=i),
+            ordered_qty=base + (1 if i < rem else 0),
+            cancelled_qty=0,
+            is_campaign_peak=False,
+            is_stockout=False,
+        )
+        for i in range(days)
+    )
+    return start_date, records
+
+
 def _make_base_snapshot(
     *,
     sku_key: str = "SKU-TEST-01",
@@ -66,6 +88,13 @@ def _make_base_snapshot(
     unit_cost_cny: Decimal = Decimal("20.00"),
     budget_cny: Decimal = Decimal("10000.00"),
 ) -> SkuReplenishmentSnapshot:
+    if net_sales_30d is None:
+        listed_on = None
+        daily_sales = None
+    elif as_of is not None:
+        listed_on, daily_sales = _distribute_daily_sales(as_of, net_sales_30d, 30)
+    else:
+        listed_on, daily_sales = _distribute_daily_sales(date(2026, 9, 16), net_sales_30d, 30)
     return SkuReplenishmentSnapshot(
         snapshot_id="test_case",
         sku_key=sku_key,
@@ -73,7 +102,13 @@ def _make_base_snapshot(
         store_id="store-A",
         warehouse_id="US-FBA-01",
         as_of=as_of,
-        sales=SalesSnapshot(sku_key=sku_key, net_sales_30d=net_sales_30d, window_days=30),
+        sales=SalesSnapshot(
+            sku_key=sku_key,
+            net_sales_30d=net_sales_30d,
+            window_days=30,
+            listed_on=listed_on,
+            daily_sales=daily_sales,
+        ),
         inventory=InventorySnapshot(
             sku_key=sku_key,
             store_id="store-A",
@@ -95,11 +130,33 @@ def _make_base_snapshot(
     )
 
 
+_EXPLICIT_GOLDEN_DAILY_SALES: dict[str, tuple[date, int]] = {
+    "white_tshirt_m_golden": (date(2026, 9, 16), 10),
+    "red_tshirt_s_golden": (date(2026, 3, 31), 4),
+}
+
+
 @pytest.mark.parametrize("case", _load_golden_cases(), ids=lambda c: c["case_name"])
 def test_golden_cases_from_fixture(case: dict) -> None:
-    """金样数据完全按公式计算，且修改商品名不影响数值结果（禁止硬编码答案）。"""
-    snapshot = parse_snapshot_dict(case["snapshot"])
+    """历史金样保持原文件不变：无逐日数据时停止 missing_sales；显式提供独立模拟 30 天逐日数据后按公式精确复算预期。"""
+    legacy_snapshot = parse_snapshot_dict(case["snapshot"])
     expected = case["expected"]
+
+    # 历史金样不含逐日数据 -> 01-R12c-4 起禁止从旧汇总反推兜底
+    legacy_res = calculate_replenishment(legacy_snapshot)
+    assert legacy_res.status == CalculationStatus.STOP
+    assert legacy_res.stop_reason == StopReason.MISSING_SALES
+
+    end_date, daily_qty = _EXPLICIT_GOLDEN_DAILY_SALES[case["case_name"]]
+    listed_on = end_date - timedelta(days=29)
+    daily_records = tuple(
+        DailySalesRecord(listed_on + timedelta(days=i), daily_qty, 0, False, False)
+        for i in range(30)
+    )
+    snapshot = replace(
+        legacy_snapshot,
+        sales=replace(legacy_snapshot.sales, listed_on=listed_on, daily_sales=daily_records),
+    )
 
     result = calculate_replenishment(snapshot)
     assert result.status == CalculationStatus(expected["status"])
@@ -524,37 +581,55 @@ def test_budget_exceeded_stops_without_auto_reducing() -> None:
 
 
 @pytest.mark.parametrize(
-    "bad_window_days",
+    "legacy_window_days",
     [15, 30.9, 0, -5, True, "30d"],
     ids=[
-        "domain_window_15",
-        "domain_window_30.9",
-        "domain_window_0",
-        "domain_window_neg_-5",
-        "domain_window_bool_true",
-        "domain_window_text_30d",
+        "legacy_window_15",
+        "legacy_window_30.9",
+        "legacy_window_0",
+        "legacy_window_neg_-5",
+        "legacy_window_bool_true",
+        "legacy_window_text_30d",
     ],
 )
-def test_domain_direct_non_30_day_window_stops(bad_window_days) -> None:
-    """领域层直接接收非 30 天或非法类型窗口时必须受控停止，不输出数量或金额。"""
+def test_r12c4_legacy_window_days_no_longer_blocks_valid_daily_sales(
+    legacy_window_days,
+) -> None:
+    """01-R12c-4（D-2026-1226-02）：旧汇总字段 sales.window_days 不再作为固定 30 天拦截依据；逐日记录合法即按自然窗口计算。"""
     base = _make_base_snapshot(net_sales_30d=300, budget_cny=Decimal("20000.00"))
     mutated = replace(
         base,
-        sales=SalesSnapshot(
-            sku_key=base.sku_key,
-            net_sales_30d=300,
-            window_days=bad_window_days,
-        ),
+        sales=replace(base.sales, window_days=legacy_window_days),
     )
 
     result = calculate_replenishment(mutated)
-    assert result.status == CalculationStatus.STOP
-    assert result.stop_reason == StopReason.INVALID_SALES
-    assert result.stop_message is not None
-    assert "30 天" in result.stop_message
-    assert result.suggested_cartons is None
-    assert result.suggested_qty is None
-    assert result.cargo_value_cny is None
+    assert result.status == CalculationStatus.OK
+    assert result.sales_window_days == 30
+    assert result.daily_avg_sales == Fraction(10, 1)
+
+
+def test_r12c4_domain_direct_missing_or_invalid_daily_sales_stops() -> None:
+    """01-R12c-4：直接传入空/非法逐日数据、缺上市日或上市晚于观察日均受控停止，不输出数量与金额。"""
+    base = _make_base_snapshot(net_sales_30d=300, budget_cny=Decimal("20000.00"))
+    assert base.as_of is not None
+
+    for bad_sales, expected_stop in (
+        (replace(base.sales, daily_sales=None), StopReason.MISSING_SALES),
+        (replace(base.sales, daily_sales=()), StopReason.MISSING_SALES),
+        (replace(base.sales, daily_sales="bad"), StopReason.INVALID_SALES),  # type: ignore[arg-type]
+        (replace(base.sales, listed_on=None), StopReason.MISSING_KEY_DATE),
+        (replace(base.sales, listed_on=base.as_of + timedelta(days=1)), StopReason.INVALID_SALES),
+        (
+            replace(base.sales, daily_sales=(base.sales.daily_sales[0], base.sales.daily_sales[0])),  # type: ignore[index]
+            StopReason.INVALID_SALES,
+        ),
+    ):
+        result = calculate_replenishment(replace(base, sales=bad_sales))
+        assert result.status == CalculationStatus.STOP
+        assert result.stop_reason == expected_stop
+        assert result.suggested_cartons is None
+        assert result.suggested_qty is None
+        assert result.cargo_value_cny is None
 
 
 @pytest.mark.parametrize(

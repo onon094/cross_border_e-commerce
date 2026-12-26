@@ -15,6 +15,7 @@ import copy
 import html
 import re
 from dataclasses import dataclass, replace
+from datetime import timedelta
 from decimal import Decimal
 
 import streamlit as st
@@ -28,6 +29,8 @@ from ecommerce_agent_platform.context.supply_chain.application.replenishment.ser
 )
 from ecommerce_agent_platform.context.supply_chain.domain.replenishment.models import (
     CalculationStatus,
+    DailySalesRecord,
+    DailySalesValidationError,
     SkuReplenishmentSnapshot,
     StopReason,
 )
@@ -163,7 +166,7 @@ def _append_in_transit_demo_presets(
             )
         )
 
-    # 4) 近 30 天销量缺失：仅将白色独立副本净销量置空，保留 30 天窗口及其他业务字段
+    # 4) 近 30 天销量缺失：真正清空逐日销量与上市日（不再保留旧逐日记录），禁止补零或使用旧汇总兜底
     if _DEMO_MISSING_SALES_ID not in existing_ids:
         missing_sales_white = copy.deepcopy(white)
         result.append(
@@ -171,21 +174,47 @@ def _append_in_transit_demo_presets(
                 missing_sales_white,
                 snapshot_id=_DEMO_MISSING_SALES_ID,
                 product_name="白色 M 码 T 恤【演示：近30天销量缺失】",
-                description="演示预设 4：仅将白色样例近 30 天净销量置空（缺失），保留其他业务字段，禁止自动补零。",
-                sales=replace(copy.deepcopy(missing_sales_white.sales), net_sales_30d=None),
+                description="演示预设 4：逐日销量数据缺失（与真实零销量不同），保留其他业务字段，禁止补零或回退旧汇总。",
+                sales=replace(
+                    copy.deepcopy(missing_sales_white.sales),
+                    net_sales_30d=None,
+                    listed_on=None,
+                    daily_sales=None,
+                ),
             )
         )
 
-    # 5) 近 30 天真实零销量：仅将白色独立副本净销量置为整数 0，保留 30 天窗口及其他业务字段
+    # 5) 近 30 天真实零销量：构造截至观察日的连续 30 天正常零销量逐日记录（非缺失、非缺货）
     if _DEMO_ZERO_SALES_ID not in existing_ids:
         zero_sales_white = copy.deepcopy(white)
+        zero_end = zero_sales_white.as_of
+        if zero_end is not None:
+            zero_start = zero_end - timedelta(days=29)
+            zero_daily = tuple(
+                DailySalesRecord(
+                    date=zero_start + timedelta(days=i),
+                    ordered_qty=0,
+                    cancelled_qty=0,
+                    is_campaign_peak=False,
+                    is_stockout=False,
+                )
+                for i in range(30)
+            )
+        else:
+            zero_start = None
+            zero_daily = ()
         result.append(
             replace(
                 zero_sales_white,
                 snapshot_id=_DEMO_ZERO_SALES_ID,
                 product_name="白色 M 码 T 恤【演示：近30天真实零销量】",
-                description="演示预设 5：仅将白色样例近 30 天净销量置为整数 0（真实零销量，非缺失），保留其他业务字段。",
-                sales=replace(copy.deepcopy(zero_sales_white.sales), net_sales_30d=0),
+                description="演示预设 5：连续 30 天正常在售零销量逐日记录（真实零销量，非缺失），保留其他业务字段。",
+                sales=replace(
+                    copy.deepcopy(zero_sales_white.sales),
+                    net_sales_30d=0,
+                    listed_on=zero_start,
+                    daily_sales=zero_daily,
+                ),
             )
         )
 
@@ -366,19 +395,95 @@ def _on_auto_request_id_toggle() -> None:
         _bump_request_id_if_needed()
 
 
-def _ensure_session_state() -> tuple[
-    ReplenishmentSimulationService,
-    list[SkuReplenishmentSnapshot],
-    list[_ProductOption],
-    _ProductOption,
-    str,
-    SkuReplenishmentSnapshot,
-]:
-    """初始化当前会话独立的仓储、应用服务、商品场景选择与表单参数。"""
+_DAILY_SALES_ERROR_LABELS: dict[str, str] = {
+    "cancelled_exceeds_ordered": "取消件数大于下单件数，违反非负净销量约束",
+    "missing_field": "必填字段缺失或为空（null）",
+    "duplicate_date": "出现重复销售日期，禁止静默覆盖或去重",
+    "invalid_date": "销售日期格式非法或自然日不存在（期望 YYYY-MM-DD）",
+    "invalid_listed_on": "上市日期格式非法或自然日不存在（期望 YYYY-MM-DD）",
+    "invalid_quantity": "销量件数非合法非负整数（拒绝布尔值、小数、负数或非法文本）",
+    "invalid_flag": "布尔标记未显式使用 true/false",
+    "invalid_daily_sales_type": "每日销量数据结构类型非法",
+}
+
+_DAILY_SALES_FIELD_LABELS: dict[str, str] = {
+    "date": "销售日期 (`date`)",
+    "listed_on": "上市日期 (`listed_on`)",
+    "ordered_qty": "下单件数 (`ordered_qty`)",
+    "cancelled_qty": "取消件数 (`cancelled_qty`)",
+    "is_campaign_peak": "活动峰值标记 (`is_campaign_peak`)",
+    "is_stockout": "缺货标记 (`is_stockout`)",
+    "daily_sales": "每日销量列表 (`daily_sales`)",
+}
+
+
+def _format_daily_sales_validation_error(
+    exc: DailySalesValidationError,
+    *,
+    existing_draft_count: int,
+) -> str:
+    """将每日销量校验异常格式化为用户可读提示（不输出堆栈或原始响应载荷）。"""
+    reason_label = _DAILY_SALES_ERROR_LABELS.get(exc.code, "每日销量数据校验未通过")
+    lines = [
+        "**每日销量数据校验失败，已停止加载与试算**",
+        f"- 异常原因：{reason_label}（`{exc.code}`）",
+    ]
+    if exc.field:
+        field_label = _DAILY_SALES_FIELD_LABELS.get(exc.field, f"`{exc.field}`")
+        lines.append(f"- 异常字段：{field_label}")
+    if exc.record_date:
+        lines.append(f"- 异常日期：`{exc.record_date}`")
+    if exc.record_index is not None:
+        lines.append(f"- 记录位置：第 {exc.record_index + 1} 条（索引 `{exc.record_index}`）")
+    draft_note = (
+        f"（当前已保留 {existing_draft_count} 条模拟草稿）"
+        if existing_draft_count > 0
+        else ""
+    )
+    lines.append(
+        "- 核实提示：请核实并修正原始每日销量数据后重新运行页面"
+        "（禁止补零、跳过错误记录或回退旧汇总）；"
+        f"本次已阻止试算，未新增或覆盖任何模拟草稿，亦不展示旧试算结果{draft_note}。"
+    )
+    return "\n".join(lines)
+
+
+def _ensure_session_state() -> (
+    tuple[
+        ReplenishmentSimulationService,
+        list[SkuReplenishmentSnapshot],
+        list[_ProductOption],
+        _ProductOption,
+        str,
+        SkuReplenishmentSnapshot,
+    ]
+    | None
+):
+    """初始化当前会话独立的仓储、应用服务、商品场景选择与表单参数。
+
+    若快照 JSON 读取触发 DailySalesValidationError，则在页面边界精确提示并中止初始化，
+    不缓存失败仓储、不修改已有草稿、不展示旧试算结果；修复数据重跑即可自动恢复。
+    """
+    if "sc_snapshot_repo" not in st.session_state:
+        try:
+            st.session_state["sc_snapshot_repo"] = JsonFileReplenishmentSnapshotRepository()
+        except DailySalesValidationError as exc:
+            st.session_state["sc_last_result"] = None
+            st.session_state["sc_last_result_params_signature"] = None
+            existing_drafts = (
+                st.session_state["sc_draft_repo"].count()
+                if "sc_draft_repo" in st.session_state
+                else 0
+            )
+            st.error(
+                _format_daily_sales_validation_error(
+                    exc,
+                    existing_draft_count=existing_drafts,
+                )
+            )
+            return None
     if "sc_draft_repo" not in st.session_state:
         st.session_state["sc_draft_repo"] = InMemoryReplenishmentDraftRepository()
-    if "sc_snapshot_repo" not in st.session_state:
-        st.session_state["sc_snapshot_repo"] = JsonFileReplenishmentSnapshotRepository()
     if "sc_service" not in st.session_state:
         st.session_state["sc_service"] = ReplenishmentSimulationService(
             draft_repository=st.session_state["sc_draft_repo"],
@@ -450,8 +555,8 @@ def _format_cny_symbol(value: Decimal | None) -> str:
 
 def _next_step_guidance(stop_reason: StopReason | None) -> str:
     mapping = {
-        StopReason.MISSING_SALES: "请核对近 30 天销量数据后重试。",
-        StopReason.INVALID_SALES: "请核对销量整件口径及 30 天窗口后重试。",
+        StopReason.MISSING_SALES: "请核对逐日销量数据、上市日与合格自然窗口后重试。",
+        StopReason.INVALID_SALES: "请核对逐日销量记录类型、整件口径及上市日后重试。",
         StopReason.NEGATIVE_INVENTORY: "请核对并修正负库存记录后重试。",
         StopReason.INVALID_INVENTORY: "请核对可售库存整件口径后重试。",
         StopReason.INVALID_CARTON: "请核对正整数箱规配置后重试。",
@@ -638,8 +743,16 @@ def _render_calculation_basis(
 
     unit_cost_text = format_cny(snapshot.rule.unit_cost_cny)
     if calc is not None and calc.target_arrival_date is not None and calc.daily_avg_sales is not None:
+        win_range = (
+            f"{calc.sales_window_start_date.isoformat()} 至 {calc.sales_window_end_date.isoformat()}"
+            if calc.sales_window_start_date and calc.sales_window_end_date
+            else "—"
+        )
+        fallback_tag = "（新品不足 7 天兜底）" if calc.sales_is_new_product_fallback else ""
         meta = (
             f"目标到仓日 {calc.target_arrival_date.isoformat()}（在途按预计到达日 ≤ 目标到仓日判定，预计可售日仅作展示），"
+            f"销量窗口 {win_range}（自然 {calc.sales_window_days} 天{fallback_tag}，有效 {calc.sales_valid_days} 天，"
+            f"剔除 {calc.sales_excluded_days} 天，有效净销量 {calc.sales_valid_net_sales} 件），"
             f"日均销量 {calc.daily_avg_sales_display} 件/天。"
         )
     elif calc is not None and calc.status == CalculationStatus.STOP:
@@ -650,7 +763,7 @@ def _render_calculation_basis(
     else:
         meta = (
             f"观察日 {snapshot.as_of.isoformat() if snapshot.as_of else '缺失'}，"
-            "在途按预计到达日判定（预计可售日仅作展示），待计算目标到仓日与日均销量。"
+            "在途按预计到达日判定（预计可售日仅作展示），待按最长合格自然窗口计算目标到仓日与日均销量。"
         )
 
     if calc is not None and calc.net_gap is not None and calc.suggested_cartons is not None:
@@ -772,6 +885,9 @@ def _render_detail_tabs(
 
 def render_replenishment_tab() -> None:
     """渲染补货测试工作台（左 30% 操作区，右 70% 结果与明细区）。"""
+    session_state = _ensure_session_state()
+    if session_state is None:
+        return
     (
         service,
         _snapshots,
@@ -779,7 +895,7 @@ def render_replenishment_tab() -> None:
         current_product,
         current_scenario_key,
         current_snapshot,
-    ) = _ensure_session_state()
+    ) = session_state
 
     inject_selection_highlight_styles(
         selected_product_key=current_product.key,
@@ -950,10 +1066,29 @@ def render_replenishment_tab() -> None:
                 if current_snapshot.as_of is not None
                 else "缺失"
             )
-            if current_snapshot.sales.net_sales_30d is None:
+            if current_snapshot.sales.daily_sales is None or len(current_snapshot.sales.daily_sales) == 0:
                 sales_html = '<span class="wb-fact-missing">缺失</span>'
+            elif (
+                last_result is not None
+                and not is_stale
+                and last_result.calculation.sales_valid_net_sales is not None
+                and last_result.calculation.sales_window_days is not None
+            ):
+                calc_now = last_result.calculation
+                sales_html = (
+                    f"<strong>{calc_now.sales_valid_net_sales} 件</strong>"
+                    f"（自然 {calc_now.sales_window_days} 天 / 有效 {calc_now.sales_valid_days} 天）"
+                )
             else:
-                sales_html = f"<strong>{current_snapshot.sales.net_sales_30d} 件</strong>"
+                listed_text = (
+                    current_snapshot.sales.listed_on.isoformat()
+                    if current_snapshot.sales.listed_on is not None
+                    else "缺失"
+                )
+                sales_html = (
+                    f"<strong>{len(current_snapshot.sales.daily_sales)} 条逐日记录</strong>"
+                    f"（上市日 {html.escape(listed_text)}）"
+                )
 
             st.markdown(
                 f"""
@@ -966,7 +1101,7 @@ def render_replenishment_tab() -> None:
                     <span class="wb-fact-sep">/</span>
                     <span>仓库 <strong>{html.escape(current_snapshot.warehouse_id)}</strong></span>
                     <span class="wb-fact-sep">/</span>
-                    <span>近 30 天净销量 {sales_html}</span>
+                    <span>自然窗口销量 {sales_html}</span>
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -985,6 +1120,32 @@ def render_replenishment_tab() -> None:
                 drafts,
                 is_stale=is_stale,
             )
+
+            # 自然销量窗口选择与剔除明细折叠区
+            if last_result is not None and not is_stale:
+                calc_win = last_result.calculation
+                if calc_win.sales_window_evaluations or calc_win.sales_cleaning_items:
+                    with st.expander("查看自然销量窗口选择与逐日清洗明细", expanded=False):
+                        if calc_win.sales_window_evaluations:
+                            eval_lines = "".join(
+                                f"<li><strong>{ev.window_days} 天</strong>"
+                                f"（{'合格选中' if ev.qualified else (ev.rejection_reason.value if ev.rejection_reason else '淘汰')}）："
+                                f"{html.escape(ev.reason_text)}</li>"
+                                for ev in calc_win.sales_window_evaluations
+                            )
+                            st.markdown(f"<ul>{eval_lines}</ul>", unsafe_allow_html=True)
+                        excluded_items = [
+                            it for it in calc_win.sales_cleaning_items if not it.is_valid
+                        ]
+                        if excluded_items:
+                            excl_lines = "".join(
+                                f"<li>{it.date.isoformat()}：{html.escape(it.reason_text)}</li>"
+                                for it in excluded_items
+                            )
+                            st.markdown(
+                                f"<div><strong>已剔除自然日（{len(excluded_items)} 天）：</strong></div><ul>{excl_lines}</ul>",
+                                unsafe_allow_html=True,
+                            )
 
             # 完整计算过程与请求记录折叠区
             with st.expander("查看完整计算过程与请求记录", expanded=False):

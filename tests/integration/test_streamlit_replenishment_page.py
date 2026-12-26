@@ -926,10 +926,12 @@ def test_ui2_missing_sales_empty_session_stops_without_zero_fill_or_draft() -> N
     err_text = "\n".join(str(e.value) for e in at.error)
     assert "missing_sales" in err_text
     assert "缺失" in err_text
-    # 验证窗口仍保持 30 天且未补零
+    # 验证未补零、逐日数据缺失且失败原因明确
     last_calc = at.session_state["sc_last_result"].calculation
     assert last_calc.net_sales_30d is None
-    assert last_calc.window_days == 30
+    assert last_calc.sales_window_days is None
+    assert last_calc.sales_valid_net_sales is None
+    assert last_calc.sales_window_failure_reason == "missing_sales_data"
 
     assert _extract_ok_kpis(at) == {}
     eq_after = _extract_equation_values(at)
@@ -973,15 +975,16 @@ def test_ui2_missing_sales_preserves_existing_white_draft_and_restores_golden() 
     assert at.session_state["sc_draft_repo"].count() == 1
     assert at.session_state["sc_draft_repo"].list_all()[0] == first_draft
 
-    # 3) 切回白色正常样例：恢复 300 件净销量、240 件及 4800.00 元，旧结果标过期提示
+    # 3) 切回白色正常样例：恢复 30 条逐日记录，试算后恢复 300 件有效净销、240 件及 4800.00 元，旧结果标过期提示
     at.button(key="sc_scenario_btn_normal").click().run()
     assert not at.exception
     assert any("已过期" in str(w.value) for w in at.warning)
-    assert "300 件" in _all_text(at)
+    assert "30 条逐日记录" in _all_text(at)
 
     at.button(key="sc_run_simulation_btn").click().run()
     assert not at.exception
     assert len(at.error) == 0
+    assert "300 件" in _all_text(at)
     kpi_white = _extract_ok_kpis(at)
     assert kpi_white["整箱数量"] == "20 箱"
     assert kpi_white["建议补货"] == "240 件"
@@ -1114,7 +1117,7 @@ def test_ui3_zero_sales_empty_session_passes_with_zero_qty_and_zero_drafts() -> 
     at.button(key="sc_scenario_btn_zero_sales").click().run()
     assert not at.exception
     text_before = _all_text(at)
-    assert "近 30 天净销量" in text_before and "0 件" in text_before
+    assert "自然窗口销量" in text_before and "30 条逐日记录" in text_before
     raw_df = at.dataframe[0].value
     assert len(raw_df) == 2
     assert list(raw_df["货件号"]) == ["F01", "F02"]
@@ -1125,8 +1128,9 @@ def test_ui3_zero_sales_empty_session_passes_with_zero_qty_and_zero_drafts() -> 
     assert len(at.error) == 0
 
     last_calc = at.session_state["sc_last_result"].calculation
-    assert type(last_calc.net_sales_30d) is int and last_calc.net_sales_30d == 0
-    assert last_calc.window_days == 30
+    assert type(last_calc.sales_valid_net_sales) is int and last_calc.sales_valid_net_sales == 0
+    assert last_calc.sales_window_days == 30
+    assert last_calc.sales_valid_days == 30
     assert _extract_ok_kpis(at) == {
         "建议补货": "0 件",
         "整箱数量": "0 箱",

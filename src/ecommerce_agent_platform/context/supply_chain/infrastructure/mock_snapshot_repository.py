@@ -14,11 +14,14 @@ from pathlib import Path
 from typing import Any
 
 from ecommerce_agent_platform.context.supply_chain.domain.replenishment.models import (
+    DailySalesRecord,
+    DailySalesValidationError,
     InTransitShipment,
     InventorySnapshot,
     ReplenishmentRule,
     SalesSnapshot,
     SkuReplenishmentSnapshot,
+    validate_daily_sales_records,
 )
 from ecommerce_agent_platform.share.money import CURRENCY_CNY, to_decimal
 
@@ -66,6 +69,184 @@ def _parse_in_transit_available_date(raw: Any) -> Any:
 
 
 _EXACT_INT_STR_RE = re.compile(r"^[+-]?\d+$")
+_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DAILY_SALES_REQUIRED_FIELDS = (
+    "date",
+    "ordered_qty",
+    "cancelled_qty",
+    "is_campaign_peak",
+    "is_stockout",
+)
+
+
+def _parse_strict_calendar_date(
+    raw: Any,
+    *,
+    error_code: str,
+    field_name: str,
+    record_index: int | None = None,
+) -> date:
+    """严格解析自然日（仅接受合法 YYYY-MM-DD 字符串或非 datetime 的 date 对象）。"""
+    if isinstance(raw, date) and not isinstance(raw, datetime):
+        return raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if _STRICT_ISO_DATE_RE.match(stripped):
+            try:
+                return date.fromisoformat(stripped)
+            except ValueError:
+                pass
+    raise DailySalesValidationError(
+        error_code,
+        f"{field_name} 日期格式非法或日期不存在（期望 YYYY-MM-DD，当前为 {raw!r}）。",
+        field=field_name,
+        record_index=record_index,
+    )
+
+
+def _parse_daily_qty_in_reader(
+    raw: Any,
+    *,
+    field_name: str,
+    record_index: int,
+    record_date: str,
+) -> int:
+    """读取层专用非负整数解析：仅允许非 bool 的 int 或纯整数字符串，拒绝布尔/小数/负数。"""
+    if isinstance(raw, bool):
+        raise DailySalesValidationError(
+            "invalid_quantity",
+            f"第 {record_index} 条（{record_date}）的 {field_name} 不允许使用布尔值（当前为 {raw!r}）。",
+            field=field_name,
+            record_index=record_index,
+            record_date=record_date,
+        )
+    if isinstance(raw, int):
+        parsed = raw
+    elif isinstance(raw, str) and _EXACT_INT_STR_RE.match(raw.strip()):
+        parsed = int(raw.strip())
+    else:
+        raise DailySalesValidationError(
+            "invalid_quantity",
+            f"第 {record_index} 条（{record_date}）的 {field_name} 必须为非负整数或纯整数字符串（当前为 {raw!r}）。",
+            field=field_name,
+            record_index=record_index,
+            record_date=record_date,
+        )
+    if parsed < 0:
+        raise DailySalesValidationError(
+            "invalid_quantity",
+            f"第 {record_index} 条（{record_date}）的 {field_name} 不得为负数（当前为 {parsed}）。",
+            field=field_name,
+            record_index=record_index,
+            record_date=record_date,
+        )
+    return parsed
+
+
+def _parse_daily_bool_flag(
+    raw: Any,
+    *,
+    field_name: str,
+    record_index: int,
+    record_date: str,
+) -> bool:
+    """标记字段必须显式提供布尔值（禁止缺省默认 False 或传 0/1/字符串）。"""
+    if not isinstance(raw, bool):
+        raise DailySalesValidationError(
+            "invalid_flag",
+            f"第 {record_index} 条（{record_date}）的 {field_name} 必须显式为布尔值（当前为 {raw!r}）。",
+            field=field_name,
+            record_index=record_index,
+            record_date=record_date,
+        )
+    return raw
+
+
+def _parse_listed_on_and_daily_sales(
+    sales_raw: dict[str, Any],
+) -> tuple[date | None, tuple[DailySalesRecord, ...] | None]:
+    """解析 sales.listed_on 与 sales.daily_sales（不修改或反推旧汇总字段，缺日保留缺口）。"""
+    listed_on_raw = sales_raw.get("listed_on")
+    if listed_on_raw is None:
+        listed_on: date | None = None
+    else:
+        listed_on = _parse_strict_calendar_date(
+            listed_on_raw,
+            error_code="invalid_listed_on",
+            field_name="listed_on",
+        )
+
+    if "daily_sales" not in sales_raw or sales_raw["daily_sales"] is None:
+        return listed_on, None
+
+    daily_raw = sales_raw["daily_sales"]
+    if not isinstance(daily_raw, list):
+        raise DailySalesValidationError(
+            "invalid_daily_sales_type",
+            f"daily_sales 必须为列表或 null，实际为 {type(daily_raw).__name__}。",
+            field="daily_sales",
+        )
+
+    records: list[DailySalesRecord] = []
+    for idx, entry in enumerate(daily_raw):
+        if not isinstance(entry, dict):
+            raise DailySalesValidationError(
+                "invalid_daily_sales_type",
+                f"第 {idx} 条 daily_sales 元素必须为对象 dict，实际为 {type(entry).__name__}。",
+                field="daily_sales",
+                record_index=idx,
+            )
+        for req_field in _DAILY_SALES_REQUIRED_FIELDS:
+            if req_field not in entry or entry[req_field] is None:
+                raise DailySalesValidationError(
+                    "missing_field",
+                    f"第 {idx} 条每日销量记录缺少必填字段 {req_field}（或值为 null），禁止补零或猜值。",
+                    field=req_field,
+                    record_index=idx,
+                )
+        rec_date = _parse_strict_calendar_date(
+            entry["date"],
+            error_code="invalid_date",
+            field_name="date",
+            record_index=idx,
+        )
+        date_text = rec_date.isoformat()
+        ordered_qty = _parse_daily_qty_in_reader(
+            entry["ordered_qty"],
+            field_name="ordered_qty",
+            record_index=idx,
+            record_date=date_text,
+        )
+        cancelled_qty = _parse_daily_qty_in_reader(
+            entry["cancelled_qty"],
+            field_name="cancelled_qty",
+            record_index=idx,
+            record_date=date_text,
+        )
+        is_campaign_peak = _parse_daily_bool_flag(
+            entry["is_campaign_peak"],
+            field_name="is_campaign_peak",
+            record_index=idx,
+            record_date=date_text,
+        )
+        is_stockout = _parse_daily_bool_flag(
+            entry["is_stockout"],
+            field_name="is_stockout",
+            record_index=idx,
+            record_date=date_text,
+        )
+        records.append(
+            DailySalesRecord(
+                date=rec_date,
+                ordered_qty=ordered_qty,
+                cancelled_qty=cancelled_qty,
+                is_campaign_peak=is_campaign_peak,
+                is_stockout=is_stockout,
+            )
+        )
+
+    validate_daily_sales_records(records)
+    return listed_on, tuple(records)
 
 
 def _parse_sales_snapshot(sku_key: str, item: dict[str, Any]) -> SalesSnapshot:
@@ -118,10 +299,13 @@ def _parse_sales_snapshot(sku_key: str, item: dict[str, Any]) -> SalesSnapshot:
         else:
             window_days = window_days_raw
 
+    listed_on, daily_sales = _parse_listed_on_and_daily_sales(sales_raw)
     return SalesSnapshot(
         sku_key=sku_key,
         net_sales_30d=net_sales_30d,
         window_days=window_days,
+        listed_on=listed_on,
+        daily_sales=daily_sales,
     )
 
 

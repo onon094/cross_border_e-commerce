@@ -6,7 +6,7 @@ import copy
 import json
 import threading
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -21,6 +21,8 @@ from ecommerce_agent_platform.context.supply_chain.application.replenishment.ser
 )
 from ecommerce_agent_platform.context.supply_chain.domain.replenishment.models import (
     CalculationStatus,
+    DailySalesRecord,
+    DailySalesValidationError,
     InTransitShipment,
     StopReason,
 )
@@ -197,7 +199,13 @@ def test_white_case_budget_4800_passes_then_4799_stops_without_adding_draft() ->
 @pytest.mark.parametrize(
     ("mutator", "expected_reason"),
     [
-        (lambda s: replace(s, sales=replace(s.sales, net_sales_30d=None)), StopReason.MISSING_SALES),
+        (
+            lambda s: replace(
+                s,
+                sales=replace(s.sales, net_sales_30d=None, listed_on=None, daily_sales=None),
+            ),
+            StopReason.MISSING_SALES,
+        ),
         (
             lambda s: replace(s, inventory=replace(s.inventory, on_hand_available=-1)),
             StopReason.NEGATIVE_INVENTORY,
@@ -285,7 +293,15 @@ def test_zero_sales_and_sufficient_stock_create_no_draft() -> None:
     service = _create_service()
     base = service.get_snapshot("white_tshirt_m")
 
-    zero_sales_snap = replace(base, sales=replace(base.sales, net_sales_30d=0))
+    assert base.as_of is not None
+    zero_start = base.as_of - timedelta(days=29)
+    zero_daily = tuple(
+        DailySalesRecord(zero_start + timedelta(days=i), 0, 0, False, False) for i in range(30)
+    )
+    zero_sales_snap = replace(
+        base,
+        sales=replace(base.sales, net_sales_30d=0, listed_on=zero_start, daily_sales=zero_daily),
+    )
     res_zero = service.simulate(
         SimulateReplenishmentCommand(idempotency_key="REQ-ZERO-SALES", snapshot=zero_sales_snap)
     )
@@ -346,12 +362,23 @@ def _mutate_null_sales_block(raw: dict) -> None:
     raw["sales"] = None
 
 
-def _mutate_missing_net_sales_field(raw: dict) -> None:
-    raw["sales"].pop("net_sales_30d", None)
+def _mutate_missing_daily_sales_field(raw: dict) -> None:
+    raw["sales"].pop("daily_sales", None)
 
 
-def _mutate_null_net_sales_field(raw: dict) -> None:
-    raw["sales"]["net_sales_30d"] = None
+def _mutate_null_daily_sales_field(raw: dict) -> None:
+    raw["sales"]["daily_sales"] = None
+
+
+def _mutate_empty_daily_sales_list(raw: dict) -> None:
+    raw["sales"]["daily_sales"] = []
+
+
+def _mutate_all_stockout_daily_sales(raw: dict) -> None:
+    for row in raw["sales"]["daily_sales"]:
+        row["ordered_qty"] = 0
+        row["cancelled_qty"] = 0
+        row["is_stockout"] = True
 
 
 @pytest.mark.parametrize(
@@ -359,14 +386,18 @@ def _mutate_null_net_sales_field(raw: dict) -> None:
     [
         _mutate_missing_sales_block,
         _mutate_null_sales_block,
-        _mutate_missing_net_sales_field,
-        _mutate_null_net_sales_field,
+        _mutate_missing_daily_sales_field,
+        _mutate_null_daily_sales_field,
+        _mutate_empty_daily_sales_list,
+        _mutate_all_stockout_daily_sales,
     ],
     ids=[
         "missing_sales_block",
         "null_sales_block",
-        "missing_net_sales_field",
-        "null_net_sales_field",
+        "missing_daily_sales_field",
+        "null_daily_sales_field",
+        "empty_daily_sales_list",
+        "all_stockout_daily_sales",
     ],
 )
 def test_missing_sales_from_json_snapshot_stops_and_preserves_existing_draft(mutator) -> None:
@@ -420,9 +451,14 @@ def test_missing_sales_from_json_snapshot_stops_and_preserves_existing_draft(mut
 
 
 def test_zero_sales_from_json_snapshot_returns_zero_without_creating_draft() -> None:
-    """从 JSON 解析到应用服务：真实零销量（0）正常通过并返回建议补货 0 件，不创建草稿。"""
+    """从 JSON 解析到应用服务：连续 30 天正常零销量（0）正常通过并返回建议补货 0 件，不创建草稿。"""
     raw = _load_white_snapshot_json_copy()
     raw["sales"]["net_sales_30d"] = 0
+    for row in raw["sales"]["daily_sales"]:
+        row["ordered_qty"] = 0
+        row["cancelled_qty"] = 0
+        row["is_campaign_peak"] = False
+        row["is_stockout"] = False
 
     service = _create_service()
     parsed_snapshot = parse_snapshot_dict(raw)
@@ -454,148 +490,53 @@ def test_zero_sales_from_json_snapshot_returns_zero_without_creating_draft() -> 
 def test_non_integer_sales_from_json_snapshot_stops_without_truncation(
     non_integer_sales: float,
 ) -> None:
-    """从 JSON 解析到应用服务：非整数净销量禁止截断、四舍五入或补零，必须按非法销量停止且不建/不改草稿。"""
+    """01-R12c-4：逐日销量 ordered_qty 为非整数时，读取层直接报 DailySalesValidationError(invalid_quantity)，不截断不写草稿。"""
     raw = _load_white_snapshot_json_copy()
-    raw["sales"]["net_sales_30d"] = non_integer_sales
+    raw["sales"]["daily_sales"][0]["ordered_qty"] = non_integer_sales
 
-    parsed_snapshot = parse_snapshot_dict(raw)
-
-    # 1) 空草稿仓储：必须停止（invalid_sales），无采购建议，不创建草稿
-    empty_service = _create_service()
-    empty_res = empty_service.simulate(
-        SimulateReplenishmentCommand(
-            idempotency_key="REQ-DECIMAL-EMPTY",
-            snapshot=parsed_snapshot,
-        )
-    )
-    assert empty_res.calculation.status == CalculationStatus.STOP
-    assert empty_res.calculation.stop_reason == StopReason.INVALID_SALES
-    assert empty_res.calculation.stop_message is not None
-    assert "整件" in empty_res.calculation.stop_message
-    assert empty_res.calculation.suggested_cartons is None
-    assert empty_res.calculation.suggested_qty is None
-    assert empty_res.calculation.cargo_value_cny is None
-    assert empty_res.draft is None
-    assert empty_res.draft_created is False
-    assert empty_res.draft_count == 0
-    assert empty_service.draft_count() == 0
-
-    # 2) 已存在草稿：新请求标识与复用旧标识均不得新增或改写原草稿
-    service = _create_service()
-    existing_res = service.simulate(
-        SimulateReplenishmentCommand(
-            idempotency_key="REQ-EXISTING-WHITE",
-            snapshot_id="white_tshirt_m",
-        )
-    )
-    assert existing_res.draft is not None
-    original_draft = existing_res.draft
-    assert service.draft_count() == 1
-
-    for req_key in ("REQ-DECIMAL-NEW", "REQ-EXISTING-WHITE"):
-        stop_res = service.simulate(
-            SimulateReplenishmentCommand(
-                idempotency_key=req_key,
-                snapshot=parsed_snapshot,
-            )
-        )
-        assert stop_res.calculation.status == CalculationStatus.STOP
-        assert stop_res.calculation.stop_reason == StopReason.INVALID_SALES
-        assert stop_res.calculation.stop_message is not None
-        assert "整件" in stop_res.calculation.stop_message
-        assert stop_res.calculation.suggested_cartons is None
-        assert stop_res.calculation.suggested_qty is None
-        assert stop_res.calculation.cargo_value_cny is None
-        assert stop_res.draft is None
-        assert stop_res.draft_created is False
-        assert stop_res.draft_count == 1
-        assert service.draft_count() == 1
-        assert service.list_drafts()[0] == original_draft
-
+    with pytest.raises(DailySalesValidationError) as exc_info:
+        parse_snapshot_dict(raw)
+    assert exc_info.value.code == "invalid_quantity"
 
 
 @pytest.mark.parametrize(
-    "bad_window_days",
+    "legacy_window_days",
     [15, 30.9, 0, -7, True, False, "abc", ""],
     ids=[
-        "window_15",
-        "window_30.9",
-        "window_0",
-        "window_negative_-7",
-        "window_bool_true",
-        "window_bool_false",
-        "window_invalid_text_abc",
-        "window_empty_text",
+        "legacy_window_15",
+        "legacy_window_30.9",
+        "legacy_window_0",
+        "legacy_window_negative_-7",
+        "legacy_window_bool_true",
+        "legacy_window_bool_false",
+        "legacy_window_invalid_text_abc",
+        "legacy_window_empty_text",
     ],
 )
-def test_invalid_sales_window_from_json_snapshot_stops_and_preserves_draft(
-    bad_window_days,
+def test_r12c4_legacy_window_days_ignored_when_daily_sales_valid(
+    legacy_window_days,
 ) -> None:
-    """从 JSON 解析到应用服务：非 30 天及非法销量窗口必须受控停止，不输出数量/金额，不建/不改草稿。"""
+    """01-R12c-4：旧汇总 window_days 不再参与计算或拦截，逐日数据有效时仍精确按自然窗口返回 240 件 / 4800 元。"""
     raw = _load_white_snapshot_json_copy()
-    raw["sales"]["net_sales_30d"] = 300
-    raw["sales"]["window_days"] = bad_window_days
+    raw["sales"]["net_sales_30d"] = 99999
+    raw["sales"]["window_days"] = legacy_window_days
     raw["rule"]["budget_cny"] = "20000.00"
 
-    parsed_snapshot = parse_snapshot_dict(raw)
-
-    # 1) 空草稿仓储：受控停止，提示要求 30 天，无数量和金额，草稿数为 0
-    empty_service = _create_service()
-    empty_res = empty_service.simulate(
-        SimulateReplenishmentCommand(
-            idempotency_key="REQ-BAD-WINDOW-EMPTY",
-            snapshot=parsed_snapshot,
-        )
-    )
-    assert empty_res.calculation.status == CalculationStatus.STOP
-    assert empty_res.calculation.stop_reason == StopReason.INVALID_SALES
-    assert empty_res.calculation.stop_message is not None
-    assert "30 天" in empty_res.calculation.stop_message
-    assert empty_res.calculation.suggested_cartons is None
-    assert empty_res.calculation.suggested_qty is None
-    assert empty_res.calculation.cargo_value_cny is None
-    assert empty_res.draft is None
-    assert empty_res.draft_created is False
-    assert empty_res.draft_count == 0
-    assert empty_service.draft_count() == 0
-
-    # 2) 已存在草稿：新请求标识与复用旧标识均不得新增或改写原草稿
     service = _create_service()
-    existing_res = service.simulate(
+    res = service.simulate(
         SimulateReplenishmentCommand(
-            idempotency_key="REQ-EXISTING-WHITE",
-            snapshot_id="white_tshirt_m",
+            idempotency_key="REQ-LEGACY-WIN",
+            snapshot=parse_snapshot_dict(raw),
         )
     )
-    assert existing_res.draft is not None
-    original_draft = existing_res.draft
-    assert service.draft_count() == 1
-
-    for req_key in ("REQ-BAD-WINDOW-NEW", "REQ-EXISTING-WHITE"):
-        stop_res = service.simulate(
-            SimulateReplenishmentCommand(
-                idempotency_key=req_key,
-                snapshot=parsed_snapshot,
-            )
-        )
-        assert stop_res.calculation.status == CalculationStatus.STOP
-        assert stop_res.calculation.stop_reason == StopReason.INVALID_SALES
-        assert stop_res.calculation.stop_message is not None
-        assert "30 天" in stop_res.calculation.stop_message
-        assert stop_res.calculation.suggested_cartons is None
-        assert stop_res.calculation.suggested_qty is None
-        assert stop_res.calculation.cargo_value_cny is None
-        assert stop_res.draft is None
-        assert stop_res.draft_created is False
-        assert stop_res.draft_count == 1
-        assert service.draft_count() == 1
-        assert service.list_drafts()[0] == original_draft
-
+    assert res.calculation.status == CalculationStatus.OK
+    assert res.calculation.sales_window_days == 30
+    assert res.calculation.suggested_qty == 240
+    assert res.calculation.cargo_value_cny == Decimal("4800.00")
 
 
 def test_omitted_sales_window_defaults_to_30_and_missing_sales_keeps_missing_reason() -> None:
-    """缺省窗口沿用 30 天演示默认值；销量缺失即使附带非 30 天窗口仍按 missing_sales 停止。"""
-    # 1) 缺省 window_days：沿用默认 30 天，白色样例结果仍为 240 件 / 4800 元
+    """省略旧汇总 window_days 时逐日数据仍得 240/4800；逐日销量缺失即使带旧 window_days=15 仍按 missing_sales 停止。"""
     raw_default = _load_white_snapshot_json_copy()
     raw_default["sales"].pop("window_days", None)
     service = _create_service()
@@ -612,9 +553,9 @@ def test_omitted_sales_window_defaults_to_30_and_missing_sales_keeps_missing_rea
     assert res_default.draft_created is True
     assert service.draft_count() == 1
 
-    # 2) 销量缺失（net_sales_30d=None）且显式传 15 天窗口：仍优先按 missing_sales 停止，不新增草稿
     raw_missing = _load_white_snapshot_json_copy()
     raw_missing["sales"]["net_sales_30d"] = None
+    raw_missing["sales"]["daily_sales"] = None
     raw_missing["sales"]["window_days"] = 15
     res_missing = service.simulate(
         SimulateReplenishmentCommand(

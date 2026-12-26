@@ -164,6 +164,8 @@ def test_missing_sales_stops_with_none_route_and_zero_new_draft() -> None:
     service, repo = _create_service()
     raw = _load_white_dict_copy()
     raw["sales"]["net_sales_30d"] = None
+    raw["sales"]["listed_on"] = None
+    raw["sales"]["daily_sales"] = None
     snap = parse_snapshot_dict(raw)
 
     res = service.simulate(
@@ -182,6 +184,11 @@ def test_zero_replenishment_returns_none_route_and_creates_no_draft() -> None:
     service, repo = _create_service()
     raw = _load_white_dict_copy()
     raw["sales"]["net_sales_30d"] = 0
+    for row in raw["sales"]["daily_sales"]:
+        row["ordered_qty"] = 0
+        row["cancelled_qty"] = 0
+        row["is_campaign_peak"] = False
+        row["is_stockout"] = False
     snap = parse_snapshot_dict(raw)
 
     res = service.simulate(

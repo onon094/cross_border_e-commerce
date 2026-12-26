@@ -7,11 +7,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import datetime as _dt
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
 from fractions import Fraction
-from typing import Any
+from typing import Any, Sequence
 
 from ecommerce_agent_platform.share.money import CURRENCY_CNY
 
@@ -80,19 +81,117 @@ def format_exact_quantity(value: Fraction | None) -> str:
     return f"{approx:.4f}（精确分数 {value.numerator}/{value.denominator}）"
 
 
+class DailySalesValidationError(ValueError):
+    """每日销量数据校验异常（携带可识别错误码，禁止静默补零、覆盖或猜值）。"""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        field: str = "",
+        record_index: int | None = None,
+        record_date: str | None = None,
+    ) -> None:
+        self.code = code
+        self.field = field
+        self.record_index = record_index
+        self.record_date = record_date
+        super().__init__(f"[{code}] {message}")
+
+
+@dataclass(frozen=True)
+class DailySalesRecord:
+    """单店单仓单商品单自然日的原始销量记录（遵循 Alpha Q1）。
+
+    01-R12c-1 仅负责数据承载与类型/完整性校验，不执行清洗、选窗或补货计算接入；
+    遵循 D-2026-1225-01：纯整数数字字符串仅在读取层转换，领域层拒收字符串、浮点及布尔值冒充数量。
+    """
+
+    date: _dt.date
+    ordered_qty: int
+    cancelled_qty: int
+    is_campaign_peak: bool
+    is_stockout: bool
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.date, _dt.date) or isinstance(self.date, _dt.datetime):
+            raise DailySalesValidationError(
+                "invalid_date",
+                f"销售日期必须为自然日 date 对象（排除 datetime 及文本，当前为 {self.date!r}）。",
+                field="date",
+            )
+        date_text = self.date.isoformat()
+        for field_name, value in (
+            ("ordered_qty", self.ordered_qty),
+            ("cancelled_qty", self.cancelled_qty),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise DailySalesValidationError(
+                    "invalid_quantity",
+                    f"{date_text} 的 {field_name} 必须为非负整数（拒绝布尔值、小数、字符串或负数，当前为 {value!r}）。",
+                    field=field_name,
+                    record_date=date_text,
+                )
+        if self.cancelled_qty > self.ordered_qty:
+            raise DailySalesValidationError(
+                "cancelled_exceeds_ordered",
+                f"{date_text} 的取消件数（{self.cancelled_qty}）不得大于下单件数（{self.ordered_qty}）。",
+                field="cancelled_qty",
+                record_date=date_text,
+            )
+        for field_name, value in (
+            ("is_campaign_peak", self.is_campaign_peak),
+            ("is_stockout", self.is_stockout),
+        ):
+            if not isinstance(value, bool):
+                raise DailySalesValidationError(
+                    "invalid_flag",
+                    f"{date_text} 的 {field_name} 必须显式为布尔值（禁止缺省默认 False 或传数字/字符串，当前为 {value!r}）。",
+                    field=field_name,
+                    record_date=date_text,
+                )
+
+
+def validate_daily_sales_records(records: Sequence[DailySalesRecord]) -> None:
+    """校验逐日销量记录集合的元素类型及自然日唯一性（禁止静默去重或覆盖）。"""
+    seen_dates: set[_dt.date] = set()
+    for idx, record in enumerate(records):
+        if not isinstance(record, DailySalesRecord):
+            raise DailySalesValidationError(
+                "invalid_daily_sales_type",
+                f"第 {idx} 条每日销量记录类型非法，期望 DailySalesRecord，实际为 {type(record).__name__}。",
+                field="daily_sales",
+                record_index=idx,
+            )
+        if record.date in seen_dates:
+            date_text = record.date.isoformat()
+            raise DailySalesValidationError(
+                "duplicate_date",
+                f"第 {idx} 条记录出现重复自然日 {date_text}，禁止静默覆盖或去重，请核实原始数据。",
+                field="date",
+                record_index=idx,
+                record_date=date_text,
+            )
+        seen_dates.add(record.date)
+
+
 @dataclass(frozen=True)
 class SalesSnapshot:
-    """近 30 天销量快照。
+    """销量快照（保留旧 30 天汇总字段，并独立挂载上市日与逐日销量记录）。
 
     明确区分：
     - net_sales_30d == 0：真实零销量（可正常参与计算，日均销量为 0）；
-    - net_sales_30d is None：销量数据缺失（必须停止计算，禁止按 0 补齐）；
-    - 非整件值（如小数/浮点）：禁止在解析层静默截断，保留原始值交由领域层按非法销量停止。
+    - net_sales_30d is None：销量数据缺失（必须停止计算，禁止按 0 补齐，也不从 daily_sales 反推）；
+    - non-integer net_sales_30d：禁止在解析层静默截断，保留原始值交由领域层按非法销量停止；
+    - daily_sales is None 表示未提供逐日记录；() 表示显式提供空列表；缺日保留缺口供后续选窗判断。
     """
 
     sku_key: str
     net_sales_30d: int | float | Decimal | str | None
     window_days: int | float | Decimal | str = 30
+    listed_on: _dt.date | None = None
+    daily_sales: tuple[DailySalesRecord, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -212,6 +311,17 @@ class ReplenishmentCalculation:
     cargo_value_cny: Decimal | None
     currency: str | int | bool | dict[str, Any] | list[Any] | None = CURRENCY_CNY
     calculation_steps: tuple[str, ...] = ()
+    listed_on: _dt.date | None = None
+    sales_window_start_date: _dt.date | None = None
+    sales_window_end_date: _dt.date | None = None
+    sales_window_days: int | None = None
+    sales_valid_days: int | None = None
+    sales_valid_net_sales: int | None = None
+    sales_excluded_days: int | None = None
+    sales_is_new_product_fallback: bool = False
+    sales_window_failure_reason: str | None = None
+    sales_cleaning_items: tuple[Any, ...] = ()
+    sales_window_evaluations: tuple[Any, ...] = ()
 
     @property
     def daily_avg_sales_display(self) -> str:

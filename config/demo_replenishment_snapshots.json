@@ -11,7 +11,220 @@
       "description": "验收样例 1：含 1 条有效在途（F01）与 1 条晚到排除在途（F02），用于演示在途抵扣与预算停止校验。",
       "sales": {
         "net_sales_30d": 300,
-        "window_days": 30
+        "window_days": 30,
+        "listed_on": "2026-08-18",
+        "daily_sales": [
+          {
+            "date": "2026-08-18",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-08-19",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-08-20",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-08-21",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-08-22",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-08-23",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-08-24",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-08-25",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-08-26",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-08-27",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-08-28",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-08-29",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-08-30",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-08-31",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-09-01",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-09-02",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-09-03",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-09-04",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-09-05",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-09-06",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-09-07",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-09-08",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-09-09",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-09-10",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-09-11",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-09-12",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-09-13",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-09-14",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-09-15",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-09-16",
+            "ordered_qty": 10,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          }
+        ]
       },
       "inventory": {
         "on_hand_available": 20,
@@ -63,7 +276,220 @@
       "description": "验收样例 2：无在途货件，含预留（90）与不可用（114）库存参照，用于验证不重复扣减非可售库存。",
       "sales": {
         "net_sales_30d": 120,
-        "window_days": 30
+        "window_days": 30,
+        "listed_on": "2026-03-02",
+        "daily_sales": [
+          {
+            "date": "2026-03-02",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-03",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-04",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-05",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-06",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-07",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-08",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-09",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-10",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-11",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-12",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-13",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-14",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-15",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-16",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-17",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-18",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-19",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-20",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-21",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-22",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-23",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-24",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-25",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-26",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-27",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-28",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-29",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-30",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          },
+          {
+            "date": "2026-03-31",
+            "ordered_qty": 4,
+            "cancelled_qty": 0,
+            "is_campaign_peak": false,
+            "is_stockout": false
+          }
+        ]
       },
       "inventory": {
         "on_hand_available": 15,
