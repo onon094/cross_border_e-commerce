@@ -1,0 +1,9 @@
+{
+  "updated_at": null,
+  "items": [
+    {"id": "AR-1", "order_sn": "ORD-000001", "amount": "19.99", "currency": "USD", "status": "open"}
+  ],
+  "total": 1,
+  "limit": 100,
+  "offset": 0
+}

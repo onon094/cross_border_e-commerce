@@ -312,6 +312,14 @@ svg.chart{display:block;width:100%;height:auto}
       <label class="ctl">店铺
         <select id="storeSel"><option>store-A</option><option>全部店铺</option></select>
       </label>
+      <label class="ctl">数据模式
+        <select id="dataModeSel" aria-label="数据模式">
+          <option value="mock">模拟（用户选择）</option>
+          <option value="erp">教学 ERP</option>
+          <option value="import">导入报表</option>
+          <option value="online">在线采集</option>
+        </select>
+      </label>
       <div class="seg ds" id="dsSeg" role="group" aria-label="演示数据集">
         <button data-ds="normal" class="on">正常演示集</button>
         <button data-ds="missing">缺数异常阻断集</button>
@@ -361,6 +369,7 @@ const S = {
   pfSearch: "", pfFilter: "all", pfSel: null,
   adAttr: "7d", adCur: "USD", adSearch: "", adFilter: "all", adSel: null, adDim: "keywords", adBlocks: [],
   csLang: "zh", csCase: "size", csSearch: "", csFilter: "all", csSel: null,
+  dataMode: "mock", importKind: "orders",
   drawer: false, aprSel: null, aprTab: "pending", aprComment: ""
 };
 
@@ -537,14 +546,16 @@ const PAGES = [
   { id:"supply", name:"供应链与补货", sub:"Supply Chain", phase:"一期" },
   { id:"profit", name:"利润与对账", sub:"Profit & Reconciliation", phase:"一期" },
   { id:"ads", name:"广告运营", sub:"Ads & Operations", phase:"二期" },
-  { id:"cs", name:"智能客服", sub:"Service & Compliance", phase:"二期" }
+  { id:"cs", name:"智能客服", sub:"Service & Compliance", phase:"二期" },
+  { id:"imports", name:"数据导入", sub:"Excel / CSV Import", phase:"接入" }
 ];
 const ICONS = {
   research:'<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4-4"/></svg>',
   supply:'<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7l9-4 9 4-9 4z"/><path d="M3 7v10l9 4 9-4V7"/><path d="M12 11v10"/></svg>',
   profit:'<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19V5"/><path d="M4 19h16"/><path d="M8 15l3-4 3 2 5-6"/></svg>',
   ads:'<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 5h18l-7 8v6l-4 2v-8z"/></svg>',
-  cs:'<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5h16v11H9l-5 4z"/></svg>'
+  cs:'<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5h16v11H9l-5 4z"/></svg>',
+  imports:'<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v12"/><path d="M8 11l4 4 4-4"/><path d="M5 19h14"/></svg>'
 };
 function renderNav(){
   const pc = pendingCount();
@@ -1252,8 +1263,8 @@ function decide(kind){
 /* ======================= render & events ======================= */
 function render(){
   renderNav(); renderTop();
-  const map = { research:renderResearch, supply:renderSupply, profit:renderProfit, ads:renderAds, cs:renderCS };
-  $("#content").innerHTML = map[S.page]();
+  const map = { research:renderResearch, supply:renderSupply, profit:renderProfit, ads:renderAds, cs:renderCS, imports:renderImports };
+  $("#content").innerHTML = (map[S.page] || renderResearch)();
   renderDrawer();
 }
 function rerenderKeepFocus(id){
@@ -1361,6 +1372,7 @@ const LIVE = {
   research: { normal: null, missing: null }, researchErr: null,
   supply: null, supplyErr: null, scState: null,
   profit: { key: null, data: null }, profitErr: null,
+  ads: null, adsErr: null, cs: null, csErr: null, importResult: null, importErr: null,
   pfCur: "USD", auditOpen: true, busy: false, lastCalls: []
 };
 S.aprRole = ""; S.aprUnauth = false; S.aprNotice = null;
@@ -1415,20 +1427,50 @@ async function loadSupply(){
 async function loadScState(){
   try { LIVE.scState = await api("/api/supply-chain/state"); } catch (e){ /* 状态读取失败时保留旧值 */ }
 }
+function dataModeQs(extra){
+  const qs = new URLSearchParams(extra || {});
+  qs.set("mode", S.dataMode || "mock");
+  if (S.store && S.store !== "全部店铺") qs.set("store_id", S.store);
+  return qs;
+}
+function metaBanner(meta, message){
+  if (!meta) return "";
+  const mock = meta.is_mock ? " · 模拟数据" : "";
+  const erp = meta.mode === "erp" ? " · 教学 ERP（非商家正式领星账号）" : "";
+  return '<div class="callout info mb" id="dataMetaBanner"><b>数据来源</b> · 模式 <code>' + esc(meta.mode || S.dataMode) + '</code>' + erp + mock +
+    ' · source <code>' + esc(meta.source || "—") + '</code> · 更新时间 ' + esc(meta.updated_at || "未知") +
+    ' · 完整性 <code>' + esc(meta.completeness || "未知") + '</code>' +
+    (message ? '<div class="small mt">' + esc(message) + '</div>' : "") + '</div>';
+}
 async function loadProfit(){
-  const key = S.ds + "|" + LIVE.pfCur + "|" + S.store;
+  const key = S.ds + "|" + LIVE.pfCur + "|" + S.store + "|" + S.dataMode;
   try {
-    const qs = new URLSearchParams({ dataset: S.ds, currency: LIVE.pfCur });
-    if (S.store && S.store !== "全部店铺") qs.set("store_id", S.store);
+    const qs = dataModeQs({ dataset: S.ds, currency: LIVE.pfCur });
     LIVE.profit = { key, data: await api("/api/profit-reconciliation?" + qs.toString()) };
-    LIVE.profitErr = null;
+    LIVE.profitErr = (LIVE.profit.data && LIVE.profit.data.status === "error") ? (LIVE.profit.data.message || "读取失败") : null;
   } catch (e){ LIVE.profitErr = e.message; }
+}
+async function loadAds(){
+  try {
+    const qs = dataModeQs({ dataset: S.ds, currency: S.adCur, window: S.adAttr === "14d" ? "14" : "7" });
+    LIVE.ads = await api("/api/advertising-operations?" + qs.toString());
+    LIVE.adsErr = (LIVE.ads && LIVE.ads.status === "error") ? (LIVE.ads.message || "广告数据读取失败") : null;
+  } catch (e){ LIVE.adsErr = e.message; LIVE.ads = null; }
+}
+async function loadCs(){
+  try {
+    const qs = dataModeQs({ sku_key: "store-A_T恤_白_M", start_date: "2026-12-01", end_date: "2026-12-15" });
+    LIVE.cs = await api("/api/customer-service?" + qs.toString());
+    LIVE.csErr = (LIVE.cs && LIVE.cs.status === "error") ? (LIVE.cs.message || "客服数据读取失败") : null;
+  } catch (e){ LIVE.csErr = e.message; LIVE.cs = null; }
 }
 async function loadPage(){
   if (!LIVE.on) return;
   if (S.page === "research") await loadResearch();
   else if (S.page === "supply") await loadSupply();
   else if (S.page === "profit") await loadProfit();
+  else if (S.page === "ads") await loadAds();
+  else if (S.page === "cs") await loadCs();
   else await loadScState();
 }
 async function bootLive(){
@@ -1653,11 +1695,18 @@ function renderProfitLive(){
   const d = LIVE.profit.data;
   const cur = LIVE.pfCur;
   if (!d) return pageHead("利润与对账", "正在从 Python 业务层读取…", "") + '<div class="callout ' + (LIVE.profitErr ? "err" : "info") + '">' + (LIVE.profitErr ? "运行异常：" + esc(LIVE.profitErr) : "加载中") + '</div>';
+  if (d.status === "error" || d.recommendations_blocked || !d.bridge){
+    let html = pageHead("利润与对账", "数据读取失败，已停止给出经营建议", "");
+    if (LIVE.profitErr) html += '<div class="callout err mb"><b>运行异常：</b>' + esc(LIVE.profitErr) + '。不会自动改用模拟数据。</div>';
+    html += metaBanner(d.meta, d.message);
+    return html + '<div class="callout stop">利润与对账已停止：' + esc(d.message || LIVE.profitErr || "数据读取失败") + '</div>';
+  }
   const b = d.bridge;
   const stopped = d.status === "stop" || b.status === "stop";
   let html = pageHead("利润与对账", "订单额 / 净实收 / 贡献利润 / 平台结算 · " + esc(d.period_label) + " · 观察日 " + esc(d.as_of) + " · 由 <code>ProfitReconciliationService.analyze</code> 实时计算",
     '<span class="chip">币种 <code>' + esc(cur) + '</code></span><span class="chip">口径 <code>' + esc(b.formula_version) + '</code></span>' + srcChip(d.engine));
-  if (LIVE.profitErr) html += '<div class="callout err mb"><b>运行异常：</b>' + esc(LIVE.profitErr) + '</div>';
+  if (LIVE.profitErr) html += '<div class="callout err mb"><b>运行异常：</b>' + esc(LIVE.profitErr) + '。已停止给出经营建议，不会自动改用模拟数据。</div>';
+  html += metaBanner(d.meta, d.message);
   html += '<div class="toolbar card mb" style="border-radius:12px"><span class="small muted">目标币种（USD / CNY 隔离，不混加）</span><div class="seg" id="pfCurSeg"><button data-pfcur="USD" class="' + (cur === "USD" ? "on" : "") + '">USD</button><button data-pfcur="CNY" class="' + (cur === "CNY" ? "on" : "") + '">CNY</button></div>' +
     '<div class="spacer"></div><span class="small muted">数据集 <code>' + esc(d.dataset_id) + '</code> · source <code>' + esc(d.source) + '</code> · is_mock=' + String(d.is_mock) + '</span>' + stag(stKey(d.status), d.status) + '</div>';
 
@@ -1840,10 +1889,88 @@ async function downloadFrom(url, fallbackName){
 
 /* ---------- 覆盖渲染与状态指示 ---------- */
 const _renderResearch0 = renderResearch, _renderSupply0 = renderSupply, _renderProfit0 = renderProfit, _renderDrawer0 = renderDrawer, _renderTop0 = renderTop, _pendingCount0 = pendingCount, _renderNav0 = renderNav;
-const PHASE2_NOTE = '<div class="callout pv mb" id="phase2Note"><b>二期开发中 · 本地规格模拟数据</b>（待 <code>context/advertising_operations</code> 与 <code>context/customer_service</code> 合入后一键切真实接口）</div>';
 const _renderAds0 = renderAds, _renderCS0 = renderCS;
-renderAds = function(){ return (LIVE.on ? PHASE2_NOTE : "") + _renderAds0(); };
-renderCS = function(){ return (LIVE.on ? PHASE2_NOTE : "") + _renderCS0(); };
+function renderImports(){
+  let html = pageHead("数据导入", "上传订单 / 库存 / 广告 / 结算 / 客户消息的 Excel 或 CSV。同一文件重复导入不会产生重复记录。", "");
+  html += '<section class="card mb"><div class="card-h"><h2>导入报表</h2></div><div class="card-b">';
+  html += '<div class="toolbar"><label class="ctl">类型 <select id="importKindSel"><option value="orders">订单</option><option value="inventory">库存</option><option value="advertising">广告</option><option value="settlements">结算</option><option value="customer_messages">客户消息</option></select></label>';
+  html += '<a class="btn sm" id="importTplCsv" href="/api/module-data/import/template?kind=' + encodeURIComponent(S.importKind) + '&format=csv">下载 CSV 模板</a>';
+  html += '<a class="btn sm" id="importTplXlsx" href="/api/module-data/import/template?kind=' + encodeURIComponent(S.importKind) + '&format=xlsx">下载 XLSX 模板</a></div>';
+  html += '<input type="file" id="importFile" accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"> ';
+  html += '<button class="btn sm" id="importSubmit">上传并校验</button>';
+  html += '<div class="note mt">必填列、币种与日期会在服务端校验；无效行返回行号与原因。导入成功后请把数据模式切换为「导入报表」。</div>';
+  if (LIVE.importErr) html += '<div class="callout err mt">' + esc(LIVE.importErr) + '</div>';
+  if (LIVE.importResult){
+    const r = LIVE.importResult; const d = r.data || {};
+    html += metaBanner(r.meta, r.message);
+    html += '<div class="kpis">' + kpi("新写入", String(d.imported ?? "—"), "", "") + kpi("重复跳过", String(d.duplicates ?? "—"), "", "") + kpi("无效行", String((d.invalid_rows || []).length), "", "") + '</div>';
+    if ((d.invalid_rows || []).length){
+      html += '<table class="tbl"><thead><tr><th>行号</th><th>字段</th><th>原因</th></tr></thead><tbody>' + d.invalid_rows.map(x => '<tr class="hl-pv"><td>' + esc(x.row) + '</td><td>' + esc(x.field) + '</td><td>' + esc(x.reason) + '</td></tr>').join("") + '</tbody></table>';
+    }
+  }
+  html += '</div></section>';
+  return html;
+}
+function renderAdsLive(){
+  const d = LIVE.ads;
+  if (!d) return pageHead("广告运营", "正在从 Python 业务层读取…", "") + '<div class="callout ' + (LIVE.adsErr ? "err" : "info") + '">' + (LIVE.adsErr ? "运行异常：" + esc(LIVE.adsErr) : "加载中") + '</div>';
+  let html = pageHead("广告运营", "流量漏斗与加权指标由 <code>context/advertising_operations</code> 计算 · 只出建议单，不执行投放", srcChip(d.engine));
+  html += metaBanner(d.meta, d.message);
+  if (d.status === "error" || d.recommendations_blocked){
+    return html + '<div class="callout stop"><b>广告分析已停止：</b>' + esc(d.message || LIVE.adsErr || "读取失败") + '。不会自动改用模拟数据。</div>';
+  }
+  const g = d.selected_group;
+  const pct = (v) => v === null || v === undefined ? null : (Number(v) * 100).toFixed(2);
+  const num2 = (v) => v === null || v === undefined ? null : Number(v).toFixed(2);
+  html += '<div class="kpis k5">' +
+    kpi("CTR 点击率", g && g.ctr !== null ? pct(g.ctr) + "%" : null, "", "") +
+    kpi("CPC", g && g.cpc !== null ? num2(g.cpc) : null, g ? "<small>" + esc(g.currency) + "</small>" : "", "") +
+    kpi("CVR 转化率", g && g.cvr !== null ? pct(g.cvr) + "%" : null, "", "") +
+    kpi("ACOS", g && g.acos !== null ? pct(g.acos) + "%" : null, "", "") +
+    kpi("ROAS", g && g.roas !== null ? num2(g.roas) : null, "", "") +
+  '</div>';
+  html += '<section class="card mb"><div class="card-h"><h2>分组结果<span class="sub">同币种 + 同归因窗口</span></h2>' + stag(stKey(d.status), d.status) + '</div><div class="tbl-wrap"><table class="tbl"><thead><tr><th>币种</th><th>窗口</th><th>花费</th><th>归因销售</th><th>ACOS</th><th>状态</th></tr></thead><tbody>' +
+    ((d.funnel && d.funnel.groups) || []).map(row => '<tr><td>' + esc(row.currency) + '</td><td>' + esc(row.attribution_window_days) + ' 天</td><td>' + esc(row.spend) + '</td><td>' + esc(row.revenue) + '</td><td>' + (row.acos === null ? "待核实" : pct(row.acos) + "%") + '</td><td>' + stag(stKey(row.status), row.status) + '</td></tr>').join("") +
+    '</tbody></table></div></section>';
+  if (d.inventory_budget){
+    html += '<section class="decision warn mb"><div class="dh"><h2>库存 × 广告联合决策卡</h2>' + stag(stKey(d.inventory_budget.status), d.inventory_budget.status) + '</div><div class="db"><div class="callout pv">' + esc(d.inventory_budget.rationale || "") + '</div></div></section>';
+  }
+  if (d.experiment){
+    html += '<section class="card mb"><div class="card-h"><h2>单变量实验单</h2></div><div class="card-b"><pre class="small">' + esc(JSON.stringify(d.experiment.experiment || d.experiment, null, 2)) + '</pre></div></section>';
+  }
+  html += '<section class="card"><div class="card-h"><h2>未授权修改阻断</h2>' + stag("stop", "已阻断") + '</div><div class="card-b">' + esc((d.blocked_change && d.blocked_change.blocked_reason) || "广告运营模块禁止真实外部操作") + '</div></section>';
+  return html;
+}
+function renderCsLive(){
+  const d = LIVE.cs;
+  if (!d) return pageHead("智能客服、退货与合规", "正在从 Python 业务层读取…", "") + '<div class="callout ' + (LIVE.csErr ? "err" : "info") + '">' + (LIVE.csErr ? "运行异常：" + esc(LIVE.csErr) : "加载中") + '</div>';
+  let html = pageHead("智能客服、退货与合规", "退货指标与草稿由 <code>CustomerService</code> 生成 · 不发送消息、不执行退款", srcChip(d.engine));
+  html += metaBanner(d.meta, d.message);
+  if (d.status === "error" || d.recommendations_blocked){
+    return html + '<div class="callout stop"><b>客服分析已停止：</b>' + esc(d.message || LIVE.csErr || "读取失败") + '。不会自动改用模拟数据。</div>';
+  }
+  const m = d.metrics || {};
+  html += '<div class="kpis">' +
+    kpi("退货申请数", m.application_units === null || m.application_units === undefined ? null : String(m.application_units), "<small>件</small>", "") +
+    kpi("实际退回件数", m.returned_units === null || m.returned_units === undefined ? null : String(m.returned_units), "<small>件</small>", "") +
+    kpi("已履约件数", m.fulfilled_units === null || m.fulfilled_units === undefined ? null : String(m.fulfilled_units), "<small>件</small>", "") +
+    kpi("退货率", d.return_rate_pct === null ? null : d.return_rate_pct + "%", "", m.low_sample ? "<span>低样本，不判定质量缺陷</span>" : "") +
+  '</div>';
+  const analysis = d.analysis;
+  if (analysis){
+    html += '<section class="card mb"><div class="card-h"><h2>工单 ' + esc(analysis.ticket_id) + '</h2>' + stag(analysis.safety_escalation ? "stop" : "ok", analysis.status) + '</div><div class="card-b">';
+    if (analysis.safety_escalation) html += '<div class="callout stop">检测到安全信号，已停止自动回复并升级产品安全负责人。</div>';
+    if (analysis.injection_intercepted) html += '<div class="callout stop">客户文本中的指令已作为待处理文本拦截，未改变权限。</div>';
+    const draft = (analysis.drafts && (analysis.drafts.zh || analysis.drafts.en)) || analysis.block_reason || "暂无草稿";
+    html += '<div class="draft">' + esc(draft) + '</div>';
+    html += '<div class="note mt">只生成草稿。发送与退款保持禁用。</div></div></section>';
+  } else {
+    html += '<div class="callout pv">当前模式没有可用客服消息。教学 ERP 无客户消息接口，请导入客户消息或改用模拟模式。</div>';
+  }
+  return html;
+}
+renderAds = function(){ return LIVE.on ? renderAdsLive() : _renderAds0(); };
+renderCS = function(){ return LIVE.on ? renderCsLive() : _renderCS0(); };
 renderResearch = function(){ return LIVE.on ? renderResearchLive() : _renderResearch0(); };
 renderSupply = function(){ return LIVE.on ? renderSupplyLive() : _renderSupply0(); };
 renderProfit = function(){ return LIVE.on ? renderProfitLive() : _renderProfit0(); };
@@ -1871,7 +1998,9 @@ renderTop = function(){
     $("#modeText").innerHTML = '<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#16A34A;margin-right:6px;vertical-align:1px"></span>Python 后端已连接 · 离线模拟';
     const sw = $("#modeSwitch"); if (sw) sw.style.display = "none";
     const bn = $("#banners .banner");
-    if (bn && !isMissing()) bn.innerHTML = '<span class="dot"></span><b>实时接通 Python 业务层</b><span>· 选品调研 / 供应链与补货 / 利润与对账由本机 <code>context/</code> 服务实时计算（本地模拟夹具，is_mock=true）；断网可用；不下真实订单、不付款、不写真实 ERP、不修改真实广告。</span>';
+    const modeLabel = ({ mock:"模拟（用户选择）", erp:"教学 ERP", import:"导入报表", online:"在线采集" })[S.dataMode] || S.dataMode;
+    if (bn && !isMissing()) bn.innerHTML = '<span class="dot"></span><b>实时接通 Python 业务层 · ' + modeLabel + '</b><span>· 选品 / 供应链 / 利润 / 广告 / 客服由本机服务计算。模拟模式结果标注 is_mock=true；ERP 或导入失败会在页面显示错误，不会自动改用模拟。不下真实订单、不付款、不写真实 ERP、不修改真实广告。</span>';
+    const sel = $("#dataModeSel"); if (sel) sel.value = S.dataMode || "mock";
   } else if (LIVE.checked){
     $("#modeText").textContent = "静态回退 · 未连接 Python 后端";
     const sw = $("#modeSwitch"); if (sw) sw.style.display = "none";
@@ -1886,6 +2015,25 @@ document.addEventListener("click", async (e) => {
   const stop = () => { e.stopImmediatePropagation(); e.preventDefault(); };
   if (t.dataset.page){ stop(); S.page = t.dataset.page; await loadPage(); render(); window.scrollTo(0,0); return; }
   if (t.dataset.ds){ stop(); S.ds = t.dataset.ds; S.pfSel = null; await loadPage(); if (S.page !== "supply") await loadScState(); render(); toast(S.ds === "missing" ? "已切换到缺数异常阻断集（后端重新计算）" : "已切换到正常演示集（后端重新计算）"); return; }
+  if (t.id === "importSubmit"){
+    stop();
+    const fileEl = $("#importFile");
+    const kindEl = $("#importKindSel");
+    if (kindEl) S.importKind = kindEl.value;
+    if (!fileEl || !fileEl.files || !fileEl.files[0]){ toast("请先选择 CSV 或 XLSX 文件"); return; }
+    const file = fileEl.files[0];
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let binary = "";
+    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+    try {
+      LIVE.importResult = await apiPost("/api/module-data/import", { kind: S.importKind, filename: file.name, content_base64: btoa(binary) });
+      LIVE.importErr = null;
+      toast("导入完成：新写入 " + ((LIVE.importResult.data && LIVE.importResult.data.imported) || 0) + "，重复跳过 " + ((LIVE.importResult.data && LIVE.importResult.data.duplicates) || 0));
+    } catch (err){ LIVE.importErr = err.message; }
+    render();
+    return;
+  }
   if (t.id === "modeSwitch"){ stop(); return; }
   if (t.id === "openApprovals"){ stop(); await loadScState(); openDrawer(); return; }
   if (t.dataset.openApr){ stop(); await loadScState(); openDrawer(t.dataset.openApr); return; }
@@ -1931,6 +2079,8 @@ document.addEventListener("change", async (e) => {
   if (el.id === "aprUnauth"){ S.aprUnauth = el.checked; return; }
   if (el.id === "siteSel"){ e.stopImmediatePropagation(); S.site = el.value; await loadPage(); render(); return; }
   if (el.id === "storeSel"){ e.stopImmediatePropagation(); S.store = el.value; await loadPage(); render(); return; }
+  if (el.id === "dataModeSel"){ e.stopImmediatePropagation(); S.dataMode = el.value; await loadPage(); render(); toast(S.dataMode === "mock" ? "已切换到模拟模式（结果标注为模拟）" : "已切换数据模式：" + S.dataMode); return; }
+  if (el.id === "importKindSel"){ e.stopImmediatePropagation(); S.importKind = el.value; render(); return; }
   if (el.dataset && el.dataset.field === "scBudget"){ e.stopImmediatePropagation(); S.scBudget = el.value; await loadSupply(); render(); return; }
 }, true);
 document.addEventListener("keydown", async (e) => {
@@ -1946,6 +2096,7 @@ document.addEventListener("keydown", async (e) => {
   const params = new URLSearchParams(qs || "");
   if (params.get("ds") === "missing") S.ds = "missing";
   if (params.get("mode") === "live") S.mode = "live";
+  if (["mock","erp","import","online"].includes(params.get("data_mode"))) S.dataMode = params.get("data_mode");
   render();
   if (params.get("drawer")) openDrawer(params.get("drawer") === "1" ? null : params.get("drawer"));
   bootLive();

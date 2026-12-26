@@ -1,0 +1,9 @@
+{
+  "updated_at": null,
+  "items": [
+    {"id": "AP-1", "supplier_code": "SUP-STD-01", "amount": "8.00", "currency": "CNY", "status": "open"}
+  ],
+  "total": 1,
+  "limit": 100,
+  "offset": 0
+}

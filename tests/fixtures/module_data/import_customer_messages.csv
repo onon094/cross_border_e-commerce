@@ -1,0 +1,2 @@
+ticket_id,store_id,sku_key,received_at,buyer_message,order_id,category,sale_region
+CS-1001,store-A,store-A_T恤_白_M,2026-12-12T10:30:00+08:00,这款白色T恤的M码偏小，想了解可以如何处理。,ORD-000001,clothing,US

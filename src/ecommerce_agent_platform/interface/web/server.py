@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from . import services as svc
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-MAX_BODY = 1_000_000
+MAX_BODY = 8_000_000
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -95,9 +95,12 @@ class Handler(BaseHTTPRequestHandler):
                         "product_research": "connected",
                         "supply_chain": "connected",
                         "profit_reconciliation": "connected",
-                        "advertising_operations": "phase2_spec_mock",
-                        "customer_service": "phase2_spec_mock",
+                        "advertising_operations": "connected",
+                        "customer_service": "connected",
                     },
+                    "data_modes": ["mock", "erp", "import", "online"],
+                    "default_data_mode": "mock",
+                    "erp_label": "教学 ERP",
                     "supply_generation": svc.SUPPLY.generation,
                 })
             elif path == "/api/product-research":
@@ -115,6 +118,38 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(svc.SUPPLY.audit(params.get("run_id") or None))
             elif path == "/api/profit-reconciliation":
                 self._json(svc.profit_reconciliation(params))
+            elif path == "/api/advertising-operations":
+                from . import module_data
+                self._json(module_data.advertising_operations(params))
+            elif path == "/api/customer-service":
+                from . import module_data
+                self._json(module_data.customer_service_workbench(params))
+            elif path == "/api/module-data/read":
+                from . import module_data
+                dataset = params.get("dataset") or ""
+                self._json(module_data.read_dataset(dataset, params))
+            elif path == "/api/module-data/import/status":
+                from ecommerce_agent_platform.infrastructure.imports.service import get_import_service
+                self._json({"status": "ok", "stored": get_import_service().snapshot()})
+            elif path == "/api/module-data/import/template":
+                from ecommerce_agent_platform.infrastructure.imports.service import get_import_service
+                kind = params.get("kind") or "orders"
+                fmt = params.get("format") or "csv"
+                try:
+                    data, filename, ctype = get_import_service().template(kind, fmt)
+                except ValueError as exc:
+                    raise svc.ApiError(str(exc))
+                self._send(200, data, ctype, {"Content-Disposition": f'attachment; filename="{filename}"'})
+            elif path in ("/api/knowledge/status", "/data-lab/knowledge/status"):
+                from . import module_data
+                payload = module_data.knowledge_status_api(params)
+                status = int(payload.pop("http_status", 200) or 200)
+                retry = payload.pop("retry_after", None)
+                headers = {"Retry-After": str(retry)} if retry else None
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self._send(status if payload.get("status") == "error" and status != 200 else 200, body, "application/json; charset=utf-8", headers)
+            elif path.startswith("/api/v1/"):
+                self._json(self._erp_proxy(path, params))
             elif path == "/api/profit-reconciliation/export.csv":
                 data = svc.profit_csv(params)
                 ds = params.get("dataset") or "normal"
@@ -129,6 +164,54 @@ class Handler(BaseHTTPRequestHandler):
             self._error(exc)
         except Exception as exc:  # 运行异常显式返回 error，不吞掉
             self._json({"status": "error", "error": "runtime_error", "message": f"{type(exc).__name__}: {exc}"}, 500)
+
+    def _erp_proxy(self, path: str, params: dict) -> dict:
+        from . import module_data
+        mapping = {
+            "/api/v1/sales-report": "sales_report",
+            "/api/v1/exchange-rates": "exchange_rates",
+            "/api/v1/exchange-rates/history": "exchange_rates_history",
+            "/api/v1/commercial-invoices": "commercial_invoices",
+            "/api/v1/accounts-receivable": "accounts_receivable",
+            "/api/v1/accounts-payable": "accounts_payable",
+            "/api/v1/ad-traffic": "ad_traffic",
+            "/api/v1/ad-report": "ad_report",
+            "/api/v1/sales-returns": "sales_returns",
+            "/api/v1/sales-orders": "sales_orders",
+        }
+        dataset = mapping.get(path)
+        if dataset is None:
+            raise svc.ApiError(f"未知接口 {path}", 404, "not_found")
+        query = dict(params)
+        if "sku" in query and "sku_key" not in query:
+            query["sku_key"] = query["sku"]
+        if "date_from" in query and "start_date" not in query:
+            query["start_date"] = query["date_from"]
+        if "date_to" in query and "end_date" not in query:
+            query["end_date"] = query["date_to"]
+        query.setdefault("mode", params.get("mode") or "mock")
+        return module_data.read_dataset(dataset, query)
+
+    def _import_upload(self, body: dict) -> dict:
+        import base64
+        from ecommerce_agent_platform.infrastructure.imports.service import get_import_service
+        kind = str(body.get("kind") or "")
+        filename = str(body.get("filename") or "upload.csv")
+        content_b64 = body.get("content_base64")
+        text = body.get("content_text")
+        if content_b64:
+            try:
+                content = base64.b64decode(content_b64)
+            except Exception:
+                raise svc.ApiError("content_base64 无法解码")
+        elif isinstance(text, str):
+            content = text.encode("utf-8")
+        else:
+            raise svc.ApiError("请提供 content_base64 或 content_text")
+        try:
+            return get_import_service().import_bytes(kind, filename, content)
+        except ValueError as exc:
+            raise svc.ApiError(str(exc))
 
     def do_HEAD(self) -> None:  # noqa: N802
         self.do_GET()
@@ -156,6 +239,24 @@ class Handler(BaseHTTPRequestHandler):
                             "generation": svc.SUPPLY.generation})
             elif path == "/api/profit-reconciliation":
                 self._json(svc.profit_reconciliation({k: str(v) for k, v in body.items() if v is not None}))
+            elif path == "/api/advertising-operations":
+                from . import module_data
+                self._json(module_data.advertising_operations(body))
+            elif path == "/api/customer-service":
+                from . import module_data
+                self._json(module_data.customer_service_workbench(body))
+            elif path == "/api/module-data/import":
+                self._json(self._import_upload(body))
+            elif path in ("/api/knowledge/search", "/data-lab/knowledge/search"):
+                from . import module_data
+                payload = module_data.knowledge_search_api(body)
+                http_status = int(payload.pop("http_status", 200) or 200)
+                retry = payload.pop("retry_after", None)
+                if payload.get("reason_code") == "knowledge_rate_limited":
+                    http_status = 429
+                headers = {"Retry-After": str(retry)} if retry else None
+                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self._send(http_status, raw, "application/json; charset=utf-8", headers)
             else:
                 self._json({"status": "error", "message": f"未知接口 {path}"}, 404)
         except svc.ApiError as exc:

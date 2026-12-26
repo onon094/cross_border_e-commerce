@@ -1,0 +1,6 @@
+{
+  "updated_at": "2026-12-26T16:00:00+08:00",
+  "items": [
+    {"record_id": "ST-0001", "store_id": "store-A", "order_id": "ORD-000001", "sku_key": "store-A_T恤_白_M", "transaction_type": "order", "currency": "USD", "settlement_period": "2026-12", "amount": "16.99", "side": "actual", "business_date": "2026-12-10"}
+  ]
+}

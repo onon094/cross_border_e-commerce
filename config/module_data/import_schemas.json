@@ -1,0 +1,57 @@
+{
+  "orders": {
+    "dataset": "sales_orders",
+    "required": ["store_id", "order_id", "line_id", "sku_key", "warehouse_id", "business_date", "currency", "qty"],
+    "optional": ["list_amount", "discount_amount", "collected_amount", "cogs_amount", "cogs_currency", "platform_fee", "fulfillment_fee", "ad_fee", "occurred_at", "fee_rate_version"],
+    "id_fields": ["store_id", "order_id", "line_id", "sku_key", "warehouse_id"],
+    "amount_fields": ["list_amount", "discount_amount", "collected_amount", "cogs_amount", "platform_fee", "fulfillment_fee", "ad_fee"],
+    "date_fields": ["business_date"],
+    "datetime_fields": ["occurred_at"],
+    "currency_fields": ["currency", "cogs_currency"],
+    "unique_key": ["store_id", "order_id", "line_id"]
+  },
+  "inventory": {
+    "dataset": "inventory",
+    "required": ["store_id", "warehouse_id", "sku_key", "quantity"],
+    "optional": ["available", "batch_no", "updated_at"],
+    "id_fields": ["store_id", "warehouse_id", "sku_key", "batch_no"],
+    "amount_fields": [],
+    "date_fields": [],
+    "datetime_fields": ["updated_at"],
+    "currency_fields": [],
+    "unique_key": ["store_id", "warehouse_id", "sku_key", "batch_no"]
+  },
+  "advertising": {
+    "dataset": "ad_traffic",
+    "required": ["store_id", "ad_id", "business_date", "currency", "attribution_window_days"],
+    "optional": ["sku_key", "impressions", "clicks", "orders", "spend", "revenue", "keyword", "search_term", "placement", "campaign_id"],
+    "id_fields": ["store_id", "ad_id", "sku_key", "campaign_id"],
+    "amount_fields": ["spend", "revenue"],
+    "date_fields": ["business_date"],
+    "datetime_fields": [],
+    "currency_fields": ["currency"],
+    "unique_key": ["store_id", "ad_id", "business_date"]
+  },
+  "settlements": {
+    "dataset": "settlements",
+    "required": ["record_id", "store_id", "order_id", "transaction_type", "currency", "settlement_period", "amount", "side"],
+    "optional": ["sku_key", "business_date", "fee_rate_version", "occurred_at"],
+    "id_fields": ["record_id", "store_id", "order_id", "sku_key"],
+    "amount_fields": ["amount"],
+    "date_fields": ["business_date"],
+    "datetime_fields": ["occurred_at"],
+    "currency_fields": ["currency"],
+    "unique_key": ["record_id", "side"]
+  },
+  "customer_messages": {
+    "dataset": "customer_messages",
+    "required": ["ticket_id", "store_id", "sku_key", "received_at", "buyer_message"],
+    "optional": ["order_id", "category", "sale_region", "issue_tags"],
+    "id_fields": ["ticket_id", "store_id", "sku_key", "order_id"],
+    "amount_fields": [],
+    "date_fields": [],
+    "datetime_fields": ["received_at"],
+    "currency_fields": [],
+    "unique_key": ["ticket_id"]
+  }
+}

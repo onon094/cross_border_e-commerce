@@ -1,0 +1,3 @@
+record_id,store_id,order_id,transaction_type,currency,settlement_period,amount,side,sku_key,business_date
+ST-0001,store-A,ORD-000001,order,USD,2026-12,16.99,actual,store-A_T恤_白_M,2026-12-10
+ST-0001,store-A,ORD-000001,order,USD,2026-12,16.99,expected,store-A_T恤_白_M,2026-12-10

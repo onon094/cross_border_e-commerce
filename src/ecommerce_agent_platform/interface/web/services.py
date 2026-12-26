@@ -570,6 +570,14 @@ def profit_query(params: dict[str, str]) -> DashboardQuery:
 
 
 def profit_reconciliation(params: dict[str, str]) -> dict[str, Any]:
+    mode = str(params.get("mode") or params.get("data_mode") or "mock").strip().lower()
+    if mode not in ("", "mock"):
+        from .module_data import profit_from_mode
+        return profit_from_mode(params, _profit_reconciliation_mock)
+    return _profit_reconciliation_mock(params)
+
+
+def _profit_reconciliation_mock(params: dict[str, str]) -> dict[str, Any]:
     q = profit_query(params)
     try:
         result = PROFIT.analyze(q)
@@ -586,6 +594,15 @@ def profit_reconciliation(params: dict[str, str]) -> dict[str, Any]:
     d["period_label"] = f"{result.period.start.isoformat()} ~ {result.period.end.isoformat()}"
     d["as_of"] = result.as_of.isoformat()
     d["engine"] = "ProfitReconciliationService.analyze"
+    d["meta"] = {
+        "mode": "mock",
+        "source": d.get("source") or "mock:profit_reconciliation",
+        "updated_at": d.get("as_of"),
+        "completeness": "complete" if d.get("status") == "ok" else "partial",
+        "is_mock": True,
+        "missing_fields": [],
+    }
+    d["data_mode"] = "mock"
     return d
 
 

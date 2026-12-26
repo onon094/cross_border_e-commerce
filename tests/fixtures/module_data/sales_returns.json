@@ -1,0 +1,21 @@
+{
+  "updated_at": "2026-12-26T16:00:00+08:00",
+  "items": [
+    {
+      "id": "RMA-0001",
+      "order_sn": "ORD-000001",
+      "store_id": "store-A",
+      "sku": "store-A_T恤_白_M",
+      "event_date": "2026-12-05",
+      "application_units": 1,
+      "returned_units": 1,
+      "refund_cents": 1999,
+      "currency": "USD",
+      "stage": "received",
+      "reason": "size_too_small"
+    }
+  ],
+  "total": 1,
+  "limit": 100,
+  "offset": 0
+}

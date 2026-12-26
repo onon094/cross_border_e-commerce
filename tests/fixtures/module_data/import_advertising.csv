@@ -1,0 +1,2 @@
+store_id,ad_id,business_date,currency,attribution_window_days,sku_key,impressions,clicks,orders,spend,revenue,keyword,search_term,placement
+store-A,AD-0001,2026-12-10,USD,7,store-A_T恤_白_M,10000,200,20,100.00,800.00,white t shirt,white t shirt,top_of_search
