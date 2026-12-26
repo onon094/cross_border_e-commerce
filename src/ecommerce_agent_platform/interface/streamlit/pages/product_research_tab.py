@@ -25,7 +25,8 @@ def _money_input(st, label, key, default):
     try:
         return Money.from_string(text.strip(), "USD") if text.strip() else None
     except Exception:
-        st.error(f"{label} 金额格式无效（须十进制字符串，如 30.00）")
+        # PR-01：非法文本与空白同为缺失阻断（不按 0 兜底），但页面提示区分非法
+        st.error(f"{label} 金额格式无效（须十进制字符串，如 30.00；非法/空白将阻断利润计算标待核实，不按 0 计算，确为零请填 0）")
         return None
 
 
@@ -54,9 +55,10 @@ def render() -> None:
 
     if run or "pr_result" not in st.session_state:
         inp = ResearchInput(
-            keyword=keyword or "pet water fountain", marketplace=marketplace,
+            keyword=(keyword or "").strip(), marketplace=marketplace,
             currency="USD", online=bool(online), sale_price=sale, target_profit=target,
-            fees={"其他费用": fees_total} if fees_total else {},
+            # PR-01：恒传费用（含 None 缺失/非法），由 profit 阻断待核实，绝不按 0 兜底；明确填 0 合法
+            fees={"其他费用": fees_total},
             actual_quote=quote,
             dimension_scores={k: Decimal(v) for k, v in dims.items()} if evidence_ok else None,
         )
@@ -65,6 +67,10 @@ def render() -> None:
 
     if result.contains_simulated:
         st.warning("含模拟：本结果包含模拟来源，绝不把模拟数据当真实数据。")
+    elif any(s.mode == "未命中" for s in result.statuses):
+        st.error("未命中演示样例：当前关键词/站点无对应模拟数据，已禁止串用其他商品数据，"
+                 "相关步骤标待核实。请切回演示商品 pet water fountain（US 站）查看完整演示，"
+                 "或开启在线采集获取真实数据。")
     else:
         st.success("实时：双源均为实时采集。")
     for s in result.statuses:
@@ -86,6 +92,8 @@ def render() -> None:
         st.write("趋势数据待核实")
 
     st.header("竞品对比（排名不推销量）")
+    if not result.candidates:
+        st.write("竞品数据待核实（无对应数据，未串用其他商品竞品）。")
     st.dataframe([{
         "ASIN": c.asin or "待核实", "标题": c.title or "待核实", "品牌": c.brand or "待核实",
         "价格": c.price.display() if c.price else "待核实",

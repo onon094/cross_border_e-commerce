@@ -44,7 +44,10 @@ class ProfitResult:
 def calculate_profit(sale_price: Money | None, target_profit: Money | None,
                      fees: dict | None, actual_quote: Money | None = None,
                      fx_rate: Decimal | None = None) -> ProfitResult:
-    """fees: {名称: Money}。fx_rate: 1 单位异币种 = fx_rate 单位售价币种；无则异币待核实。"""
+    """fees: {名称: Money}。fx_rate: 1 单位异币种 = fx_rate 单位售价币种；无则异币待核实。
+    PR-01：fees 为 None/空 dict/任一值为 None（缺失或非法）→ 阻断利润计算标待核实，
+    绝不按 0 兜底；明确填 Money(0) 是合法零费用，正常计算。"""
+    fees_missing = not fees
     fees = fees or {}
     missing, warnings = [], []
     if sale_price is None:
@@ -67,7 +70,9 @@ def calculate_profit(sale_price: Money | None, target_profit: Money | None,
     if target_profit is None:
         missing.append("目标利润缺失")
     fee_total = Decimal(0)
-    fees_ok = True
+    fees_ok = not fees_missing
+    if fees_missing:
+        missing.append("非采购费用缺失，利润待核实（不按 0 兜底；如确为零费用请明确填 0）")
     for name, m in fees.items():
         cm = convert(m, f"费用[{name}]")
         if cm is None:

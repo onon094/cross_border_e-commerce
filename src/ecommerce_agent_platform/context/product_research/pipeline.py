@@ -13,7 +13,7 @@ from decimal import Decimal
 from .models import Candidate, TrendSeries, now_iso, validate_date
 from .money import Money, format_money, format_percent, to_decimal
 from .profit import calculate_profit
-from .providers import collect_sources, load_mock_extras
+from .providers import collect_sources, load_mock_extras, matches_demo_sample
 from .scoring import score_dimensions
 
 STEP_NAMES = ["市场概览", "趋势分析", "类目穿透", "竞品分析", "评论分析",
@@ -82,10 +82,17 @@ def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
                                 amazon_timeout=inp.amazon_timeout, trends_timeout=inp.trends_timeout)
     candidates: list[Candidate] = collected["candidates"]
     trend: TrendSeries = collected["trend"]
-    extras = extras if extras is not None else load_mock_extras()
+    # PR-02：extras 演示夹具仅命中演示样例才加载，未命中不串用；显式传入尊重调用方
+    if extras is None:
+        extras = load_mock_extras() if matches_demo_sample(inp.keyword, inp.marketplace) else {}
     extras_simulated = bool(extras.get("simulated", True)) if extras else False
     contains_simulated = collected["contains_simulated"] or extras_simulated
-    overall = "含模拟" if contains_simulated else "实时"
+    if contains_simulated:
+        overall = "含模拟"
+    elif collected["overall_label"] != "实时":
+        overall = collected["overall_label"]
+    else:
+        overall = "实时"
     steps: list[StepResult] = []
 
     # 1 市场概览
@@ -119,6 +126,9 @@ def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
         head, tail = sum(vals[:third]) / third, sum(vals[-third:]) / third
         direction = "上行" if tail > head * 1.1 else ("下行" if tail < head * 0.9 else "平稳")
     m2, trend_status, eliminated = [], "ok", False
+    if not trend.points:
+        trend_status = "pending_verification"
+        m2.append("趋势数据缺失/未命中演示样例，趋势待核实，不串用其他商品趋势")
     if direction == "下行" and not (trend.yoy_evidence and trend.seasonality_evidence):
         trend_status = "pending_verification"
         m2.append("趋势下行但同比/季节性证据不足，标待核实，不自动淘汰，继续九步演示")
@@ -198,7 +208,8 @@ def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
          "max_purchase_price": profit.max_purchase_price.display() if profit.max_purchase_price else None,
          "net_profit": profit.net_profit.display() if profit.net_profit else None,
          "profit_margin": format_percent(profit.profit_margin) if profit.profit_margin is not None else None,
-         "fee_breakdown": {k: v.display() for k, v in profit.fee_breakdown.items()}},
+         "fee_breakdown": {k: v.display() if v is not None else "待核实（缺失/非法，不按 0 兜底）"
+                           for k, v in profit.fee_breakdown.items()}},
         m7 + warn7))
 
     # 8 供应商寻源（只是线索未审核）
@@ -220,16 +231,25 @@ def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
         {"suppliers": suppliers or None, "capital_note": capital_note,
          "note": "供应商只是线索未审核"}, m8))
 
-    # 9 综合评分
+    # 9 综合评分（PR-01：利润未核实则建议强制待核实，不输出依赖利润的确定建议）
     score = score_dimensions(inp.dimension_scores)
-    steps.append(StepResult(9, STEP_NAMES[8], score.status,
-        (f"总分 {score.total}（市场需求30/趋势15/竞争25/利润20/供应链10），等级 {score.grade}，"
-         f"建议：{score.recommendation}；评分是筛选起点") if score.total is not None
-        else f"证据不足不硬打分：总分 null、等级待核实、建议待核实；缺：{'、'.join(score.missing)}",
+    recommendation = score.recommendation
+    step9_status, step9_missing = score.status, list(score.missing)
+    profit_gate_note = None
+    if profit.status != "ok":
+        recommendation = "待核实"
+        step9_status = "pending_verification"
+        profit_gate_note = "利润待核实（费用等缺失/非法），选品建议待核实，不输出依赖利润的确定建议"
+        step9_missing.append(profit_gate_note)
+    steps.append(StepResult(9, STEP_NAMES[8], step9_status,
+        ((f"总分 {score.total}（市场需求30/趋势15/竞争25/利润20/供应链10），等级 {score.grade}，"
+          f"建议：{recommendation}；评分是筛选起点")
+         + (f"；{profit_gate_note}" if profit_gate_note else "")) if score.total is not None
+        else f"证据不足不硬打分：总分 null、等级待核实、建议待核实；缺：{'、'.join(step9_missing)}",
         {"total": str(score.total) if score.total is not None else None,
-         "grade": score.grade, "recommendation": score.recommendation,
+         "grade": score.grade, "recommendation": recommendation,
          "dimension_scores": {k: str(v) if v is not None else None for k, v in score.dimension_scores.items()}},
-        list(score.missing)))
+        step9_missing))
 
     missing_all = []
     for s in steps:
@@ -237,7 +257,7 @@ def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
             missing_all.append(f"第{s.index}步{ s.name}：{m}")
     return ResearchResult(inp.keyword, inp.marketplace, inp.as_of, overall, contains_simulated,
                           collected["statuses"], candidates, trend, steps, profit, score,
-                          missing_all, score.recommendation, now_iso())
+                          missing_all, recommendation, now_iso())
 
 
 def export_markdown(result: ResearchResult) -> str:
