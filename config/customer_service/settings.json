@@ -1,0 +1,10 @@
+{
+  "dataset_id": "customer-service-demo-v1",
+  "as_of": "2026-12-15",
+  "default_store_id": "store-A",
+  "default_sku_key": "store-A_T恤_白_M",
+  "low_sample_threshold": 10,
+  "safety_owner": "产品安全 / 合规负责人",
+  "supported_currencies": ["USD", "CNY"],
+  "period_semantics": "shop-local YYYY-MM-DD; both start and end are inclusive; numerator and denominator use the same event-date period"
+}
