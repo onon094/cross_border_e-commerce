@@ -29,6 +29,20 @@ DEFAULT_START = date(2026, 12, 1)
 DEFAULT_END = date(2026, 12, 15)
 
 
+def _return_rate_unknown_message(missing_reasons: tuple[str, ...]) -> str:
+    reason_set = set(missing_reasons)
+    missing_facts = []
+    if "returned_units_missing_or_incomplete" in reason_set:
+        missing_facts.append("实际退回件数（分子）缺失或记录不完整")
+    if "fulfilled_units_missing_or_incomplete" in reason_set:
+        missing_facts.append("已履约件数（分母）缺失或记录不完整")
+    if "fulfilled_units_zero" in reason_set:
+        missing_facts.append("已履约件数（分母）为零")
+    if not missing_facts:
+        missing_facts.append("退货率所需字段待核实")
+    return "退货率未知：" + "；".join(missing_facts) + "。缺失数据未按 0 补值。"
+
+
 def _csv_bytes(metrics: Any, analysis: Any | None) -> bytes:
     buffer = io.StringIO(newline="")
     writer = csv.writer(buffer)
@@ -144,7 +158,7 @@ def render() -> None:
         if metrics.low_sample:
             st.warning(f"低样本提醒：分母 {metrics.fulfilled_units} 件低于可配置阈值 {metrics.low_sample_threshold} 件；仅展示观察值，不据此认定产品质量缺陷。")
         if metrics.return_rate is None:
-            st.warning("退货率未知：已履约分母缺失或为零，未以 0 补值。")
+            st.warning(_return_rate_unknown_message(metrics.missing_reasons))
         if metrics.missing_reasons:
             st.caption("待核实字段：" + "、".join(metrics.missing_reasons))
         st.caption(f"事件周期：{period.start.isoformat()} 至 {period.end.isoformat()}（首尾均含）；来源 {metrics.source}；模拟数据={str(metrics.is_mock).lower()}。")
@@ -196,7 +210,7 @@ def render() -> None:
             st.error(analysis.block_reason or "自动回复已阻断。")
         else:
             draft_key = "zh" if language == "中文" else "en"
-            st.text_area("可编辑草稿（未发送）", value=analysis.drafts.get(draft_key, ""), height=170, key="cs_draft_preview")
+            st.text_area("可编辑草稿（未发送）", value=analysis.drafts.get(draft_key, ""), height=170, key=f"cs_draft_preview_{ticket_id}_{language}")
             st.caption("订单状态及相关政策未核实前不承诺退款金额或到账日期；此草稿不会自动发送。")
         st.write("结论引用（仅取自本次检索 hits）")
         if analysis.citations:
