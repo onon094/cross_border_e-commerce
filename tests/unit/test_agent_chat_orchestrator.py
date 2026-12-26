@@ -542,3 +542,81 @@ def test_real_model_succeeded_flag_distinguishes_real_deepseek_from_fakes_and_er
     assert real_res["status"] == "completed"
     assert real_res["real_model_succeeded"] is True
     assert real_res["is_mock"] is True
+
+
+def test_mixed_separator_phones_are_masked_at_all_model_and_response_boundaries():
+    from ecommerce_agent_platform.context.agent_orchestrator.tools import ToolOutcome
+
+    leaked_cases = (
+        ("Phone: (415) 555.2671", "555.2671"),
+        ("电话 138 0013.8000", "0013.8000"),
+        ("Phone: 415 555.2671", "555.2671"),
+        ("Phone: 415.555.2671", "415.555.2671"),
+        ("Phone: +1 415 555.2671", "555.2671"),
+        ("Phone: 2026-01-02 5555", "5555"),
+        ("2026-09-16 13800138000", "13800138000"),
+    )
+
+    # 1. 本轮输入 + 历史记录 -> complete() 收到的消息均已遮蔽
+    for sample, forbidden_fragment in leaked_cases:
+        client = ScriptedClient([{"role": "assistant", "content": "已按脱敏内容处理"}])
+        res = AgentOrchestrator(client=client).handle_turn(
+            sample,
+            history=[{"role": "user", "content": f"历史：{sample}"}],
+            mode="mock",
+        ).to_dict()
+        sent = json.dumps(client.requests[0]["messages"], ensure_ascii=False)
+        assert forbidden_fragment not in sent, (sample, sent)
+        assert "[已隐去电话]" in sent, (sample, sent)
+        assert res["real_model_succeeded"] is False
+
+    # 2. 工具结果文本 + 模型返回文本 -> 模型第二轮输入及最终返回均已遮蔽
+    class MixedPhoneToolDispatcher:
+        def dispatch(self, *args, **kwargs):
+            return ToolOutcome(
+                "success",
+                {
+                    "note": "联系 (415) 555.2671 / 138 0013.8000；观察日 2026-09-16 0.545181818181818",
+                    "as_of": "2026-09-16",
+                    "updated_at": "2026-12-26 09:58 UTC",
+                    "contribution_margin": "0.545181818181818",
+                },
+                ({"label": "offline_demo"},),
+                "not_requested",
+            )
+
+    client2 = ScriptedClient([
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": "call-mixed-phone",
+                "type": "function",
+                "function": {"name": "agent_profit_reconciliation", "arguments": "{\"dataset_id\":\"normal\"}"},
+            }],
+        },
+        {"role": "assistant", "content": "回传 415 555.2671，观察日 2026-09-16 比率 0.545181818181818", "tool_calls": []},
+    ])
+    payload = AgentOrchestrator(client=client2, dispatcher=MixedPhoneToolDispatcher()).handle_turn(
+        "检查混合分隔符电话与业务数值",
+        mode="mock",
+    ).to_dict()
+    second_req = json.dumps(client2.requests[1]["messages"], ensure_ascii=False)
+    for frag in ("555.2671", "0013.8000", "415 555"):
+        assert frag not in second_req, second_req
+        assert frag not in json.dumps(payload, ensure_ascii=False)
+    assert "2026-09-16 0.545181818181818" in second_req
+    assert "2026-12-26 09:58 UTC" in second_req
+    assert "2026-09-16" in payload["reply"]
+    assert "0.545181818181818" in payload["reply"]
+    assert "[已隐去电话]" in payload["reply"]
+    assert payload["real_model_succeeded"] is False
+
+    # 3. 合法业务组合正例（含日期+小数、标签化数字 SKU）在模型边界完整保留
+    pos_client = ScriptedClient([{"role": "assistant", "content": "ok"}])
+    AgentOrchestrator(client=pos_client).handle_turn(
+        "2026-09-16 0.545181818181818；更新时间 2026-12-26 09:58 UTC；SKU: 13800138000",
+        mode="mock",
+    )
+    pos_sent = pos_client.requests[0]["messages"][-1]["content"]
+    assert pos_sent == "2026-09-16 0.545181818181818；更新时间 2026-12-26 09:58 UTC；SKU: 13800138000"

@@ -28,6 +28,10 @@ _ISO_DATE = re.compile(
 _SINGLE_DOT_DECIMAL = re.compile(
     r"(?<![A-Za-z0-9.+_-])-?\d+\.\d+(?![A-Za-z0-9.+_-])"
 )
+_EMAIL = re.compile(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b")
+_PHONE_SPAN = re.compile(
+    r"(?<!\w)(?:\(\d{2,4}\)\s*|\+?\d)[\d .()\-]{6,}\d(?!\w)"
+)
 _STRUCTURED_DATE_KEYS = frozenset({
     "as_of",
     "date",
@@ -142,6 +146,20 @@ class AddressRedactionRequired(ValueError):
     """Raised when address-like text remains after conservative redaction."""
 
 
+def _is_safe_phone_span(span: str) -> bool:
+    """仅当整个号码跨度的每一段均为合法 ISO 日期或单点有限小数时才豁免脱敏。"""
+    tokens = span.split()
+    if not tokens:
+        return False
+    for token in tokens:
+        if _ISO_DATE.fullmatch(token) and _is_valid_calendar_date(token):
+            continue
+        if _is_valid_finite_decimal(token):
+            continue
+        return False
+    return True
+
+
 def anonymize_text(text: str) -> str:
     """Redact contact details and recognized address forms, preserving labeled IDs."""
     if not isinstance(text, str):
@@ -156,14 +174,14 @@ def anonymize_text(text: str) -> str:
         candidate = match.group(0)
         return hold(match) if _is_valid_iso_datetime(candidate) else candidate
 
-    def hold_date(match: re.Match[str]) -> str:
-        candidate = match.group(0)
-        return hold(match) if _is_valid_calendar_date(candidate) else candidate
+    def handle_phone_span(match: re.Match[str]) -> str:
+        # 必须按完整候选跨度判定，严禁把号码内部的「555.2671」「0013.8000」提前豁免为小数
+        return hold(match) if _is_safe_phone_span(match.group(0)) else "[已隐去电话]"
 
     value = _IDENTIFIER.sub(hold, text)
+    value = _EMAIL.sub("[已隐去邮箱]", value)
     value = _ISO_DATETIME.sub(hold_datetime, value)
-    value = _ISO_DATE.sub(hold_date, value)
-    value = _SINGLE_DOT_DECIMAL.sub(hold, value)
+    value = _PHONE_SPAN.sub(handle_phone_span, value)
     value = redact_pii(value)
     value = _ADDRESS_FIELD.sub(
         lambda match: f"{match.group('label')}{match.group('separator')}[已隐去地址]",
