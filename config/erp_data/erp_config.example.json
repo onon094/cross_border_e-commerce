@@ -1,0 +1,26 @@
+{
+  "description": "三期 erp_data 只读客户端配置示例（严禁写入真实服务器地址、AppId、AppSecret 或 Token）",
+  "env_vars": {
+    "base_url": "ERP_BASE_URL",
+    "app_id": "ERP_APP_ID",
+    "app_secret": "ERP_APP_SECRET",
+    "ca_bundle": "ERP_CA_BUNDLE",
+    "sqlite_path": "ERP_DATA_SQLITE_PATH"
+  },
+  "defaults": {
+    "base_url_example": "https://erp.example.invalid/lingxing-erp",
+    "auth_path": "/api/auth-server/oauth/access-token",
+    "timeout_seconds": 10.0,
+    "page_size": 100,
+    "max_pages": 10,
+    "max_records": 1000,
+    "sales_orders_max_records": 500,
+    "verify_tls": true,
+    "allow_redirects": false,
+    "allow_write_endpoints": false
+  },
+  "sqlite": {
+    "default_local_path_example": "var/erp_data/local_cache.sqlite3",
+    "git_commit_allowed": false
+  }
+}
