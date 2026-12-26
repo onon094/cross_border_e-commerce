@@ -18,7 +18,13 @@ from ecommerce_agent_platform.context.agent_orchestrator.tools import (
     required_fields,
     tool_definitions,
 )
-from ecommerce_agent_platform.context.agent_orchestrator.anonymization import anonymize_text, anonymize_tree
+from ecommerce_agent_platform.context.agent_orchestrator.anonymization import (
+    AddressRedactionRequired,
+    anonymize_text,
+    anonymize_tree,
+    prepare_text_for_model,
+    prepare_tree_for_model,
+)
 from ecommerce_agent_platform.context.customer_service.application.privacy import (
     detect_prompt_injection,
 )
@@ -42,8 +48,16 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _redact_tree(value: Any) -> Any:
-    return anonymize_tree(value)
+def _safe_call_id(value: Any, round_index: int, call_index: int) -> str:
+    if (
+        isinstance(value, str)
+        and 1 <= len(value) <= 128
+        and value.isascii()
+        and value[0].isalpha()
+        and all(char.isalnum() or char in "_-" for char in value)
+    ):
+        return value
+    return f"turn-{round_index + 1}-call-{call_index + 1}"
 
 
 def _load_config() -> dict[str, Any]:
@@ -55,7 +69,7 @@ def _load_config() -> dict[str, Any]:
 def _safe_message(role: str, content: Any) -> dict[str, str]:
     if role not in {"user", "assistant"} or not isinstance(content, str):
         raise ValueError("history 仅接受 role=user/assistant 且 content 为字符串")
-    return {"role": role, "content": anonymize_text(content)}
+    return {"role": role, "content": prepare_text_for_model(content)}
 
 
 class AgentOrchestrator:
@@ -89,7 +103,13 @@ class AgentOrchestrator:
         simulation_selected: bool | None = None,
     ) -> AgentResponse:
         """UI adapter: `mock` is explicit opt-in; other data modes are not connected here."""
-        if mode is not None and mode not in {"erp", "online", "import", "mock"}:
+        if simulation_selected is not None and not isinstance(simulation_selected, bool):
+            return self._response(
+                "invalid_input",
+                "simulation_selected 必须是明确的布尔选择。",
+                error_code="invalid_simulation_selection",
+            )
+        if mode is not None and (not isinstance(mode, str) or mode not in {"erp", "online", "import", "mock"}):
             return self._response("invalid_mode", "数据模式无效。", error_code="invalid_mode", mode="live")
         if mode in {"erp", "online", "import"}:
             labels = {"erp": "教学 ERP", "online": "在线采集", "import": "报表导入"}
@@ -101,7 +121,7 @@ class AgentOrchestrator:
             )
         if mode == "mock" and simulation_selected is False:
             return self._response("invalid_mode", "mode=mock 与 simulation_selected=false 冲突。", error_code="invalid_mode", mode="mock")
-        selected = mode == "mock" if mode is not None else bool(simulation_selected)
+        selected = mode == "mock" if mode is not None else simulation_selected is True
         response_mode = "mock" if selected else (mode or "live")
         if conversation_id is not None and (
             not isinstance(conversation_id, str)
@@ -118,11 +138,11 @@ class AgentOrchestrator:
             history=prior,
             simulation_selected=selected,
         )
-        if result.status != "unsafe_input_blocked" and isinstance(user_message, str) and user_message.strip():
+        if result.status not in {"unsafe_input_blocked", "address_input_blocked", "address_data_blocked"} and isinstance(user_message, str) and user_message.strip():
             with self._conversation_lock:
                 conversation = self._conversations.setdefault(active_id, [])
                 conversation.extend([
-                    {"role": "user", "content": anonymize_text(user_message.strip())},
+                    {"role": "user", "content": prepare_text_for_model(user_message.strip())},
                     {"role": "assistant", "content": anonymize_text(result.text)},
                 ])
                 self._conversations[active_id] = conversation[-40:]
@@ -156,7 +176,14 @@ class AgentOrchestrator:
                 if not isinstance(item, Mapping):
                     raise ValueError("history 每项必须是消息对象")
                 messages.append(_safe_message(str(item.get("role", "")), item.get("content")))
-            messages.append({"role": "user", "content": anonymize_text(user_message.strip())})
+            messages.append({"role": "user", "content": prepare_text_for_model(user_message.strip())})
+        except AddressRedactionRequired:
+            return self._response(
+                "address_input_blocked",
+                "检测到无法可靠脱敏的疑似地址内容；为保护隐私，本轮未发送给模型。请移除地址字段或替换为业务编号后重试。",
+                error_code="address_redaction_uncertain",
+                mode="mock" if simulation_selected else "live",
+            )
         except (TypeError, ValueError):
             return self._response("invalid_input", "对话历史格式无效，请仅传入 user/assistant 文本消息。", error_code="invalid_history")
 
@@ -192,10 +219,19 @@ class AgentOrchestrator:
                 content = assistant_message.get("content")
                 if not isinstance(content, str) or not content.strip():
                     return self._response("invalid_response", "DeepSeek 未返回文本或工具调用。", traces=traces, error_code="invalid_response", mode=mode)
+                try:
+                    safe_content = prepare_text_for_model(content.strip())
+                except AddressRedactionRequired:
+                    return self._response(
+                        "address_data_blocked",
+                        "检测到无法可靠脱敏的疑似地址内容；已阻止返回该内容。",
+                        error_code="address_redaction_uncertain",
+                        mode=mode,
+                    )
                 status = "completed"
                 if any(trace.status == "suggestion_only" for trace in traces):
                     status = "suggestion_only"
-                return self._response(status, anonymize_text(content.strip()), traces=traces, mode=mode)
+                return self._response(status, safe_content, traces=traces, mode=mode)
 
             if total_calls + len(tool_calls) > self.max_tool_calls:
                 return self._response(
@@ -211,17 +247,27 @@ class AgentOrchestrator:
             validation_traces: list[ToolTrace] = []
             illegal_seen = False
             for index, call in enumerate(tool_calls):
-                call_id = str(call.get("id") or f"turn-{round_index + 1}-call-{index + 1}") if isinstance(call, dict) else f"turn-{round_index + 1}-call-{index + 1}"
+                raw_call_id = call.get("id") if isinstance(call, dict) else None
+                call_id = _safe_call_id(raw_call_id, round_index, index)
                 function = call.get("function") if isinstance(call, dict) else None
                 tool_name = function.get("name") if isinstance(function, dict) else ""
                 raw_arguments = function.get("arguments", "{}") if isinstance(function, dict) else "{}"
                 tool_name = tool_name if isinstance(tool_name, str) else ""
                 try:
                     arguments = parse_and_validate_arguments(tool_name, raw_arguments)
+                    arguments = prepare_tree_for_model(arguments)
+                except AddressRedactionRequired:
+                    return self._response(
+                        "address_input_blocked",
+                        "检测到工具参数中有无法可靠脱敏的疑似地址内容；已阻止业务调用。",
+                        error_code="address_redaction_uncertain",
+                        mode=mode,
+                    )
                 except ToolCallValidationError as exc:
                     if exc.code == "illegal_tool_call":
                         illegal_seen = True
-                    trace = self._validation_trace(call_id, tool_name or "unknown", raw_arguments, exc.code, str(exc), mode)
+                    trace_name = tool_name if tool_name in {item["function"]["name"] for item in tool_definitions()} else "unknown"
+                    trace = self._validation_trace(call_id, trace_name, raw_arguments, exc.code, str(exc), mode)
                     validation_traces.append(trace)
                     if exc.code == "missing_required_fields":
                         missing = self._missing_from_raw(tool_name, raw_arguments)
@@ -286,24 +332,45 @@ class AgentOrchestrator:
                     "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
                 })
             assistant_content = assistant_message.get("content")
-            messages.append({"role": "assistant", "content": assistant_content, "tool_calls": sanitized_tool_calls})
+            if assistant_content is not None and not isinstance(assistant_content, str):
+                return self._response("invalid_response", "DeepSeek 的 assistant 内容格式无效。", traces=traces, error_code="invalid_response", mode=mode)
+            try:
+                safe_assistant_content = prepare_text_for_model(assistant_content) if isinstance(assistant_content, str) else None
+            except AddressRedactionRequired:
+                return self._response(
+                    "address_data_blocked",
+                    "检测到无法可靠脱敏的疑似地址内容；已阻止继续发送给模型。",
+                    error_code="address_redaction_uncertain",
+                    mode=mode,
+                )
+            messages.append({"role": "assistant", "content": safe_assistant_content, "tool_calls": sanitized_tool_calls})
             for call_id, name, arguments in normalized:
                 total_calls += 1
                 try:
                     outcome = self.dispatcher.dispatch(name, arguments, simulation_selected=simulation_selected)
-                    result = _redact_tree(json_safe(outcome.result))
+                    result = prepare_tree_for_model(json_safe(outcome.result))
+                    sources = prepare_tree_for_model(outcome.sources)
+                    status_value = prepare_text_for_model(outcome.status)
+                    approval_value = prepare_text_for_model(outcome.approval_status)
                     trace = self._make_trace(
-                        call_id, name, arguments, outcome.status, result,
-                        outcome.sources, outcome.approval_status, mode,
+                        call_id, name, arguments, status_value, result,
+                        sources, approval_value, mode,
                     )
-                    tool_payload = {
-                        "status": outcome.status,
+                    tool_payload = prepare_tree_for_model({
+                        "status": status_value,
                         "result": result,
-                        "sources": outcome.sources,
+                        "sources": sources,
                         "updated_at": trace.updated_at,
-                        "approval_status": outcome.approval_status,
+                        "approval_status": approval_value,
                         "mode": mode,
-                    }
+                    })
+                except AddressRedactionRequired:
+                    return self._response(
+                        "address_data_blocked",
+                        "业务结果中检测到无法可靠脱敏的疑似地址内容；已阻止继续传递。",
+                        error_code="address_redaction_uncertain",
+                        mode=mode,
+                    )
                 except ToolCallValidationError as exc:
                     trace = self._validation_trace(call_id, name, arguments, exc.code, str(exc), mode)
                     tool_payload = {"status": exc.code, "message": str(exc), "executed": False}
@@ -318,6 +385,15 @@ class AgentOrchestrator:
                     trace = self._make_trace(
                         call_id, name, arguments, "tool_error", tool_payload,
                         (), "not_requested", mode,
+                    )
+                try:
+                    tool_payload = prepare_tree_for_model(tool_payload)
+                except AddressRedactionRequired:
+                    return self._response(
+                        "address_data_blocked",
+                        "工具响应中检测到无法可靠脱敏的疑似地址内容；已阻止继续传递。",
+                        error_code="address_redaction_uncertain",
+                        mode=mode,
                     )
                 traces.append(trace)
                 messages.append({
@@ -359,9 +435,16 @@ class AgentOrchestrator:
                 args = {"unparsed_arguments": "[omitted]"}
         else:
             args = raw if isinstance(raw, dict) else {}
-        args = _redact_tree(args)
+        try:
+            args = prepare_tree_for_model(args)
+        except AddressRedactionRequired:
+            args = {"details": "[因地址脱敏不确定而隐藏]"}
+        try:
+            safe_message = prepare_text_for_model(message)
+        except AddressRedactionRequired:
+            safe_message = "工具参数校验失败。"
         return self._make_trace(
-            call_id, tool_name, args, code, {"message": message, "executed": False},
+            call_id, tool_name, args, code, {"message": safe_message, "executed": False},
             (), "not_requested", mode,
         )
 
@@ -376,16 +459,26 @@ class AgentOrchestrator:
         approval_status: str,
         mode: str,
     ) -> ToolTrace:
+        safe = prepare_tree_for_model({
+            "call_id": call_id,
+            "tool_name": tool_name,
+            "arguments": dict(arguments),
+            "status": status,
+            "result": result,
+            "sources": [dict(item) for item in sources],
+            "approval_status": approval_status,
+            "mode": mode,
+        })
         return ToolTrace(
-            call_id=call_id,
-            tool_name=tool_name,
-            arguments=dict(arguments),
-            status=status,
-            result=result,
-            sources=tuple(dict(item) for item in sources),
+            call_id=safe["call_id"],
+            tool_name=safe["tool_name"],
+            arguments=safe["arguments"],
+            status=safe["status"],
+            result=safe["result"],
+            sources=tuple(dict(item) for item in safe["sources"]),
             updated_at=_now(),
-            approval_status=approval_status,
-            mode=mode,
+            approval_status=safe["approval_status"],
+            mode=safe["mode"],
         )
 
     def _provider_error(
@@ -423,8 +516,11 @@ class AgentOrchestrator:
         mode: str = "live",
     ) -> AgentResponse:
         approval = "not_requested"
-        if any(trace.approval_status not in {"not_requested", "not_submitted"} for trace in traces):
-            approval = traces[-1].approval_status
+        approvals = [trace.approval_status for trace in traces]
+        if "pending_human_review" in approvals:
+            approval = "pending_human_review"
+        elif any(value not in {"not_requested", "not_submitted"} for value in approvals):
+            approval = next(value for value in reversed(approvals) if value not in {"not_requested", "not_submitted"})
         elif any(trace.status == "suggestion_only" for trace in traces):
             approval = "not_submitted"
         return AgentResponse(
@@ -432,7 +528,7 @@ class AgentOrchestrator:
             text=anonymize_text(text),
             tool_calls=tuple(traces),
             missing_fields=tuple(missing_fields),
-            source="deepseek" if status not in {"unsafe_input_blocked", "invalid_input", "simulation_required"} else "agent_orchestrator",
+            source="deepseek" if status not in {"unsafe_input_blocked", "invalid_input", "simulation_required", "address_input_blocked", "address_data_blocked"} else "agent_orchestrator",
             updated_at=_now(),
             approval_status=approval,
             mode=mode,

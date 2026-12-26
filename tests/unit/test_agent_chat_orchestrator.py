@@ -232,3 +232,184 @@ def test_unavailable_data_mode_does_not_call_deepseek_or_fall_back_to_mock():
     assert "没有自动切换" in result.text
     assert result.mode == "erp"
     assert client.requests == []
+
+
+def test_japanese_synthetic_address_is_redacted_from_current_and_prior_model_messages():
+    client = ScriptedClient([{"role": "assistant", "content": "已按脱敏内容处理。"}])
+    synthetic_address = "住所：架空県架空市架空町1丁目2番3号 架空ビル101"
+    result = AgentOrchestrator(client=client).handle_turn(
+        f"请检查合成样本 {synthetic_address}",
+        history=[{"role": "user", "content": f"合成历史样本 {synthetic_address}"}],
+    )
+
+    sent = json.dumps(client.requests[0]["messages"], ensure_ascii=False)
+    assert result.status == "completed"
+    assert "[已隐去地址]" in sent
+    for synthetic_fragment in ("架空県", "架空市", "架空町", "架空ビル101"):
+        assert synthetic_fragment not in sent
+
+
+def test_unrecognized_japanese_address_like_text_blocks_before_model_call():
+    unrecognized_synthetic_address = "かくう区かくう町1丁目2-3"
+    for use_as_history in (False, True):
+        client = ScriptedClient([])
+        orchestrator = AgentOrchestrator(client=client)
+        if use_as_history:
+            result = orchestrator.handle_turn(
+                "继续检查合成样本",
+                history=[{"role": "user", "content": unrecognized_synthetic_address}],
+            )
+        else:
+            result = orchestrator.handle_turn(unrecognized_synthetic_address)
+
+        assert result.status == "address_input_blocked"
+        assert result.error_code == "address_redaction_uncertain"
+        assert unrecognized_synthetic_address not in result.text
+        assert client.requests == []
+
+
+def test_dictionary_keys_and_source_labels_are_anonymized_before_model_and_ui():
+    from ecommerce_agent_platform.context.agent_orchestrator.anonymization import anonymize_tree
+    from ecommerce_agent_platform.context.agent_orchestrator.tools import ToolOutcome
+
+    synthetic_contacts = (
+        "synthetic-buyer@example.invalid",
+        "source-contact@example.invalid",
+        "result-contact@example.invalid",
+    )
+    redacted_tree = anonymize_tree({synthetic_contacts[0]: {"contact": synthetic_contacts[1]}})
+    assert all(value not in json.dumps(redacted_tree) for value in synthetic_contacts[:2])
+
+    class ContactDataDispatcher:
+        def dispatch(self, *args, **kwargs):
+            return ToolOutcome(
+                "success",
+                {synthetic_contacts[0]: synthetic_contacts[2]},
+                ({"label": synthetic_contacts[1]},),
+                "not_requested",
+            )
+
+    client = ScriptedClient([
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": "call-contact-data",
+                "type": "function",
+                "function": {
+                    "name": "agent_profit_reconciliation",
+                    "arguments": "{\"dataset_id\":\"normal\"}",
+                },
+            }],
+        },
+        {"role": "assistant", "content": "合成联系字段已脱敏。"},
+    ])
+    result = AgentOrchestrator(client=client, dispatcher=ContactDataDispatcher()).handle_turn(
+        "查看合成样本",
+        simulation_selected=True,
+    )
+
+    transmitted = json.dumps(client.requests[1]["messages"], ensure_ascii=False)
+    returned = json.dumps(result.to_dict(), ensure_ascii=False)
+    assert result.status == "completed"
+    assert all(value not in transmitted for value in synthetic_contacts)
+    assert all(value not in returned for value in synthetic_contacts)
+    assert "[已隐去邮箱]" in transmitted
+
+
+def test_unrecognized_address_like_tool_result_blocks_followup_model_call():
+    from ecommerce_agent_platform.context.agent_orchestrator.tools import ToolOutcome
+
+    class AddressDataDispatcher:
+        def dispatch(self, *args, **kwargs):
+            return ToolOutcome(
+                "success",
+                {"かくう区かくう町1丁目2-3": "synthetic note"},
+                ({"label": "synthetic fixture"},),
+                "not_requested",
+            )
+
+    client = ScriptedClient([{
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [{
+            "id": "call-address-result",
+            "type": "function",
+            "function": {
+                "name": "agent_profit_reconciliation",
+                "arguments": "{\"dataset_id\":\"normal\"}",
+            },
+        }],
+    }])
+    result = AgentOrchestrator(client=client, dispatcher=AddressDataDispatcher()).handle_turn(
+        "分析合成数据",
+        simulation_selected=True,
+    )
+
+    assert result.status == "address_data_blocked"
+    assert result.error_code == "address_redaction_uncertain"
+    assert len(client.requests) == 1
+    assert result.tool_calls == ()
+    assert "かくう区" not in result.text
+
+
+def test_pending_human_review_survives_later_ordinary_cross_module_result():
+    from ecommerce_agent_platform.context.agent_orchestrator.tools import ToolOutcome
+
+    class ApprovalDispatcher:
+        def dispatch(self, name, *args, **kwargs):
+            approval = "pending_human_review" if name == "agent_customer_service" else "not_requested"
+            return ToolOutcome(
+                "success",
+                {"synthetic_module": name},
+                ({"label": "synthetic fixture"},),
+                approval,
+            )
+
+    client = ScriptedClient([
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call-customer-review",
+                    "type": "function",
+                    "function": {
+                        "name": "agent_customer_service",
+                        "arguments": "{\"operation\":\"analyze_ticket\",\"ticket_id\":\"SYNTH-TICKET-001\"}",
+                    },
+                },
+                {
+                    "id": "call-ordinary-result",
+                    "type": "function",
+                    "function": {
+                        "name": "agent_profit_reconciliation",
+                        "arguments": "{\"dataset_id\":\"normal\"}",
+                    },
+                },
+            ],
+        },
+        {"role": "assistant", "content": "客服事项仍需人工复核。"},
+    ])
+    result = AgentOrchestrator(client=client, dispatcher=ApprovalDispatcher()).handle_turn(
+        "检查合成工单并分析利润",
+        simulation_selected=True,
+    )
+
+    assert [call.approval_status for call in result.tool_calls] == ["pending_human_review", "not_requested"]
+    assert result.approval_status == "pending_human_review"
+    assert result.to_dict()["approval_status"] == "pending_human_review"
+
+
+def test_simulation_selection_rejects_truthy_and_falsy_non_boolean_values():
+    client = ScriptedClient([])
+    orchestrator = AgentOrchestrator(client=client)
+
+    for value in ("false", "true", 1):
+        result = orchestrator.handle_turn("查看合成库存", simulation_selected=value)
+        assert result.status == "invalid_input"
+        assert result.error_code == "invalid_simulation_selection"
+        assert result.mode == "live"
+        assert result.to_dict()["is_mock"] is False
+
+    assert client.requests == []

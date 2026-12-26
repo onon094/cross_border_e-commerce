@@ -16,14 +16,18 @@
 
 买家邮箱、电话、地址在模型请求、对话历史、工具参数和返回结果中脱敏；带 `SKU`、`ASIN`、订单/工单等明确标签的数字标识会保留。侦测到权限绕过/立即退款类提示注入时会在调用模型和工具前拦截。必填信息缺失时返回澄清问题；不在 allowlist 的工具（包括退款、消息发送）会被拒绝。
 
+## 独立审查后的安全加固
+
+日本格式地址及带标签的地址字段会被脱敏；字典键和值、工具来源标签也会递归脱敏。若当前消息、历史、工具参数或工具结果中仍有无法可靠处理的地址样式，工作台会在向模型继续传递前 fail-closed，并只返回通用安全提示。`simulation_selected` 仅接受布尔值；字符串 `"false"` 等非布尔值不会启用模拟模式。跨模块结果中只要存在客服 `pending_human_review`，最终审批状态就保留人工复核要求。
+
 ## UI 对接约定
 
 聊天请求可将 UI 的 `message`、`conversation_id`、`mode` 传给 `AgentOrchestrator.handle_turn(...)`，再调用 `AgentResponse.to_dict()` 返回 JSON。当前 `mock` 是唯一可运行的业务数据模式；`erp`、`online`、`import` 尚未接入，会返回 `mode_not_available` 且不切换到模拟数据。DeepSeek key 缺失时返回 `missing_api_key`；超时/网络错误也分别返回，不切换模式。
 
 ## 验证
 
-- 定向测试：20 passed，1 skipped；覆盖路由、跨模块、缺参澄清、非法工具/参数、注入、PII、模拟门控、提案-only 广告及客户端错误。
-- 完整回归：982 passed，1 skipped（真实 DeepSeek 对话测试因当前环境未配置 API key 而跳过），合计 983 项。
+- 安全定向测试：19 passed；覆盖合成日本地址脱敏与 fail-closed、字典键/来源标签脱敏、模拟选择类型校验和跨模块审批状态。
+- 相关测试：26 passed，1 skipped；完整离线回归：991 passed，1 skipped，共 992 项。DeepSeek API key 在运行前已移除，真实对话测试跳过；未发起真实 API 调用。
 - 本轮未部署服务器。
 
 ## 交付文件
