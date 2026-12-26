@@ -324,6 +324,13 @@ class AgentToolDispatcher:
                     "source": item.get("source"),
                     "is_mock": False,
                     "mode": "online",
+                    "source_mode": item.get("mode"),
+                    "status": item.get("status"),
+                    "error_code": item.get("error_code"),
+                    "http_status": item.get("http_status"),
+                    "retry_after_seconds": item.get("retry_after_seconds"),
+                    "cached": bool(item.get("cached")),
+                    "dependency_missing": item.get("dependency_missing"),
                     "updated_at": item.get("collected_at"),
                 })
         if not sources:

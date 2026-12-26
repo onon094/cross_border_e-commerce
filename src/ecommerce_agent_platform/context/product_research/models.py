@@ -142,11 +142,17 @@ class TrendSeries:
 @dataclass
 class SourceStatus:
     source: str  # amazon / google_trends
-    mode: str  # 实时 / 缓存 / 模拟
+    mode: str  # 实时 / 缓存 / 模拟 / 失败
     collected_at: str
     failure_reason: str | None = None
     simulated: bool = False
     status: str = "ok"  # ok/pending_verification/stop/error
+    error_code: str | None = None
+    http_status: int | None = None
+    retry_after_seconds: int | None = None
+    cached: bool = False
+    elapsed_ms: int | None = None
+    dependency_missing: str | None = None
 
     def label(self) -> str:
         base = f"{self.source}：{self.mode}（采集时间 {self.collected_at}）"

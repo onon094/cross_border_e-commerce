@@ -44,17 +44,22 @@ _ONLINE_MISSING_WARNINGS = [
 
 
 def _envelope(status: str, data, mode: str, source: str,
-              completeness: str, warnings: list) -> dict:
+              completeness: str, warnings: list,
+              *, cache_hit: bool = False, partial_success: bool = False) -> dict:
+    meta = {
+        "mode": mode,
+        "source": source,
+        "updated_at": now_iso(),
+        "completeness": completeness,
+        "warnings": list(warnings),
+    }
+    if mode == "online":
+        meta["cache_hit"] = bool(cache_hit)
+        meta["partial_success"] = bool(partial_success)
     return {
         "status": status,
         "data": data,
-        "meta": {
-            "mode": mode,
-            "source": source,
-            "updated_at": now_iso(),
-            "completeness": completeness,
-            "warnings": list(warnings),
-        },
+        "meta": meta,
     }
 
 
@@ -142,7 +147,13 @@ def handle_online_research(payload: dict | None, amazon_crawler=None,
         "sources": [{"source": s.source, "mode": s.mode, "status": s.status,
                      "collected_at": s.collected_at,
                      "failure_reason": s.failure_reason,
-                     "simulated": s.simulated} for s in result.statuses],
+                     "simulated": s.simulated,
+                     "error_code": s.error_code,
+                     "http_status": s.http_status,
+                     "retry_after_seconds": s.retry_after_seconds,
+                     "cached": bool(s.cached),
+                     "elapsed_ms": s.elapsed_ms,
+                     "dependency_missing": s.dependency_missing} for s in result.statuses],
         "candidates": [c.to_dict() for c in result.candidates],
         "trend": result.trend.to_dict(),
         "steps": [{"index": s.index, "name": s.name, "status": s.status,
@@ -168,19 +179,24 @@ def handle_online_research(payload: dict | None, amazon_crawler=None,
 
     source = ("online:amazon+google_trends" if mode == "online"
               else "mock:product_research_demo")
+    cache_hit = any(s.cached for s in result.statuses)
+    ok_sources = [s for s in result.statuses if s.status == "ok"]
     if mode == "online" and source_failures:
         # 在线失败：报错、不填模拟、不给经营建议；单源失败保留另一源真实数据
         completeness = ("missing" if len(source_failures) == 2 else "partial")
-        return _envelope("error", data, mode, source, completeness, warnings)
+        return _envelope(
+            "error", data, mode, source, completeness, warnings,
+            cache_hit=cache_hit, partial_success=bool(ok_sources),
+        )
     if mode == "mock" and not result.contains_simulated:
         return _envelope("pending_verification", data, mode, source,
                          "missing", warnings)
     if profit.status != "ok" or score.status != "ok" \
             or result.recommendation == "待核实":
         return _envelope("pending_verification", data, mode, source,
-                         "partial", warnings)
+                         "partial", warnings, cache_hit=cache_hit)
     completeness = "partial" if warnings else "complete"
-    return _envelope("ok", data, mode, source, completeness, warnings)
+    return _envelope("ok", data, mode, source, completeness, warnings, cache_hit=cache_hit)
 
 
 # 语义别名：SWE 路由也可按模式分发到同一处理函数

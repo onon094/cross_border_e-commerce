@@ -120,8 +120,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(svc.product_research(body))
             elif path == "/api/product-research/export-markdown":
                 ds = params.get("dataset") or "normal"
-                if ds not in ("normal", "missing"):
-                    raise svc.ApiError("dataset 只能是 normal 或 missing")
+                if ds not in ("normal", "missing", "online"):
+                    raise svc.ApiError("dataset 只能是 normal、missing 或 online")
                 md = svc.product_research_markdown(ds).encode("utf-8")
                 self._send(200, md, "text/markdown; charset=utf-8",
                            {"Content-Disposition": f'attachment; filename="product_research_{ds}.md"'})
