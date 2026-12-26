@@ -1,0 +1,271 @@
+"""选品调研九步流水线（正式任务书口径）：
+1 市场概览 2 趋势分析 3 类目穿透 4 竞品分析 5 评论分析
+6 关键词研究 7 利润测算 8 供应商寻源 9 综合评分
+断网可完整走九步；趋势下行先判同比/季节性，证据不足标待核实继续演示，不自动淘汰；
+利润率低于目标线只提示不提前终止（与旧流程差异见交付报告）。
+样本不能视作完整市场容量/真实销量；估算值一律标注；供应商只是线索未审核。
+"""
+from __future__ import annotations
+from collections import Counter
+from dataclasses import dataclass, field
+from decimal import Decimal
+
+from .models import Candidate, TrendSeries, now_iso, validate_date
+from .money import Money, format_money, format_percent, to_decimal
+from .profit import calculate_profit
+from .providers import collect_sources, load_mock_extras
+from .scoring import score_dimensions
+
+STEP_NAMES = ["市场概览", "趋势分析", "类目穿透", "竞品分析", "评论分析",
+              "关键词研究", "利润测算", "供应商寻源", "综合评分"]
+
+
+@dataclass
+class ResearchInput:
+    keyword: str = "pet water fountain"
+    marketplace: str = "US"
+    currency: str = "USD"
+    online: bool = False
+    store_id: str = "store-A"
+    as_of: str = "2026-12-26"
+    sale_price: Money | None = None          # 缺省取主竞品价；演示验收可显式给 30 USD
+    target_profit: Money | None = None
+    fees: dict = field(default_factory=dict)  # {佣金/FBA/头程/广告/退货/其他费用: Money}
+    actual_quote: Money | None = None
+    fx_rate: Decimal | None = None
+    dimension_scores: dict | None = None      # 五维证据分；缺任一维 → 待核实不硬打分
+    amazon_timeout: float = 15.0
+    trends_timeout: float = 15.0
+
+
+@dataclass
+class StepResult:
+    index: int
+    name: str
+    status: str  # ok/pending_verification/stop/error
+    summary: str
+    details: dict = field(default_factory=dict)
+    missing: list = field(default_factory=list)
+
+
+@dataclass
+class ResearchResult:
+    keyword: str
+    marketplace: str
+    as_of: str
+    overall_label: str  # 含模拟 / 实时
+    contains_simulated: bool
+    statuses: list
+    candidates: list
+    trend: TrendSeries
+    steps: list
+    profit: object
+    score: object
+    missing_all: list
+    recommendation: str
+    generated_at: str
+
+
+def _median_dec(values: list[Decimal]) -> Decimal | None:
+    if not values:
+        return None
+    s = sorted(values)
+    n = len(s)
+    return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / Decimal(2)
+
+
+def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
+                 extras: dict | None = None) -> ResearchResult:
+    validate_date(inp.as_of)
+    collected = collect_sources(inp.keyword, inp.marketplace, online=inp.online,
+                                amazon_crawler=amazon_crawler, trends_provider=trends_provider,
+                                amazon_timeout=inp.amazon_timeout, trends_timeout=inp.trends_timeout)
+    candidates: list[Candidate] = collected["candidates"]
+    trend: TrendSeries = collected["trend"]
+    extras = extras if extras is not None else load_mock_extras()
+    extras_simulated = bool(extras.get("simulated", True)) if extras else False
+    contains_simulated = collected["contains_simulated"] or extras_simulated
+    overall = "含模拟" if contains_simulated else "实时"
+    steps: list[StepResult] = []
+
+    # 1 市场概览
+    prices = [c.price.amount for c in candidates if c.price and c.price.currency == inp.currency]
+    brands = Counter(c.brand for c in candidates if c.brand)
+    brand_missing = sum(1 for c in candidates if not c.brand)
+    top_brand_share = None
+    if brands and sum(brands.values()):
+        top_brand_share = Decimal(brands.most_common(1)[0][1]) / Decimal(sum(brands.values()))
+    m1 = []
+    if not prices: m1.append("样本价格缺失，价格带待核实")
+    if brand_missing: m1.append(f"{brand_missing} 个样本品牌缺失，品牌集中度仅按已知品牌样本估算（标注估算）")
+    steps.append(StepResult(1, STEP_NAMES[0], "ok" if prices else "pending_verification",
+        f"样本量 {len(candidates)}（搜索样本，非完整市场容量/真实销量）；"
+        + (f"价格带 {format_money(min(prices), inp.currency)}–{format_money(max(prices), inp.currency)}，"
+           f"中位价 {format_money(_median_dec(prices), inp.currency)}" if prices else "价格带待核实")
+        + (f"；头部品牌样本占比（估算）{format_percent(top_brand_share)}" if top_brand_share is not None else "；品牌集中度待核实"),
+        {"sample_size": len(candidates),
+         "price_min": str(min(prices)) if prices else None,
+         "price_max": str(max(prices)) if prices else None,
+         "price_median": str(_median_dec(prices)) if prices else None,
+         "currency": inp.currency, "brands": dict(brands),
+         "top_brand_share_estimate": str(top_brand_share) if top_brand_share is not None else None,
+         "sales_volume": None, "note": "样本不能视作完整市场容量/真实销量"}, m1))
+
+    # 2 趋势分析（下行先判季节性，不自动淘汰）
+    vals = [p.value for p in trend.points if p.value is not None]
+    direction = trend.direction
+    if direction is None and len(vals) >= 6:
+        third = max(1, len(vals) // 3)
+        head, tail = sum(vals[:third]) / third, sum(vals[-third:]) / third
+        direction = "上行" if tail > head * 1.1 else ("下行" if tail < head * 0.9 else "平稳")
+    m2, trend_status, eliminated = [], "ok", False
+    if direction == "下行" and not (trend.yoy_evidence and trend.seasonality_evidence):
+        trend_status = "pending_verification"
+        m2.append("趋势下行但同比/季节性证据不足，标待核实，不自动淘汰，继续九步演示")
+    if trend.yoy_growth is None:
+        m2.append("同比增长率缺失（null），待核实，不编造")
+    peak = trend.peak_months or ([{"month": max(trend.points, key=lambda p: p.value or -1).date[:7],
+                                    "value": max(vals)}] if vals else [])
+    steps.append(StepResult(2, STEP_NAMES[1], trend_status,
+        f"相对热度方向：{direction or '待核实'}（指数非销量）；"
+        f"增长率 {format_percent(trend.growth_rate) if trend.growth_rate is not None else '待核实'}；"
+        f"峰值月份 {peak if peak else '待核实'}；同比 {format_percent(trend.yoy_growth) if trend.yoy_growth is not None else '待核实'}",
+        {"direction": direction, "growth": str(trend.growth_rate) if trend.growth_rate is not None else None,
+         "yoy_growth": str(trend.yoy_growth) if trend.yoy_growth is not None else None,
+         "peak_months": peak, "eliminated": eliminated,
+         "monthly": [{"date": p.date, "value": p.value} for p in trend.points],
+         "note": "Google Trends 为相对热度指数，不冒充实际销量"}, m2))
+
+    # 3 类目穿透（细分类目/机会/竞争门槛；BSR/规模为估算须标注，缺失待核实）
+    cat = extras.get("category") or {}
+    m3 = []
+    if not cat:
+        m3.append("细分类目数据缺失，类目穿透待核实")
+    if cat.get("bsr_estimate") is None:
+        m3.append("类目 BSR/规模无真实证据，待核实（估算值须标注，不编造）")
+    steps.append(StepResult(3, STEP_NAMES[2], "ok" if cat else "pending_verification",
+        f"细分类目：{cat.get('subcategories') or '待核实'}；机会：{cat.get('opportunities') or '待核实'}；"
+        f"竞争门槛：{cat.get('barriers') or '待核实'}",
+        {"category": cat or None, "bsr_estimate": cat.get("bsr_estimate"),
+         "note": "类目 BSR/规模为估算，须标注"}, m3))
+
+    # 4 竞品分析
+    top = sorted(candidates, key=lambda c: (c.rank is None, c.rank or 0))[:5]
+    m4 = []
+    for c in top:
+        miss = c.missing_fields()
+        if miss:
+            m4.append(f"{c.asin or '未知ASIN'} 缺：{'、'.join(miss)}")
+    steps.append(StepResult(4, STEP_NAMES[3], "ok" if top else "pending_verification",
+        f"Top 竞品 {len(top)} 个（按搜索排名展示，排名不推销量；竞品估算销量无证据恒 null）",
+        {"competitors": [c.to_dict() for c in top]}, m4))
+
+    # 5 评论分析（词典情感置信度低须标注；无真实评论不编造）
+    reviews = extras.get("reviews") or {}
+    m5 = []
+    if not reviews:
+        m5.append("无真实评论数据，好评原因/差评痛点待核实，不编造评论依据")
+    steps.append(StepResult(5, STEP_NAMES[4], "ok" if reviews else "pending_verification",
+        (f"好评原因：{reviews.get('positive_reasons')}；差评痛点：{reviews.get('pain_points')}；"
+         f"未满足需求：{reviews.get('unmet_needs')}；差异化：{reviews.get('differentiation')}；"
+         "（词典情感置信度低，须标注）") if reviews else "评论分析待核实（无真实评论，不编造）",
+        {"reviews": reviews or None, "sentiment_confidence": "low"}, m5))
+
+    # 6 关键词研究（搜索量/CPC 为估算须标注）
+    kws = extras.get("keywords") or {}
+    m6 = []
+    if not kws:
+        m6.append("关键词数据缺失，核心词/长尾词待核实")
+    if kws and kws.get("search_volume_estimate") is None:
+        m6.append("关键词搜索量/CPC 无真实证据，待核实（估算须标注）")
+    steps.append(StepResult(6, STEP_NAMES[5], "ok" if kws else "pending_verification",
+        f"核心词：{kws.get('core') or inp.keyword}；长尾词：{kws.get('long_tail') or '待核实'}；"
+        f"意图：{kws.get('intent') or '待核实'}；竞争机会：{kws.get('opportunity') or '待核实'}",
+        {"keywords": kws or None, "note": "搜索量/CPC 为估算，须标注"}, m6))
+
+    # 7 利润测算
+    sale = inp.sale_price
+    if sale is None and top and top[0].price:
+        sale = top[0].price
+    profit = calculate_profit(sale, inp.target_profit, inp.fees, inp.actual_quote, inp.fx_rate)
+    m7 = list(profit.missing)
+    warn7 = list(profit.warnings)
+    if profit.profit_margin is not None and profit.profit_margin < Decimal("0.25"):
+        warn7.append(f"利润率 {format_percent(profit.profit_margin)} 低于 25% 目标线，仅提示不提前终止（与旧流程差异见报告）")
+    steps.append(StepResult(7, STEP_NAMES[6], profit.status,
+        "；".join(profit.summary_lines()) or "利润待核实",
+        {"sale_price": sale.display() if sale else None,
+         "max_purchase_price": profit.max_purchase_price.display() if profit.max_purchase_price else None,
+         "net_profit": profit.net_profit.display() if profit.net_profit else None,
+         "profit_margin": format_percent(profit.profit_margin) if profit.profit_margin is not None else None,
+         "fee_breakdown": {k: v.display() for k, v in profit.fee_breakdown.items()}},
+        m7 + warn7))
+
+    # 8 供应商寻源（只是线索未审核）
+    suppliers = extras.get("suppliers") or []
+    m8 = []
+    if not suppliers:
+        m8.append("无供应商线索，报价/MOQ/交期待核实")
+    sup_summary = "供应商只是线索、未审核；" + ("；".join(
+        f"{s.get('name')} 报价 {s.get('quote')} {s.get('currency')}、MOQ {s.get('moq')}、交期 {s.get('lead_time_days')} 天、风险 {s.get('risk')}"
+        for s in suppliers) if suppliers else "待核实")
+    # 资金占用演示样例（演示假设）：报价40元×MOQ500=20000；试销100多备400占用16000
+    capital_note = None
+    for s in suppliers:
+        if s.get("quote") is not None and s.get("moq"):
+            total = to_decimal(str(s["quote"])) * int(s["moq"])
+            capital_note = f"首批资金占用（演示假设）：{s['quote']} {s.get('currency')} × MOQ {s['moq']} = {format_money(total, s.get('currency') or 'CNY')}"
+    steps.append(StepResult(8, STEP_NAMES[7], "ok" if suppliers else "pending_verification",
+        sup_summary + (f"；{capital_note}" if capital_note else ""),
+        {"suppliers": suppliers or None, "capital_note": capital_note,
+         "note": "供应商只是线索未审核"}, m8))
+
+    # 9 综合评分
+    score = score_dimensions(inp.dimension_scores)
+    steps.append(StepResult(9, STEP_NAMES[8], score.status,
+        (f"总分 {score.total}（市场需求30/趋势15/竞争25/利润20/供应链10），等级 {score.grade}，"
+         f"建议：{score.recommendation}；评分是筛选起点") if score.total is not None
+        else f"证据不足不硬打分：总分 null、等级待核实、建议待核实；缺：{'、'.join(score.missing)}",
+        {"total": str(score.total) if score.total is not None else None,
+         "grade": score.grade, "recommendation": score.recommendation,
+         "dimension_scores": {k: str(v) if v is not None else None for k, v in score.dimension_scores.items()}},
+        list(score.missing)))
+
+    missing_all = []
+    for s in steps:
+        for m in s.missing:
+            missing_all.append(f"第{s.index}步{ s.name}：{m}")
+    return ResearchResult(inp.keyword, inp.marketplace, inp.as_of, overall, contains_simulated,
+                          collected["statuses"], candidates, trend, steps, profit, score,
+                          missing_all, score.recommendation, now_iso())
+
+
+def export_markdown(result: ResearchResult) -> str:
+    lines = [
+        f"# 选品调研报告：{result.keyword}（{result.marketplace} 站）",
+        "",
+        f"- 业务日 as_of：{result.as_of}；生成时间：{result.generated_at}",
+        f"- 数据标注：**{result.overall_label}**" + ("（含模拟来源，绝不把模拟数据当真实数据）" if result.contains_simulated else ""),
+        "- 分源状态：",
+    ]
+    for s in result.statuses:
+        lines.append(f"  - {s.label()}")
+    lines += ["", "## 九步结果", ""]
+    for s in result.steps:
+        lines.append(f"### {s.index}. {s.name}（{s.status}）")
+        lines.append(s.summary)
+        lines.append("")
+    lines += ["## 竞品对比（排名不推销量，销量无证据为 null）", "",
+              "| ASIN | 标题 | 品牌 | 价格 | 评分 | 评论数 | 链接 |",
+              "|---|---|---|---|---|---|---|"]
+    for c in result.candidates[:10]:
+        lines.append(f"| {c.asin or '待核实'} | {c.title or '待核实'} | {c.brand or '待核实'} | "
+                     f"{c.price.display() if c.price else '待核实'} | "
+                     f"{c.rating if c.rating is not None else '待核实'} | "
+                     f"{c.review_count if c.review_count is not None else '待核实'} | {c.url or '待核实'} |")
+    lines += ["", "## 缺项清单（null/待核实，不补零）", ""]
+    lines += [f"- {m}" for m in result.missing_all] or ["- 无"]
+    lines += ["", f"## 选品建议：{result.recommendation}", "",
+              "评分是筛选起点；样本非完整市场容量；Trends 指数非销量；供应商只是线索未审核。",
+              "全程模拟演示，不下真单。"]
+    return "\n".join(lines) + "\n"
