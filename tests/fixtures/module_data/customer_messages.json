@@ -1,0 +1,15 @@
+{
+  "updated_at": "2026-12-26T16:00:00+08:00",
+  "items": [
+    {
+      "ticket_id": "CS-1001",
+      "store_id": "store-A",
+      "sku_key": "store-A_T恤_白_M",
+      "received_at": "2026-12-12T10:30:00+08:00",
+      "buyer_message": "这款白色T恤的M码偏小，想了解可以如何处理。",
+      "order_id": "ORD-000001",
+      "category": "clothing",
+      "sale_region": "US"
+    }
+  ]
+}

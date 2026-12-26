@@ -1,0 +1,2 @@
+store_id,warehouse_id,sku_key,quantity,available,batch_no
+store-A,US-FBA-01,store-A_T恤_白_M,30,28,B-001

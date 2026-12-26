@@ -1,0 +1,4 @@
+store_id,order_id,line_id,sku_key,warehouse_id,business_date,currency,qty,list_amount
+store-A,ORD-000009,1,store-A_T恤_白_M,US-FBA-01,2026-13-40,USD,1,19.99
+store-A,ORD-000010,1,store-A_T恤_白_M,US-FBA-01,2026-12-03,ZZZ,1,19.99
+,ORD-000011,1,store-A_T恤_白_M,US-FBA-01,2026-12-03,USD,1,19.99

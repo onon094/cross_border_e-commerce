@@ -1,0 +1,10 @@
+{
+  "updated_at": "2026-12-26T16:00:00+08:00",
+  "items": [
+    {"id": "FXH-1", "order_sn": "ORD-000001", "fx_rate": "7.00", "fx_date": "2026-12-03", "fx_source": "erp_history", "direction": "1 USD = rate CNY", "from_currency": "USD", "to_currency": "CNY"},
+    {"id": "FXH-2", "order_sn": "ORD-000002", "fx_rate": "7.00", "fx_date": "2026-12-04", "fx_source": "erp_history", "direction": "1 USD = rate CNY", "from_currency": "USD", "to_currency": "CNY"}
+  ],
+  "total": 2,
+  "limit": 100,
+  "offset": 0
+}

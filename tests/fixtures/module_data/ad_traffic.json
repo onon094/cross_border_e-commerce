@@ -1,0 +1,44 @@
+{
+  "updated_at": "2026-12-26T16:00:00+08:00",
+  "items": [
+    {
+      "id": "AD-0001",
+      "store_id": "store-A",
+      "sku": "store-A_T恤_白_M",
+      "campaign_id": "CMP-1",
+      "business_date": "2026-12-10",
+      "keyword_text": "white t shirt",
+      "search_term": "white t shirt",
+      "placement": "top_of_search",
+      "attribution_window_days": 7,
+      "impressions": 10000,
+      "clicks": 200,
+      "attributed_orders": 20,
+      "spend_cents": 10000,
+      "attributed_sales_cents": 80000,
+      "currency": "USD",
+      "window_matured": true
+    },
+    {
+      "id": "AD-0002",
+      "store_id": "store-A",
+      "sku": "store-A_T恤_白_M",
+      "campaign_id": "CMP-1",
+      "business_date": "2026-12-11",
+      "keyword_text": "brand tshirt",
+      "search_term": "brand tshirt",
+      "placement": "product_page",
+      "attribution_window_days": 7,
+      "impressions": 4000,
+      "clicks": 80,
+      "attributed_orders": 8,
+      "spend_cents": 2500,
+      "attributed_sales_cents": 5000,
+      "currency": "USD",
+      "window_matured": true
+    }
+  ],
+  "total": 2,
+  "limit": 100,
+  "offset": 0
+}

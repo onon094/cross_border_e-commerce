@@ -1,0 +1,15 @@
+{
+  "default_mode": "mock",
+  "modes": ["erp", "online", "import", "mock"],
+  "erp_label": "教学 ERP",
+  "default_limit": 100,
+  "max_limit": 200,
+  "sales_orders_require_filter": true,
+  "knowledge_search_path": "/data-lab/knowledge/search",
+  "knowledge_status_path": "/data-lab/knowledge/status",
+  "knowledge_timeout_seconds": 10,
+  "import_store": "memory",
+  "supported_import_kinds": ["orders", "inventory", "advertising", "settlements", "customer_messages"],
+  "supported_currencies": ["USD", "CNY", "EUR", "GBP", "JPY"],
+  "notes": "Secrets are loaded only from server-side environment variables. ERP Bearer tokens and knowledge X-API-Key are configured separately."
+}

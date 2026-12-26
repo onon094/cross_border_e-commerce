@@ -1,0 +1,9 @@
+{
+  "updated_at": null,
+  "items": [
+    {"id": "INV-1", "invoice_no": "INV-1", "invoice_type": "sales", "amount": "19.99", "currency": "USD", "invoice_date": "2026-12-03"}
+  ],
+  "total": 1,
+  "limit": 100,
+  "offset": 0
+}

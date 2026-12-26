@@ -1,0 +1,50 @@
+{
+  "updated_at": "2026-12-26T16:00:00+08:00",
+  "total": 2,
+  "limit": 100,
+  "offset": 0,
+  "items": [
+    {
+      "order_sn": "ORD-000001",
+      "store_id": "store-A",
+      "store_name": "store-A",
+      "shipping_warehouse": "US-FBA-01",
+      "order_time": "2026-12-03T10:15:00+08:00",
+      "currency": "USD",
+      "amount": "19.99",
+      "status_text": "已发货",
+      "fulfillment_status": "fulfilled",
+      "item_list": [
+        {"line_id": "1", "sku": "store-A_T恤_白_M", "quantity": 1, "unit_price": "19.99"}
+      ],
+      "economics": {
+        "paid_cents": 1999,
+        "refund_cents": 0,
+        "fee_cents": 300,
+        "settlement_cents": 1699,
+        "cogs_amount": "8.00",
+        "cogs_currency": "CNY",
+        "fulfillment_fee": "2.00",
+        "ad_fee": "1.50"
+      }
+    },
+    {
+      "order_sn": "ORD-000002",
+      "store_id": "store-A",
+      "store_name": "store-A",
+      "shipping_warehouse": "US-FBA-01",
+      "order_time": "2026-12-04T11:00:00+08:00",
+      "currency": "USD",
+      "amount": "19.99",
+      "item_list": [
+        {"line_id": "1", "sku": "store-A_T恤_白_M", "quantity": 1, "unit_price": "19.99"},
+        {"line_id": "2", "sku": "store-A_T恤_白_M", "quantity": 1, "unit_price": "19.99"}
+      ],
+      "economics": {
+        "paid_cents": 3998,
+        "cogs_amount": "16.00",
+        "cogs_currency": "CNY"
+      }
+    }
+  ]
+}

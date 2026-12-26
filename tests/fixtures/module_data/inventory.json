@@ -1,0 +1,7 @@
+{
+  "updated_at": "2026-12-26T16:00:00+08:00",
+  "items": [
+    {"store_id": "store-A", "warehouse_id": "US-FBA-01", "sku": "store-A_T恤_白_M", "sku_key": "store-A_T恤_白_M", "quantity": 30, "available": 28, "batch_no": "B-001"}
+  ],
+  "total": 1
+}
