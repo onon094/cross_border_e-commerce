@@ -8,7 +8,7 @@
 - 本报告区分 **离线自动化测试**、**本机 HTTP 实测**、**真实外部验证**。未部署服务器，未推送 `main` / `feat/mvp-integration-demo` / 各功能分支，未做真实业务写入。
 - 本轮为 Codex 对 `2f78cedaf1e8417e7bb6e7a4798bfb72c7075ea5` 验收后的集中返修。未提交验收附件。
 
-最终分支 SHA 以推送后的 `git rev-parse HEAD` 为准，见文末。
+本轮返修提交：`80af581ba2425bf1c8696214a049b39670684b70`。最终分支 SHA 见文末。
 
 ## 1. 合并记录
 
@@ -142,4 +142,5 @@ PYTHONPATH=src python -X utf8 -m pytest -q
 
 ## 8. 最终 SHA
 
-推送后以 `integration/phase3-demo` 的完整 HEAD 为准。验收时请直接读取远端 SHA。
+- 本轮返修提交：`80af581ba2425bf1c8696214a049b39670684b70`
+- 报告补记后的最终 SHA 以推送后的 `integration/phase3-demo` HEAD 为准，验收时请直接读取远端完整 SHA。
