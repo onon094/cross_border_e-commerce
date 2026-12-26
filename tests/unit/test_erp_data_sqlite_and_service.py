@@ -14,7 +14,11 @@ from ecommerce_agent_platform.infrastructure.database.contracts import (
     normalize_filters,
     validate_envelope,
 )
-from ecommerce_agent_platform.infrastructure.database.service import DataService
+from ecommerce_agent_platform.infrastructure.database.service import (
+    ERP_CLIENT_UNCONFIGURED_CODE,
+    DataService,
+    build_erp_data_service_from_env,
+)
 from ecommerce_agent_platform.infrastructure.database.sqlite_store import SqliteDataStore
 from ecommerce_agent_platform.infrastructure.erp.readonly_client import (
     ErpReadOnlyClient,
@@ -224,3 +228,41 @@ def test_data_service_never_falls_back_to_mock_and_supports_swe_adapters(tmp_pat
         assert len(store.list_audit()) >= 6
     finally:
         store.close()
+
+
+def test_unconfigured_data_service_returns_unified_error_code(tmp_path: Path) -> None:
+    svc = DataService()
+    res = svc.read("sales_report", {"limit": 10, "offset": 0}, mode="erp")
+    assert res["status"] == "error"
+    assert res["reason_code"] == ERP_CLIENT_UNCONFIGURED_CODE == "erp_client_unconfigured"
+    assert res["meta"]["mode"] == "erp"
+    assert res["meta"]["is_mock"] is False
+    assert res["data"] == []
+
+    # 仅设置部分凭据 + SQLite 路径时，不装配 ERP 客户端且不回退 mock
+    db_file = tmp_path / "env_cache.sqlite3"
+    partial_svc = build_erp_data_service_from_env(
+        {
+            "ERP_BASE_URL": "https://erp.example.invalid/lingxing-erp",
+            "ERP_DATA_SQLITE_PATH": str(db_file),
+        }
+    )
+    try:
+        partial_res = partial_svc.read("products", {"sku_key": "DEMO-01"}, mode="erp")
+        assert partial_res["status"] == "error"
+        assert partial_res["reason_code"] == "erp_client_unconfigured"
+        assert partial_res["meta"]["is_mock"] is False
+    finally:
+        if partial_svc._sqlite_store is not None:
+            partial_svc._sqlite_store.close()
+
+    # 完整环境变量（使用虚假占位值，不发送网络请求）可装配 ErpReadOnlyClient
+    configured_svc = build_erp_data_service_from_env(
+        {
+            "ERP_BASE_URL": "https://erp.example.invalid/lingxing-erp",
+            "ERP_APP_ID": "fake-id",
+            "ERP_APP_SECRET": "fake-secret",
+        }
+    )
+    assert configured_svc._erp_client is not None
+    assert configured_svc._erp_client.base_url == "https://erp.example.invalid/lingxing-erp"

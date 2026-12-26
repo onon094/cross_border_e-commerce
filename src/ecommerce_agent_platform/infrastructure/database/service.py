@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import os
 from typing import Any
 
 from ecommerce_agent_platform.infrastructure.database.contracts import (
@@ -23,10 +24,14 @@ from ecommerce_agent_platform.infrastructure.database.contracts import (
     validate_mode,
 )
 from ecommerce_agent_platform.infrastructure.database.sqlite_store import SqliteDataStore
+from ecommerce_agent_platform.infrastructure.erp.auth_client import ErpAuthConfig
 from ecommerce_agent_platform.infrastructure.erp.readonly_client import (
     ErpReadOnlyClient,
     ErpReadOnlyError,
 )
+
+# 与 SWE DataGateway / test_module_data_adapters 对齐的对外标准错误码
+ERP_CLIENT_UNCONFIGURED_CODE = "erp_client_unconfigured"
 
 DatasetAdapter = Callable[[str, dict[str, Any]], dict[str, Any]]
 
@@ -120,8 +125,8 @@ class DataService:
                     dataset=norm_ds,
                     mode="erp",
                     source=f"erp:{norm_ds}",
-                    reason_code="erp_client_missing",
-                    message="未配置教学 ERP 只读客户端（不会自动切换 mock，请检查环境变量与证书）",
+                    reason_code=ERP_CLIENT_UNCONFIGURED_CODE,
+                    message="教学 ERP 客户端未配置（不会自动切换 mock，请检查环境变量与证书）",
                 )
             return self._invoke_and_finalize(
                 lambda ds, flt: self._erp_client.read_dataset(ds, flt),  # type: ignore[union-attr]
@@ -234,3 +239,36 @@ class DataService:
                 "from_cache": meta.get("from_cache", False),
             },
         )
+
+
+def build_erp_data_service_from_env(
+    environ: Mapping[str, str] | None = None,
+) -> DataService:
+    """按环境变量装配 DataService（仅读配置，导入或未配置时不联网、不回退 mock）。
+
+    环境变量：
+    - ERP_BASE_URL / ERP_APP_ID / ERP_APP_SECRET：三项齐全才装配 ErpReadOnlyClient；
+      任一缺失时返回 erp_client=None 的 DataService，erp 模式调用返回 erp_client_unconfigured。
+    - ERP_CA_BUNDLE（可选）：可信 CA/服务端证书路径（HTTPS 校验始终保持开启）。
+    - ERP_DATA_SQLITE_PATH（可选）：本地 SQLite 缓存与审计库路径。
+    """
+    env = os.environ if environ is None else environ
+    sqlite_path = env.get("ERP_DATA_SQLITE_PATH", "").strip()
+    sqlite_store = SqliteDataStore(sqlite_path) if sqlite_path else None
+
+    base_url = env.get("ERP_BASE_URL", "").strip()
+    app_id = env.get("ERP_APP_ID", "").strip()
+    app_secret = env.get("ERP_APP_SECRET", "").strip()
+    ca_bundle = env.get("ERP_CA_BUNDLE", "").strip() or None
+
+    if not (base_url and app_id and app_secret):
+        return DataService(erp_client=None, sqlite_store=sqlite_store)
+
+    auth_config = ErpAuthConfig(
+        base_url=base_url,
+        app_id=app_id,
+        app_secret=app_secret,
+        ca_bundle=ca_bundle,
+    )
+    erp_client = ErpReadOnlyClient(auth_config=auth_config)
+    return DataService(erp_client=erp_client, sqlite_store=sqlite_store)

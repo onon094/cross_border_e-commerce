@@ -3,8 +3,8 @@
 - **工作流**：`erp_data`（《跨境电商 Agent 平台三期开发任务书》）
 - **开发分支**：`feat/erp-data-layer`
 - **基准提交**：`feat/mvp-integration-demo @ 96dab7b0ffc041b1f15aac85a7b06699f01c94a5`
-- **交付日期**：2026-12-26
-- **测试基线变化**：`952 passed` → **`990 passed, 0 failed, 0 skipped`**（新增 38 项离线测试，耗时 57.95 秒，`EXTERNAL_NETWORK_ATTEMPTS=0`）
+- **交付日期**：2026-12-26（含 Codex 复验协同更新）
+- **测试基线变化**：`952 passed` → **`991 passed, 0 failed, 0 skipped`**（新增 39 项离线测试，全量耗时 53.95 秒，`EXTERNAL_NETWORK_ATTEMPTS=0`）
 
 ---
 
@@ -21,6 +21,7 @@
 | `src/ecommerce_agent_platform/infrastructure/database/sqlite_store.py` | 线程安全本地 SQLite 存储（`dataset_cache`、`import_records`、`audit_records`），保留原始 `source_updated_at` |
 | `src/ecommerce_agent_platform/infrastructure/database/service.py` | 统一门面 `DataService`（`read` / `register_adapter` / `register_mode_handler`），严禁自动降级 `mock` |
 | `config/erp_data/erp_config.example.json` | 脱敏配置示例（仅占位域名与环境变量名） |
+| `config/erp_data/swe_integration_guide.md` | SWE 集成协同说明（装配示例、`replenishment_bridge` 调用、错误码与筛选映射对齐、证书核查及 26 个接口逐条状态表） |
 | `tests/fixtures/erp_data/mock_erp_responses.json` | 离线脱敏测试夹具（字段名对齐《ERP接口测试记录.xlsx》，无真实 PII/IP/密钥） |
 | `tests/unit/test_erp_data_readonly_client.py` | 通用只读客户端离线单元测试 |
 | `tests/unit/test_erp_data_sqlite_and_service.py` | 契约信封、SQLite 隔离与 `DataService` 单元测试 |
@@ -150,12 +151,12 @@ python -X utf8 run_offline_pytest.py -q
 
 | 批次 | 结果 | 耗时 | 外网尝试 |
 |---|---|---:|---:|
-| `erp_data` 针对性测试 | **38 passed**（0 failed, 0 skipped） | 1.39s | `EXTERNAL_NETWORK_ATTEMPTS=0` |
-| 全量离线回归 | **990 passed**（0 failed, 0 skipped） | 57.95s | `EXTERNAL_NETWORK_ATTEMPTS=0` |
+| `erp_data` 针对性测试 | **39 passed**（0 failed, 0 skipped） | 1.17s | `EXTERNAL_NETWORK_ATTEMPTS=0` |
+| 全量离线回归 | **991 passed**（0 failed, 0 skipped） | 53.95s | `EXTERNAL_NETWORK_ATTEMPTS=0` |
 
 ### 2. 安全与仓库卫生扫描
 
-对全部 11 个新增代码/配置/夹具/测试文件执行正则扫描（检查服务器真实 IP、`app_secret` 明文、JWT、私钥、IPv4 字面量）并扫描仓库内 SQLite 文件：
+对全部 13 个 `erp_data` 新增代码/配置/协同文档/夹具/测试文件执行正则扫描（检查服务器真实 IP、`app_secret` 明文、JWT、私钥、IPv4 字面量）并扫描仓库内 SQLite 文件：
 - `SECRET_HITS=0`
 - `DB_FILES_IN_REPO=0`
 - 未修改任何现有受控文件。
@@ -188,7 +189,17 @@ var/
 
 ---
 
-## 五、交付状态
+## 五、Codex 复验后的 SWE 协同更新
+
+完整对接文档见 [swe_integration_guide.md](config/erp_data/swe_integration_guide.md)，本次补齐要点：
+1. **统一错误码**：`DataService.read(..., mode="erp")` 在 `erp_client=None` 时已由 `erp_client_missing` 统一改为 **`erp_client_unconfigured`**（常量 `ERP_CLIENT_UNCONFIGURED_CODE`），与 SWE `tests/unit/test_module_data_adapters.py::test_erp_without_client_returns_clear_error` 对齐；`status="error"`、`meta.is_mock=False`。
+2. **启动装配工厂**：在 `infrastructure/database/service.py` 新增无副作用工厂 `build_erp_data_service_from_env()`，缺配置时返回 `erp_client=None` 的 `DataService`（不抛启动异常、不回退 `mock`）；凭据齐全时构造开启 TLS 校验的 `ErpReadOnlyClient`。
+3. **接口签名与映射提示**：明确不要将 `ErpReadOnlyClient` 直接当作 SWE 的 `get(path, params)` 客户端注册，优先经 `register_data_service(...)` 统一调用；并显式列出 `store_id` / `warehouse_id` 参数映射差异（`inventory` 用 `store_id`，其他多数接口用 `store_name`；`warehouse_id` → `warehouse_name`）。
+4. **证书核查与 26 接口总表**：2026-12-26 本机核查无 `ERP_*` 环境变量、桌面三个目录均无 `.pem/.crt/.cer/.der` 证书文件；全部 26 个接口（17 个 xlsx 历史实测 HTTP 200、9 个无实测记录，本轮真实联调 **0/26**）均已在协同文档逐条列明阻塞原因。
+
+---
+
+## 六、交付状态
 
 - 仅推送功能分支 **`feat/erp-data-layer`**，未动 `main` 与 `feat/mvp-integration-demo`，未强推，未部署服务器。
 - 完成后停止，等待独立验收与后续联调指令。
