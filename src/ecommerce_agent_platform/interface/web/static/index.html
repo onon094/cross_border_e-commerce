@@ -366,6 +366,7 @@ const S = {
   rStep: 7, rSale: "30.00", rFees: "15.00", rTarget: "6.00", rQuote: "8.00",
   rSearch: "", rFilter: "all", rSel: null,
   scSku: "white", scWindow: "auto", scBudget: "10000.00", scSupplier: null,
+  scSkuKey: "", scWarehouse: "", scSafetyDays: "",
   scSearch: "", scFilter: "all", scSel: null, scDrafts: [],
   pfSearch: "", pfFilter: "all", pfSel: null,
   adAttr: "7d", adCur: "USD", adSearch: "", adFilter: "all", adSel: null, adDim: "keywords", adBlocks: [],
@@ -1373,7 +1374,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.drawer
 const LIVE = {
   on: false, checked: false, health: null,
   research: { normal: null, missing: null }, researchErr: null,
-  supply: null, supplyErr: null, scState: null,
+  supply: null, supplyErr: null, supplyCatalog: null, scState: null,
   profit: { key: null, data: null }, profitErr: null,
   ads: null, adsErr: null, cs: null, csErr: null, importResult: null, importErr: null,
   pfCur: "USD", auditOpen: true, busy: false, lastCalls: []
@@ -1426,15 +1427,60 @@ async function loadResearch(){
   try { LIVE.research[S.ds] = await apiPost("/api/product-research", researchBody()); LIVE.researchErr = null; }
   catch (e){ LIVE.researchErr = e.message; if (e.status !== 400) LIVE.research[S.ds] = null; }
 }
+async function loadSupplyCatalog(){
+  const mode = S.dataMode || "mock";
+  if (mode === "mock"){ LIVE.supplyCatalog = null; return; }
+  try { LIVE.supplyCatalog = await api("/api/supply-chain/catalog?mode=" + encodeURIComponent(mode)); }
+  catch (e){ LIVE.supplyCatalog = { status:"error", message: e.message, stores:[], warehouses:[], skus:[] }; }
+}
+function supplySelectorsHtml(){
+  const mode = S.dataMode || "mock";
+  if (mode === "mock"){
+    return '<span class="small muted">商品</span><div class="seg" id="scSkuSeg"><button data-sku="white" class="' + (S.scSku==="white"?"on":"") + '">白色 M 码 T 恤</button><button data-sku="red" class="' + (S.scSku==="red"?"on":"") + '">红色小码 T 恤</button></div>';
+  }
+  const cat = LIVE.supplyCatalog || {};
+  const stores = cat.stores || [];
+  const warehouses = cat.warehouses || [];
+  const skus = cat.skus || [];
+  const opt = (items, selected) => items.map(v => '<option value="' + esc(v) + '"' + (v === selected ? " selected" : "") + '>' + esc(v) + '</option>').join("");
+  const skuOpts = skus.map(r => r.sku_key).filter((v,i,a) => a.indexOf(v)===i);
+  return '<label class="ctl">店铺<select id="scStoreSel">' + opt(stores, S.store) + '</select></label>' +
+    '<label class="ctl">仓库<select id="scWarehouseSel">' + opt(warehouses, S.scWarehouse) + '</select></label>' +
+    '<label class="ctl">SKU<select id="scSkuKeySel">' + opt(skuOpts, S.scSkuKey) + '</select></label>' +
+    '<label class="ctl">安全天数<input id="scSafetyDays" data-field="scSafetyDays" value="' + esc(S.scSafetyDays) + '" placeholder="必填或由 ERP 提供"></label>';
+}
 async function loadSupply(){
+  const mode = S.dataMode || "mock";
   try {
-    LIVE.supply = await apiPost("/api/supply-chain/replenishment", {
-      dataset: S.ds, sku: S.scSku, budget_cny: S.scBudget, mode: S.dataMode || "mock",
-      store_id: (S.store && S.store !== "全部店铺") ? S.store : "",
-      warehouse_id: "US-FBA-01",
-      sku_key: S.scSku === "red" ? "TEE-RD-S" : "store-A_T恤_白_M"
-    });
-    LIVE.supplyErr = null;
+    if (mode !== "mock"){
+      await loadSupplyCatalog();
+      const cat = LIVE.supplyCatalog || {};
+      if (cat.status === "error" || !(cat.skus || []).length){
+        LIVE.supply = {
+          status: "error", is_mock: false, mode: mode, draft: null, recommendations_blocked: true,
+          message: cat.message || "当前模式没有可选店铺、仓库或 SKU，请先接入有效数据。",
+          meta: cat.meta || { mode: mode, is_mock: false, completeness: "missing" }
+        };
+        LIVE.supplyErr = LIVE.supply.message;
+        await loadScState();
+        return;
+      }
+      if (!S.scSkuKey || !S.scWarehouse || !S.store || S.store === "全部店铺"){
+        LIVE.supply = { status:"error", is_mock:false, mode:mode, draft:null, recommendations_blocked:true, message:"请选择店铺、仓库和 SKU 后再计算补货。系统不会改用演示预设。", meta:{ mode:mode, is_mock:false, completeness:"missing" } };
+        LIVE.supplyErr = LIVE.supply.message;
+        await loadScState();
+        return;
+      }
+      LIVE.supply = await apiPost("/api/supply-chain/replenishment", {
+        mode: mode, store_id: S.store, warehouse_id: S.scWarehouse, sku_key: S.scSkuKey,
+        budget_cny: S.scBudget, safety_days: S.scSafetyDays || undefined
+      });
+    } else {
+      LIVE.supply = await apiPost("/api/supply-chain/replenishment", {
+        dataset: S.ds, sku: S.scSku, budget_cny: S.scBudget, mode: "mock"
+      });
+    }
+    LIVE.supplyErr = (LIVE.supply && LIVE.supply.status === "error") ? (LIVE.supply.message || "读取失败") : null;
   } catch (e){ LIVE.supplyErr = e.message; }
   await loadScState();
 }
@@ -1629,8 +1675,12 @@ function renderSupplyLive(){
   if (!d) return pageHead("供应链与补货", "正在从 Python 业务层读取…", "") + '<div class="callout ' + (LIVE.supplyErr ? "err" : "info") + '">' + (LIVE.supplyErr ? "运行异常：" + esc(LIVE.supplyErr) : "加载中") + '</div>';
   if (d.status === "error" || d.recommendations_blocked || !d.calculation || !d.snapshot){
     let html = pageHead("供应链与补货", "按当前数据模式读取 · 失败不生成模拟草稿", "");
+    html += '<div class="toolbar card mb" style="border-radius:12px">' + supplySelectorsHtml() +
+      '<div class="field" style="flex-direction:row;align-items:center;gap:6px"><label for="scBudget" style="white-space:nowrap">预算上限</label><div class="suffix" style="width:130px"><input id="scBudget" data-field="scBudget" value="' + esc(S.scBudget) + '"><span>CNY</span></div></div>' +
+      '<button class="btn sm" id="scApplyBudget">按预算重算</button></div>';
     html += metaBanner(d.meta, d.message);
     html += '<div class="callout err mb"><b>补货建议已停止：</b>' + esc(d.message || LIVE.supplyErr || "读取失败") + '。不会自动改用模拟数据，也不会生成模拟草稿。</div>';
+    if (d.parameter_sources) html += '<div class="note">参数来源：预算 ' + esc(d.parameter_sources.budget_cny || "—") + ' · 安全天数 ' + esc(d.parameter_sources.safety_days || "—") + '</div>';
     return html;
   }
   const c = d.calculation, snap = d.snapshot, inv = snap.inventory || {};
@@ -1640,7 +1690,7 @@ function renderSupplyLive(){
   if (LIVE.supplyErr) html += '<div class="callout err mb"><b>运行异常：</b>' + esc(LIVE.supplyErr) + '（保留上一次后端结果）</div>';
 
   html += '<div class="toolbar card mb" style="border-radius:12px">' +
-    '<span class="small muted">商品</span><div class="seg" id="scSkuSeg"><button data-sku="white" class="' + (S.scSku==="white"?"on":"") + '">白色 M 码 T 恤</button><button data-sku="red" class="' + (S.scSku==="red"?"on":"") + '">红色小码 T 恤</button></div>' +
+    supplySelectorsHtml() +
     '<span class="small muted" style="margin-left:8px">本次试算</span><code class="small">' + esc(d.run_id) + '</code>' +
     '<div class="spacer"></div><div class="field" style="flex-direction:row;align-items:center;gap:6px"><label for="scBudget" style="white-space:nowrap">预算上限</label><div class="suffix" style="width:130px"><input id="scBudget" data-field="scBudget" value="' + esc(S.scBudget) + '"><span>CNY</span></div></div>' +
     '<button class="btn sm" id="scApplyBudget">按预算重算</button>' +
@@ -2113,9 +2163,13 @@ document.addEventListener("change", async (e) => {
   if (el.id === "aprUnauth"){ S.aprUnauth = el.checked; return; }
   if (el.id === "siteSel"){ e.stopImmediatePropagation(); S.site = el.value; await loadPage(); render(); return; }
   if (el.id === "storeSel"){ e.stopImmediatePropagation(); S.store = el.value; await loadPage(); render(); return; }
-  if (el.id === "dataModeSel"){ e.stopImmediatePropagation(); S.dataMode = el.value; LIVE.research = {}; LIVE.supply = null; LIVE.profit = null; LIVE.ads = null; LIVE.cs = null; LIVE.researchErr = null; LIVE.supplyErr = null; LIVE.profitErr = null; LIVE.adsErr = null; LIVE.csErr = null; await loadPage(); render(); toast(S.dataMode === "mock" ? "已切换到模拟模式（结果标注为模拟）" : "已切换数据模式：" + S.dataMode); return; }
+  if (el.id === "dataModeSel"){ e.stopImmediatePropagation(); S.dataMode = el.value; S.scSkuKey = ""; S.scWarehouse = ""; S.scSafetyDays = ""; LIVE.research = {}; LIVE.supply = null; LIVE.supplyCatalog = null; LIVE.profit = null; LIVE.ads = null; LIVE.cs = null; LIVE.researchErr = null; LIVE.supplyErr = null; LIVE.profitErr = null; LIVE.adsErr = null; LIVE.csErr = null; await loadPage(); render(); toast(S.dataMode === "mock" ? "已切换到模拟模式（结果标注为模拟）" : "已切换数据模式：" + S.dataMode); return; }
+  if (el.id === "scStoreSel"){ e.stopImmediatePropagation(); S.store = el.value; await loadSupply(); render(); return; }
+  if (el.id === "scWarehouseSel"){ e.stopImmediatePropagation(); S.scWarehouse = el.value; await loadSupply(); render(); return; }
+  if (el.id === "scSkuKeySel"){ e.stopImmediatePropagation(); S.scSkuKey = el.value; await loadSupply(); render(); return; }
   if (el.id === "importKindSel"){ e.stopImmediatePropagation(); S.importKind = el.value; render(); return; }
   if (el.dataset && el.dataset.field === "scBudget"){ e.stopImmediatePropagation(); S.scBudget = el.value; await loadSupply(); render(); return; }
+  if (el.dataset && el.dataset.field === "scSafetyDays"){ e.stopImmediatePropagation(); S.scSafetyDays = el.value; await loadSupply(); render(); return; }
 }, true);
 document.addEventListener("keydown", async (e) => {
   if (!LIVE.on) return;

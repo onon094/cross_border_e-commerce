@@ -9,10 +9,12 @@ import urllib.request
 from unittest.mock import patch
 
 from ecommerce_agent_platform.context.customer_service.application.service import CustomerService
+from ecommerce_agent_platform.infrastructure.imports.service import reset_import_service
+from ecommerce_agent_platform.interface.web.adapters.doubles import FakeDataService
 from ecommerce_agent_platform.interface.web.adapters.gateway import DataGateway, reset_gateway
-from ecommerce_agent_platform.interface.web.adapters.registry import reset_registry
+from ecommerce_agent_platform.interface.web.adapters.registry import register_data_service, reset_registry
 from ecommerce_agent_platform.interface.web.bootstrap import bootstrap_runtime, reset_bootstrap
-from ecommerce_agent_platform.interface.web.chat_api import reset_chat_runtime, set_chat_client
+from ecommerce_agent_platform.interface.web.chat_api import get_chat_orchestrator, reset_chat_runtime, set_chat_client
 from ecommerce_agent_platform.interface.web.server import make_server
 from ecommerce_agent_platform.interface.web.services import SUPPLY, product_research
 
@@ -85,6 +87,7 @@ class Phase3IntegrationTest(unittest.TestCase):
         reset_gateway()
         reset_bootstrap()
         reset_chat_runtime()
+        reset_import_service()
         bootstrap_runtime(force=True)
         call("POST", "/api/supply-chain/reset", {})
 
@@ -107,11 +110,22 @@ class Phase3IntegrationTest(unittest.TestCase):
 
     def test_chat_missing_api_key_does_not_fall_back(self):
         status, data = jcall("POST", "/api/chat", {"message": "列出补货快照", "mode": "mock"})
-        self.assertEqual(status, 200)
+        self.assertEqual(status, 503)
         self.assertEqual(data["error_code"], "missing_api_key")
         self.assertEqual(data["mode"], "mock")
         self.assertIn("没有自动切换", data["reply"])
         self.assertFalse(data.get("tool_calls"))
+
+    def test_chat_rejects_missing_mode_and_unknown_fields(self):
+        status, data = jcall("POST", "/api/chat", {"message": "列出补货快照", "simulation_selected": True})
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"], "unknown_request_field")
+        status, data = jcall("POST", "/api/chat", {"message": "列出补货快照"})
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"], "invalid_mode")
+        status, data = jcall("POST", "/api/chat", {"message": "列出补货快照", "mode": "mock", "unknown": "x"})
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"], "unknown_request_field")
 
     def test_five_agents_http_dispatch_with_sources(self):
         ticket_id = CustomerService().ticket_ids()[0]
@@ -154,6 +168,9 @@ class Phase3IntegrationTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(data["mode"], "erp")
         self.assertFalse(data["is_mock"])
+        self.assertEqual(data["status"], "error")
+        self.assertEqual(data["error_code"], "data_read_failed")
+        self.assertNotIn("建议立即补货999件", data.get("reply") or "")
         self.assertTrue(data["tool_calls"])
         result = data["tool_calls"][0]["result"]
         self.assertNotEqual(result.get("is_mock"), True)
@@ -200,6 +217,7 @@ class Phase3IntegrationTest(unittest.TestCase):
         self.assertFalse(data["is_mock"])
         self.assertIsNone(data.get("draft"))
         self.assertNotEqual(data.get("is_mock"), True)
+        self.assertNotEqual(data.get("sku_key"), "store-A_T恤_白_M")
 
     def test_erp_error_code_is_unconfigured(self):
         reset_registry()
@@ -230,6 +248,105 @@ class Phase3IntegrationTest(unittest.TestCase):
         status, _, raw = call("GET", "/api/module-data/import/template?kind=orders&format=csv")
         self.assertEqual(status, 200)
         self.assertIn(b"store_id", raw)
+
+    def _assert_failed_chat_blocks_recommendation(self, mode: str, conversation_id: str):
+        client = ScriptedClient(_tool_then_text(
+            "agent_supply_chain",
+            {"operation": "replenishment_preview", "sku_key": "SKU-THIRD-01", "store_id": "store-B", "warehouse_id": "EU-FBA-02"},
+            "建议立即补货999件",
+        ))
+        set_chat_client(client)
+        status, data = jcall("POST", "/api/chat", {
+            "message": "按当前模式计算补货",
+            "mode": mode,
+            "conversation_id": conversation_id,
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(data["status"], "error")
+        self.assertEqual(data["error_code"], "data_read_failed")
+        self.assertNotEqual(data["status"], "completed")
+        self.assertNotIn("建议立即补货999件", data.get("reply") or "")
+        self.assertTrue(data.get("missing_fields") or data["tool_calls"])
+        history = json.dumps(get_chat_orchestrator()._conversations, ensure_ascii=False)
+        self.assertNotIn("建议立即补货999件", history)
+
+    def test_chat_erp_failure_blocks_model_recommendation(self):
+        self._assert_failed_chat_blocks_recommendation("erp", "erp-block-1")
+
+    def test_chat_import_failure_blocks_model_recommendation(self):
+        self._assert_failed_chat_blocks_recommendation("import", "import-block-1")
+
+    def test_chat_partial_tool_failure_shows_only_verifiable_facts(self):
+        client = ScriptedClient([
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call-supply", "type": "function", "function": {"name": "agent_supply_chain", "arguments": json.dumps({"operation": "replenishment_preview", "sku_key": "SKU-THIRD-01", "store_id": "store-B", "warehouse_id": "EU-FBA-02"})}},
+                    {"id": "call-ad", "type": "function", "function": {"name": "agent_advertising_operations", "arguments": json.dumps({"operation": "propose_change", "change_type": "budget", "target_id": "ad-1", "proposed_value": "10", "rationale": "仅测试提案"})}},
+                ],
+            },
+            {"role": "assistant", "content": "建议立即补货999件", "tool_calls": []},
+        ])
+        set_chat_client(client)
+        status, data = jcall("POST", "/api/chat", {
+            "message": "同时看补货和广告提案",
+            "mode": "erp",
+            "conversation_id": "partial-1",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(data["status"], "pending_verification")
+        self.assertEqual(data["error_code"], "partial_data_failure")
+        self.assertIn("可核实", data["reply"])
+        self.assertNotIn("建议立即补货999件", data["reply"])
+
+    def test_supply_catalog_and_third_sku_parameters(self):
+        fixtures = {
+            "inventory": {
+                "updated_at": "2026-12-26T16:00:00+08:00",
+                "items": [
+                    {"store_id": "store-B", "warehouse_id": "EU-FBA-02", "sku_key": "SKU-THIRD-01", "sku": "SKU-THIRD-01", "quantity": 12, "available": 10},
+                ],
+            },
+            "products": {
+                "updated_at": "2026-12-26T16:00:00+08:00",
+                "items": [
+                    {"sku_key": "SKU-THIRD-01", "sku": "SKU-THIRD-01", "safety_days": 9, "store_id": "store-B"},
+                ],
+            },
+        }
+        register_data_service(FakeDataService(fixtures))
+        reset_gateway()
+        status, catalog = jcall("GET", "/api/supply-chain/catalog?mode=erp")
+        self.assertEqual(status, 200)
+        self.assertEqual(catalog["status"], "ok")
+        self.assertIn("store-B", catalog["stores"])
+        self.assertIn("EU-FBA-02", catalog["warehouses"])
+        self.assertTrue(any(row["sku_key"] == "SKU-THIRD-01" for row in catalog["skus"]))
+        self.assertFalse(any(row["sku_key"] == "store-A_T恤_白_M" for row in catalog["skus"]))
+
+        status, missing = jcall("POST", "/api/supply-chain/replenishment", {
+            "mode": "erp",
+            "budget_cny": "2500.00",
+        })
+        self.assertEqual(missing["status"], "error")
+        self.assertEqual(missing["reason_code"], "missing_required_fields")
+
+        status, data = jcall("POST", "/api/supply-chain/replenishment", {
+            "mode": "erp",
+            "store_id": "store-B",
+            "warehouse_id": "EU-FBA-02",
+            "sku_key": "SKU-THIRD-01",
+            "budget_cny": "2500.00",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(data.get("sku_key"), "SKU-THIRD-01")
+        self.assertEqual(data.get("warehouse_id"), "EU-FBA-02")
+        self.assertEqual(data.get("store_id"), "store-B")
+        self.assertEqual((data.get("parameter_sources") or {}).get("budget_cny"), "user_input")
+        self.assertEqual((data.get("parameter_sources") or {}).get("safety_days"), "erp:products.safety_days")
+        self.assertFalse(data.get("is_mock"))
+        self.assertIsNone(data.get("draft"))
 
 
 if __name__ == "__main__":

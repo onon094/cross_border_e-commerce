@@ -157,7 +157,13 @@ class AgentOrchestrator:
             simulation_selected=selected,
             data_mode=response_mode,
         )
-        if result.status not in {"unsafe_input_blocked", "address_input_blocked", "address_data_blocked"} and isinstance(user_message, str) and user_message.strip():
+        blocked_history = result.status in {
+            "unsafe_input_blocked",
+            "address_input_blocked",
+            "address_data_blocked",
+            "error",
+        } or result.error_code in {"data_read_failed", "partial_data_failure"}
+        if not blocked_history and isinstance(user_message, str) and user_message.strip():
             with self._conversation_lock:
                 conversation = self._conversations.setdefault(store_key, [])
                 conversation.extend([
@@ -251,6 +257,9 @@ class AgentOrchestrator:
                         error_code="address_redaction_uncertain",
                         mode=mode,
                     )
+                blocked = self._blocked_recommendation_response(traces, mode)
+                if blocked is not None:
+                    return blocked
                 status = "completed"
                 if any(trace.status == "suggestion_only" for trace in traces):
                     status = "suggestion_only"
@@ -430,12 +439,90 @@ class AgentOrchestrator:
                     "name": name,
                     "content": json.dumps(tool_payload, ensure_ascii=False, default=str),
                 })
+            blocked = self._blocked_recommendation_response(traces, mode)
+            if blocked is not None:
+                return blocked
 
         return self._response(
             "max_tool_rounds",
             "已达到本轮多轮工具调用上限，以上结果为当前已完成步骤；如需继续，请分步提问。",
             traces=traces,
             error_code="max_tool_rounds",
+            mode=mode,
+        )
+
+    _FAILED_TOOL_STATUSES = frozenset({
+        "error",
+        "tool_error",
+        "invalid_tool_arguments",
+        "illegal_tool_call",
+        "simulation_required",
+    })
+
+    @classmethod
+    def _trace_failed(cls, trace: ToolTrace) -> bool:
+        if trace.status in cls._FAILED_TOOL_STATUSES:
+            return True
+        result = trace.result if isinstance(trace.result, dict) else {}
+        if result.get("status") == "error" or result.get("recommendations_blocked") is True:
+            return True
+        return False
+
+    @classmethod
+    def _trace_succeeded(cls, trace: ToolTrace) -> bool:
+        return (not cls._trace_failed(trace)) and trace.status in {"success", "suggestion_only", "completed"}
+
+    @staticmethod
+    def _missing_from_traces(traces: Sequence[ToolTrace]) -> tuple[str, ...]:
+        missing: list[str] = []
+        for trace in traces:
+            result = trace.result if isinstance(trace.result, dict) else {}
+            meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
+            for item in list(result.get("missing_fields") or []) + list(meta.get("missing_fields") or []):
+                text = str(item)
+                if text and text not in missing:
+                    missing.append(text)
+            reason = result.get("reason_code")
+            if reason and str(reason) not in missing:
+                missing.append(str(reason))
+        return tuple(missing)
+
+    def _blocked_recommendation_response(self, traces: Sequence[ToolTrace], mode: str) -> AgentResponse | None:
+        """数据读取失败时由服务端阻断经营建议，不采用模型自由发挥的补货结论。"""
+        if not traces:
+            return None
+        failed = [trace for trace in traces if self._trace_failed(trace)]
+        if not failed:
+            return None
+        succeeded = [trace for trace in traces if self._trace_succeeded(trace)]
+        missing = self._missing_from_traces(failed)
+        if not succeeded:
+            details = []
+            for trace in failed:
+                result = trace.result if isinstance(trace.result, dict) else {}
+                details.append(f"{trace.tool_name}：{result.get('message') or trace.status}")
+            text = "数据读取失败，已停止给出经营建议。" + "；".join(details)
+            return self._response(
+                "error",
+                text,
+                traces=traces,
+                missing_fields=missing,
+                error_code="data_read_failed",
+                mode=mode,
+            )
+        facts = []
+        for trace in succeeded:
+            facts.append(f"{trace.tool_name} 已返回可核实结果")
+        for trace in failed:
+            result = trace.result if isinstance(trace.result, dict) else {}
+            facts.append(f"{trace.tool_name} 失败：{result.get('message') or trace.status}")
+        text = "部分数据读取失败，仅展示可核实事实，不给出经营建议。" + "；".join(facts)
+        return self._response(
+            "pending_verification",
+            text,
+            traces=traces,
+            missing_fields=missing,
+            error_code="partial_data_failure",
             mode=mode,
         )
 

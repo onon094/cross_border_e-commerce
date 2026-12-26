@@ -501,8 +501,6 @@ class SupplyChainRuntime:
 
         sku = str(body.get("sku") or "")
         sku_key = str(body.get("sku_key") or "").strip()
-        if not sku_key and sku in SKU_CHOICES:
-            sku_key = SKU_CHOICES[sku]["sku_key"]
         store_id = str(body.get("store_id") or "").strip()
         warehouse_id = str(body.get("warehouse_id") or "").strip()
         source = f"{mode}:supply_chain"
@@ -585,7 +583,31 @@ class SupplyChainRuntime:
             return base
         end_date = str(body.get("end_date") or as_of.isoformat())
         start_date = str(body.get("start_date") or (as_of - timedelta(days=29)).isoformat())
-        safety_days = body.get("safety_days", 7)
+        budget = body.get("budget_cny")
+        if budget in (None, ""):
+            base["reason_code"] = "missing_budget"
+            base["message"] = "ERP 补货需要用户明确提供预算 budget_cny，不使用演示默认预算。"
+            base["meta"]["missing_fields"] = ["budget_cny"]
+            base["parameter_sources"] = {"budget_cny": "missing", "safety_days": "missing"}
+            return base
+        safety_days = body.get("safety_days")
+        safety_source = "user_input"
+        if safety_days in (None, ""):
+            product_env = service.read("products", {"sku_key": sku_key, "limit": 5, "offset": 0}, "erp")
+            product_rows = product_env.get("data") if isinstance(product_env, dict) else []
+            product_row = next((row for row in product_rows or [] if isinstance(row, dict) and str(row.get("sku_key") or row.get("sku") or "") == sku_key), None)
+            if isinstance(product_row, dict) and product_row.get("safety_days") not in (None, ""):
+                safety_days = product_row.get("safety_days")
+                safety_source = "erp:products.safety_days"
+            else:
+                base["reason_code"] = "missing_safety_days"
+                base["message"] = "安全天数缺失：教学 ERP 商品未提供 safety_days，且用户未填写，不使用演示默认 7 天。"
+                base["meta"]["missing_fields"] = ["safety_days"]
+                base["parameter_sources"] = {"budget_cny": "user_input", "safety_days": "missing"}
+                base["sku_key"] = sku_key
+                base["store_id"] = store_id
+                base["warehouse_id"] = warehouse_id
+                return base
         if isinstance(safety_days, bool) or isinstance(safety_days, float):
             base["reason_code"] = "invalid_safety_days"
             base["message"] = "safety_days 必须是整数。"
@@ -596,7 +618,6 @@ class SupplyChainRuntime:
             base["reason_code"] = "invalid_safety_days"
             base["message"] = "safety_days 必须是整数。"
             return base
-        budget = body.get("budget_cny") or "0"
         from ecommerce_agent_platform.infrastructure.erp.replenishment_bridge import (
             run_single_sku_replenishment_from_data_service,
         )
@@ -616,12 +637,32 @@ class SupplyChainRuntime:
         except Exception as exc:
             base["reason_code"] = "erp_read_failed"
             base["message"] = f"教学 ERP 补货读取失败：{type(exc).__name__}。未改用模拟数据。"
+            base["sku_key"] = sku_key
+            base["store_id"] = store_id
+            base["warehouse_id"] = warehouse_id
+            base["parameter_sources"] = {
+                "budget_cny": "user_input",
+                "safety_days": safety_source,
+                "sku_key": "user_selected",
+                "store_id": "user_selected",
+                "warehouse_id": "user_selected",
+            }
             return base
         payload = to_jsonable(result)
         payload["is_mock"] = False
         payload["mode"] = "erp"
         payload["draft"] = None
         payload["recommendations_blocked"] = payload.get("status") in {"error", "stop", "pending_verification"}
+        payload["sku_key"] = sku_key
+        payload["store_id"] = store_id
+        payload["warehouse_id"] = warehouse_id
+        payload["parameter_sources"] = {
+            "budget_cny": "user_input",
+            "safety_days": safety_source,
+            "sku_key": "user_selected",
+            "store_id": "user_selected",
+            "warehouse_id": "user_selected",
+        }
         payload["meta"] = {
             "mode": "erp",
             "source": "erp:replenishment_bridge",
@@ -634,6 +675,91 @@ class SupplyChainRuntime:
         if payload.get("reason_code") == "erp_client_missing":
             payload["reason_code"] = "erp_client_unconfigured"
         return payload
+
+    def catalog(self, params: dict[str, Any]) -> dict[str, Any]:
+        """按模式返回可选店铺/仓库/SKU。mock 才使用演示预设。"""
+        mode = str(params.get("mode") or params.get("data_mode") or "mock").strip().lower()
+        if mode not in {"erp", "online", "import", "mock"}:
+            raise ApiError("mode 只能是 erp / online / import / mock")
+        if mode == "mock":
+            rows = [
+                {"store_id": "store-A", "warehouse_id": "US-FBA-01", "sku_key": item["sku_key"], "sku": key}
+                for key, item in SKU_CHOICES.items()
+            ]
+            return {
+                "status": "ok",
+                "mode": mode,
+                "is_mock": True,
+                "stores": ["store-A"],
+                "warehouses": ["US-FBA-01"],
+                "skus": rows,
+                "meta": {"mode": "mock", "source": "mock:demo_sku_presets", "is_mock": True, "completeness": "complete", "updated_at": None, "missing_fields": []},
+            }
+        if mode == "online":
+            return {
+                "status": "error",
+                "mode": mode,
+                "is_mock": False,
+                "stores": [],
+                "warehouses": [],
+                "skus": [],
+                "reason_code": "online_not_applicable",
+                "message": "供应链目录不使用在线采集。",
+                "meta": {"mode": "online", "source": "online:supply_chain", "is_mock": False, "completeness": "missing", "updated_at": None, "missing_fields": []},
+            }
+        from ecommerce_agent_platform.interface.web.adapters.gateway import get_gateway
+        inventory = get_gateway().read("inventory", {"limit": 200, "offset": 0}, mode)
+        products = get_gateway().read("products", {"limit": 200, "offset": 0}, mode) if mode == "erp" else {"status": "ok", "data": []}
+        if inventory.get("status") == "error":
+            return {
+                "status": "error",
+                "mode": mode,
+                "is_mock": False,
+                "stores": [],
+                "warehouses": [],
+                "skus": [],
+                "reason_code": inventory.get("reason_code") or "catalog_unavailable",
+                "message": inventory.get("message") or "无法读取有效库存目录，请先接入数据或改选其他模式。",
+                "meta": inventory.get("meta") or {"mode": mode, "is_mock": False, "completeness": "missing", "missing_fields": [], "source": f"{mode}:inventory", "updated_at": None},
+            }
+        rows = []
+        stores: list[str] = []
+        warehouses: list[str] = []
+        for row in list(inventory.get("data") or []) + list(products.get("data") or []):
+            if not isinstance(row, dict):
+                continue
+            store_id = str(row.get("store_id") or "").strip()
+            warehouse_id = str(row.get("warehouse_id") or row.get("wid") or "").strip()
+            sku_key = str(row.get("sku_key") or row.get("sku") or "").strip()
+            if store_id and store_id not in stores:
+                stores.append(store_id)
+            if warehouse_id and warehouse_id not in warehouses:
+                warehouses.append(warehouse_id)
+            if sku_key:
+                item = {"store_id": store_id or None, "warehouse_id": warehouse_id or None, "sku_key": sku_key}
+                if item not in rows:
+                    rows.append(item)
+        if not rows:
+            return {
+                "status": "error",
+                "mode": mode,
+                "is_mock": False,
+                "stores": stores,
+                "warehouses": warehouses,
+                "skus": [],
+                "reason_code": "catalog_empty",
+                "message": "当前模式没有可选的店铺、仓库或 SKU。请先导入或接入有效数据，系统不会改用演示 SKU。",
+                "meta": inventory.get("meta") or {"mode": mode, "is_mock": False, "completeness": "missing", "missing_fields": ["sku_key"], "source": f"{mode}:inventory", "updated_at": None},
+            }
+        return {
+            "status": "ok",
+            "mode": mode,
+            "is_mock": False,
+            "stores": stores,
+            "warehouses": warehouses,
+            "skus": rows,
+            "meta": inventory.get("meta"),
+        }
 
     def suppliers(self, sku_key: str) -> dict[str, Any]:
         with self.lock:

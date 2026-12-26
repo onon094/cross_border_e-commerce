@@ -31,7 +31,7 @@ class FakeDataService:
         self.fixtures = fixtures or {}
         self.calls: list[tuple[str, dict[str, Any], str]] = []
 
-    def read(self, dataset: str, filters: dict[str, Any] | None, mode: str) -> dict[str, Any]:
+    def read(self, dataset: str, filters: dict[str, Any] | None, mode: str, **_kwargs: Any) -> dict[str, Any]:
         filters = dict(filters or {})
         self.calls.append((dataset, filters, mode))
         if self.fail:

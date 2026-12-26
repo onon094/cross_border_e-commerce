@@ -125,6 +125,8 @@ class Handler(BaseHTTPRequestHandler):
                 md = svc.product_research_markdown(ds).encode("utf-8")
                 self._send(200, md, "text/markdown; charset=utf-8",
                            {"Content-Disposition": f'attachment; filename="product_research_{ds}.md"'})
+            elif path == "/api/supply-chain/catalog":
+                self._json(svc.SUPPLY.catalog(params))
             elif path == "/api/supply-chain/state":
                 self._json(svc.SUPPLY.state())
             elif path == "/api/supply-chain/audit":
@@ -243,7 +245,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(svc.product_research(payload))
             elif path == "/api/chat":
                 from .chat_api import handle_chat
-                self._json(handle_chat(body))
+                payload, status = handle_chat(body)
+                self._json(payload, status)
             elif path == "/api/supply-chain/replenishment":
                 self._json(svc.SUPPLY.replenishment(body))
             elif path == "/api/supply-chain/suppliers":

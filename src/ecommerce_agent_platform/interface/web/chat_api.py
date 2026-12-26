@@ -1,9 +1,14 @@
-"""对话 HTTP 适配：把前端 message/conversation_id/mode 交给编排器。"""
+"""对话 HTTP 适配：校验请求契约后交给编排器。"""
 from __future__ import annotations
 
 import threading
 from typing import Any
 
+from ecommerce_agent_platform.context.agent_orchestrator.http_adapter import (
+    ChatRequestError,
+    handle_chat_request,
+    http_status_for_chat_result,
+)
 from ecommerce_agent_platform.context.agent_orchestrator.orchestrator import AgentOrchestrator
 from ecommerce_agent_platform.context.agent_orchestrator.tools import AgentToolDispatcher
 
@@ -41,22 +46,12 @@ def get_chat_orchestrator() -> AgentOrchestrator:
         return _ORCHESTRATOR
 
 
-def handle_chat(body: dict[str, Any]) -> dict[str, Any]:
-    message = body.get("message")
-    if message is None:
-        message = body.get("user_message")
-    conversation_id = body.get("conversation_id")
-    mode = body.get("mode")
-    user_id = body.get("user_id")
-    simulation_selected = body.get("simulation_selected")
-    if mode is None and simulation_selected is True:
-        mode = "mock"
-    orchestrator = get_chat_orchestrator()
-    response = orchestrator.handle_turn(
-        "" if message is None else str(message),
-        conversation_id=None if conversation_id in (None, "") else str(conversation_id),
-        mode=None if mode in (None, "") else str(mode),
-        simulation_selected=simulation_selected if isinstance(simulation_selected, bool) else None,
-        user_id=None if user_id in (None, "") else str(user_id),
-    )
-    return response.to_dict()
+def handle_chat(body: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    try:
+        payload = handle_chat_request(body, orchestrator=get_chat_orchestrator())
+    except ChatRequestError as exc:
+        return {"status": "error", "error": exc.code, "message": exc.message}, exc.status_code
+    status = http_status_for_chat_result(payload)
+    if payload.get("error_code") in {"data_read_failed", "partial_data_failure"}:
+        status = 200
+    return payload, status
