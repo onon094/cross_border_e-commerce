@@ -222,6 +222,7 @@
       modeChip.textContent = isMock ? "模拟模式 · 将显示模拟标记" : `数据模式：${modeLabel(modeSelect.value)}`;
       if (isMock) modeChip.setAttribute("title", "本地模拟仅在你主动选择后使用");
       else modeChip.removeAttribute("title");
+      conversationId = null;
     }
     function updateNetwork() {
       const online = !global.navigator || global.navigator.onLine !== false;

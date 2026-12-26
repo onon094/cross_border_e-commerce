@@ -156,9 +156,19 @@ class DataGateway:
             if service is not None:
                 result = service.read(dataset, filters, "erp")
                 if isinstance(result, dict) and result.get("status") in {"error", "stop"}:
+                    result = dict(result)
                     result.setdefault("meta", {})
+                    result["meta"] = dict(result.get("meta") or {})
                     result["meta"]["mode"] = "erp"
                     result["meta"]["erp_label"] = "教学 ERP"
+                    result["meta"]["is_mock"] = False
+                    # 内部码 erp_client_missing 对外统一为既有契约码 erp_client_unconfigured
+                    if result.get("reason_code") == "erp_client_missing":
+                        result["reason_code"] = "erp_client_unconfigured"
+                        if not result.get("message"):
+                            result["message"] = (
+                                "教学 ERP 客户端未配置。请注册 DataService 或只读 ERP 客户端后再使用 erp 模式。"
+                            )
                     return result
                 if isinstance(result, dict) and "data" in result and "meta" in result:
                     items = result.get("data") or []

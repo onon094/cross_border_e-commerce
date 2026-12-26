@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import services as svc
+from .bootstrap import bootstrap_runtime
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_BODY = 8_000_000
@@ -68,6 +69,13 @@ class Handler(BaseHTTPRequestHandler):
         if STATIC_DIR.resolve() not in target.parents and target != STATIC_DIR.resolve():
             self._json({"status": "error", "message": "非法路径"}, 403)
             return
+        if target.is_dir():
+            index = target / "index.html"
+            if index.is_file():
+                target = index
+            else:
+                self._json({"status": "error", "message": "未找到静态文件"}, 404)
+                return
         if not target.is_file():
             self._json({"status": "error", "message": "未找到静态文件"}, 404)
             return
@@ -97,6 +105,7 @@ class Handler(BaseHTTPRequestHandler):
                         "profit_reconciliation": "connected",
                         "advertising_operations": "connected",
                         "customer_service": "connected",
+                        "agent_chat": "connected",
                     },
                     "data_modes": ["mock", "erp", "import", "online"],
                     "default_data_mode": "mock",
@@ -105,6 +114,10 @@ class Handler(BaseHTTPRequestHandler):
                 })
             elif path == "/api/product-research":
                 self._json(svc.product_research(params))
+            elif path == "/api/product-research/online":
+                body = dict(params)
+                body.setdefault("mode", "online")
+                self._json(svc.product_research(body))
             elif path == "/api/product-research/export-markdown":
                 ds = params.get("dataset") or "normal"
                 if ds not in ("normal", "missing"):
@@ -156,6 +169,8 @@ class Handler(BaseHTTPRequestHandler):
                 cur = (params.get("currency") or "USD").upper()
                 self._send(200, data, "text/csv; charset=utf-8",
                            {"Content-Disposition": f'attachment; filename="profit_reconciliation_differences_{ds}_{cur}.csv"'})
+            elif path in ("/chat", "/chat/"):
+                self._static("/chat/index.html")
             elif path.startswith("/api/"):
                 self._json({"status": "error", "message": f"未知接口 {path}"}, 404)
             else:
@@ -222,6 +237,13 @@ class Handler(BaseHTTPRequestHandler):
             body = self._body()
             if path == "/api/product-research":
                 self._json(svc.product_research(body))
+            elif path == "/api/product-research/online":
+                payload = dict(body)
+                payload.setdefault("mode", "online")
+                self._json(svc.product_research(payload))
+            elif path == "/api/chat":
+                from .chat_api import handle_chat
+                self._json(handle_chat(body))
             elif path == "/api/supply-chain/replenishment":
                 self._json(svc.SUPPLY.replenishment(body))
             elif path == "/api/supply-chain/suppliers":
@@ -271,6 +293,7 @@ ALLOWED_HOSTS = ("127.0.0.1", "localhost", "0.0.0.0")
 def make_server(host: str = "127.0.0.1", port: int = 8508) -> ThreadingHTTPServer:
     if host not in ALLOWED_HOSTS:
         raise ValueError("仅允许监听 127.0.0.1、localhost 或 0.0.0.0")
+    bootstrap_runtime()
     httpd = ThreadingHTTPServer((host, port), Handler)
     httpd.daemon_threads = True
     return httpd

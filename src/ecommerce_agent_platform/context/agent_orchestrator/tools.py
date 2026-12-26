@@ -52,6 +52,10 @@ _TOOLS: tuple[dict[str, Any], ...] = (
                 "properties": {
                     "operation": {"type": "string", "enum": ["list_snapshots", "replenishment_preview"]},
                     "snapshot_id": {"type": "string"},
+                    "sku_key": {"type": "string"},
+                    "store_id": {"type": "string"},
+                    "warehouse_id": {"type": "string"},
+                    "budget_cny": {"type": "string"},
                 },
                 "required": ["operation"],
                 "additionalProperties": False,
@@ -196,7 +200,8 @@ def required_fields(tool_name: str, arguments: Mapping[str, Any]) -> tuple[str, 
     operation = arguments.get("operation")
     required: tuple[str, ...] = ()
     if tool_name == "agent_supply_chain" and operation == "replenishment_preview":
-        required = ("snapshot_id",)
+        if not arguments.get("snapshot_id") and not arguments.get("sku_key"):
+            required = ("snapshot_id",)
     elif tool_name == "agent_product_research":
         required = ("keyword",)
     elif tool_name == "agent_advertising_operations" and operation == "propose_change":
@@ -209,8 +214,10 @@ def required_fields(tool_name: str, arguments: Mapping[str, Any]) -> tuple[str, 
     return tuple(field for field in required if field not in arguments or arguments[field] in (None, ""))
 
 
-def needs_simulation_selection(tool_name: str, arguments: Mapping[str, Any]) -> bool:
+def needs_simulation_selection(tool_name: str, arguments: Mapping[str, Any], mode: str = "mock") -> bool:
     """Only a user-provided ad proposal is runnable without local demo data."""
+    if mode in {"erp", "online", "import"}:
+        return False
     return not (
         tool_name == "agent_advertising_operations"
         and arguments.get("operation") == "propose_change"
@@ -241,14 +248,18 @@ class AgentToolDispatcher:
         arguments: Mapping[str, Any],
         *,
         simulation_selected: bool,
+        mode: str = "mock",
     ) -> ToolOutcome:
         if tool_name not in _TOOL_BY_NAME:
             raise ToolCallValidationError("illegal_tool_call", "工具不在 allowlist 中")
-        if needs_simulation_selection(tool_name, arguments) and not simulation_selected:
+        resolved_mode = mode if mode in {"erp", "online", "import", "mock"} else "mock"
+        if needs_simulation_selection(tool_name, arguments, mode=resolved_mode) and not simulation_selected:
             raise ToolCallValidationError(
                 "simulation_required",
                 "该模块只提供本地演示数据；请先由用户显式选择模拟数据",
             )
+        if resolved_mode != "mock":
+            return self._dispatch_external(tool_name, arguments, resolved_mode)
         handler = {
             "agent_supply_chain": self._supply_chain,
             "agent_product_research": self._product_research,
@@ -257,6 +268,140 @@ class AgentToolDispatcher:
             "agent_customer_service": self._customer_service,
         }[tool_name]
         return handler(arguments)
+
+    def _dispatch_external(self, tool_name: str, arguments: Mapping[str, Any], mode: str) -> ToolOutcome:
+        """按用户选择的外部模式调用已接入服务；失败明确报错，绝不回退模拟。"""
+        if tool_name == "agent_advertising_operations" and arguments.get("operation") == "propose_change":
+            return self._advertising_operations(arguments)
+        if tool_name == "agent_product_research":
+            return self._product_research_external(arguments, mode)
+        if tool_name == "agent_supply_chain":
+            return self._supply_chain_external(arguments, mode)
+        if tool_name == "agent_profit_reconciliation":
+            return self._profit_external(arguments, mode)
+        if tool_name == "agent_advertising_operations":
+            return self._advertising_external(arguments, mode)
+        if tool_name == "agent_customer_service":
+            return self._customer_external(arguments, mode)
+        raise ToolCallValidationError("illegal_tool_call", "工具不在 allowlist 中")
+
+    @staticmethod
+    def _error_outcome(message: str, *, mode: str, source: str, reason_code: str) -> ToolOutcome:
+        return ToolOutcome(
+            "error",
+            {
+                "status": "error",
+                "message": message,
+                "reason_code": reason_code,
+                "is_mock": False,
+                "mode": mode,
+            },
+            ({"label": source, "source": source, "is_mock": False, "mode": mode},),
+            "not_requested",
+        )
+
+    def _product_research_external(self, arguments: Mapping[str, Any], mode: str) -> ToolOutcome:
+        if mode != "online":
+            return self._error_outcome(
+                "选品调研仅支持在线采集或用户主动选择的模拟模式，未改用模拟数据。",
+                mode=mode,
+                source=f"{mode}:product_research",
+                reason_code="mode_not_applicable",
+            )
+        from ecommerce_agent_platform.interface.web.research_online import handle_online_research
+
+        payload = handle_online_research({
+            "keyword": arguments.get("keyword"),
+            "marketplace": arguments.get("marketplace") or "US",
+            "mode": "online",
+        })
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        sources = []
+        for item in data.get("sources") or []:
+            if isinstance(item, dict):
+                sources.append({
+                    "label": item.get("source") or "online",
+                    "source": item.get("source"),
+                    "is_mock": False,
+                    "mode": "online",
+                    "updated_at": item.get("collected_at"),
+                })
+        if not sources:
+            sources = [{"label": (payload.get("meta") or {}).get("source") or "online:amazon+google_trends", "is_mock": False, "mode": "online"}]
+        status = "success" if payload.get("status") in {"ok", "pending_verification"} else "error"
+        return ToolOutcome(status, json_safe(payload), tuple(sources), "not_requested")
+
+    def _supply_chain_external(self, arguments: Mapping[str, Any], mode: str) -> ToolOutcome:
+        from ecommerce_agent_platform.interface.web.services import SUPPLY
+
+        body = {
+            "mode": mode,
+            "sku_key": arguments.get("sku_key") or arguments.get("snapshot_id"),
+            "store_id": arguments.get("store_id"),
+            "warehouse_id": arguments.get("warehouse_id"),
+            "budget_cny": arguments.get("budget_cny") or "10000",
+        }
+        result = SUPPLY.replenishment(body)
+        source = ((result.get("meta") or {}).get("source")) or f"{mode}:supply_chain"
+        status = "success" if result.get("status") in {"ok", "pending_verification"} else "error"
+        return ToolOutcome(
+            status,
+            json_safe(result),
+            ({"label": source, "source": source, "is_mock": False, "mode": mode, "updated_at": (result.get("meta") or {}).get("updated_at")},),
+            "not_requested",
+        )
+
+    def _profit_external(self, arguments: Mapping[str, Any], mode: str) -> ToolOutcome:
+        from ecommerce_agent_platform.interface.web.module_data import profit_from_mode
+
+        params = {
+            "mode": mode,
+            "currency": arguments.get("currency") or "USD",
+            "store_id": arguments.get("store_id") or "",
+            "sku_key": arguments.get("sku_key") or "",
+        }
+        result = profit_from_mode(params, lambda _params: {"status": "error", "message": "利润模块拒绝回退模拟"})
+        source = ((result.get("meta") or {}).get("source")) or f"{mode}:profit"
+        status = "success" if result.get("status") in {"ok", "pending_verification"} else "error"
+        return ToolOutcome(
+            status,
+            json_safe(result),
+            ({"label": source, "source": source, "is_mock": False, "mode": mode},),
+            "not_requested",
+        )
+
+    def _advertising_external(self, arguments: Mapping[str, Any], mode: str) -> ToolOutcome:
+        from ecommerce_agent_platform.interface.web.module_data import advertising_operations
+
+        result = advertising_operations({"mode": mode, "currency": "USD", "window": "7"})
+        source = ((result.get("meta") or {}).get("source")) or f"{mode}:advertising"
+        status = "success" if result.get("status") in {"ok", "pending_verification"} else "error"
+        return ToolOutcome(
+            status,
+            json_safe(result),
+            ({"label": source, "source": source, "is_mock": bool(result.get("is_mock")), "mode": mode},),
+            "not_requested",
+        )
+
+    def _customer_external(self, arguments: Mapping[str, Any], mode: str) -> ToolOutcome:
+        from ecommerce_agent_platform.interface.web.module_data import customer_service_workbench
+
+        params = {
+            "mode": mode,
+            "store_id": arguments.get("store_id") or "",
+            "sku_key": arguments.get("sku_key") or "",
+            "start_date": arguments.get("period_start") or "",
+            "end_date": arguments.get("period_end") or "",
+        }
+        result = customer_service_workbench(params)
+        source = ((result.get("meta") or {}).get("source")) or f"{mode}:customer_service"
+        status = "success" if result.get("status") in {"ok", "pending_verification"} else "error"
+        return ToolOutcome(
+            status,
+            json_safe(result),
+            ({"label": source, "source": source, "is_mock": bool(result.get("is_mock")), "mode": mode},),
+            "not_requested",
+        )
 
     @staticmethod
     def _supply_chain(arguments: Mapping[str, Any]) -> ToolOutcome:

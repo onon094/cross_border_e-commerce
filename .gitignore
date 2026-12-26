@@ -41,3 +41,8 @@ desktop.ini
 
 # 日志文件
 *.log
+
+# 运行期 SQLite 缓存与本地数据（不提交 Git）
+var/
+*.sqlite3
+*.sqlite

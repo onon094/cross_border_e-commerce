@@ -82,12 +82,14 @@ class AgentOrchestrator:
         dispatcher: AgentToolDispatcher | None = None,
         max_tool_rounds: int | None = None,
         max_tool_calls: int | None = None,
+        external_modes: bool = False,
     ) -> None:
         config = _load_config()
         self.client = client or DeepSeekClient(timeout=float(config["timeout_seconds"]))
         self.dispatcher = dispatcher or AgentToolDispatcher()
         self.max_tool_rounds = max_tool_rounds or int(config["max_tool_rounds"])
         self.max_tool_calls = max_tool_calls or int(config["max_tool_calls_per_turn"])
+        self.external_modes = bool(external_modes)
         self._conversations: dict[str, list[dict[str, str]]] = {}
         self._conversation_lock = threading.RLock()
         if self.max_tool_rounds < 1 or self.max_tool_calls < 1:
@@ -101,8 +103,9 @@ class AgentOrchestrator:
         mode: str | None = None,
         history: Sequence[Mapping[str, Any]] = (),
         simulation_selected: bool | None = None,
+        user_id: str | None = None,
     ) -> AgentResponse:
-        """UI adapter: `mock` is explicit opt-in; other data modes are not connected here."""
+        """UI adapter: `mock` is explicit opt-in; integration can enable erp/online/import."""
         if simulation_selected is not None and not isinstance(simulation_selected, bool):
             return self._response(
                 "invalid_input",
@@ -111,7 +114,14 @@ class AgentOrchestrator:
             )
         if mode is not None and (not isinstance(mode, str) or mode not in {"erp", "online", "import", "mock"}):
             return self._response("invalid_mode", "数据模式无效。", error_code="invalid_mode", mode="live")
-        if mode in {"erp", "online", "import"}:
+        if user_id is not None and (
+            not isinstance(user_id, str)
+            or not user_id
+            or len(user_id) > 128
+            or any(char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" for char in user_id)
+        ):
+            return self._response("invalid_input", "user_id 格式无效。", error_code="invalid_user_id", mode=mode or "live")
+        if mode in {"erp", "online", "import"} and not self.external_modes:
             labels = {"erp": "教学 ERP", "online": "在线采集", "import": "报表导入"}
             return self._response(
                 "mode_not_available",
@@ -122,7 +132,9 @@ class AgentOrchestrator:
         if mode == "mock" and simulation_selected is False:
             return self._response("invalid_mode", "mode=mock 与 simulation_selected=false 冲突。", error_code="invalid_mode", mode="mock")
         selected = mode == "mock" if mode is not None else simulation_selected is True
-        response_mode = "mock" if selected else (mode or "live")
+        if mode in {"erp", "online", "import"}:
+            selected = False
+        response_mode = mode if mode in {"erp", "online", "import", "mock"} else ("mock" if selected else "live")
         if conversation_id is not None and (
             not isinstance(conversation_id, str)
             or not conversation_id
@@ -131,21 +143,23 @@ class AgentOrchestrator:
         ):
             return self._response("invalid_input", "conversation_id 格式无效。", error_code="invalid_conversation_id", mode=response_mode)
         active_id = conversation_id or uuid.uuid4().hex
+        store_key = f"{user_id or 'anon'}::{response_mode}::{active_id}"
         with self._conversation_lock:
-            prior = list(self._conversations.get(active_id, [])) if not history else list(history)
+            prior = list(self._conversations.get(store_key, [])) if not history else list(history)
         result = self._handle_turn(
             user_message,
             history=prior,
             simulation_selected=selected,
+            data_mode=response_mode,
         )
         if result.status not in {"unsafe_input_blocked", "address_input_blocked", "address_data_blocked"} and isinstance(user_message, str) and user_message.strip():
             with self._conversation_lock:
-                conversation = self._conversations.setdefault(active_id, [])
+                conversation = self._conversations.setdefault(store_key, [])
                 conversation.extend([
                     {"role": "user", "content": prepare_text_for_model(user_message.strip())},
                     {"role": "assistant", "content": anonymize_text(result.text)},
                 ])
-                self._conversations[active_id] = conversation[-40:]
+                self._conversations[store_key] = conversation[-40:]
         return replace(result, mode=response_mode, conversation_id=active_id)
 
     def _handle_turn(
@@ -154,6 +168,7 @@ class AgentOrchestrator:
         *,
         history: Sequence[Mapping[str, Any]] = (),
         simulation_selected: bool = False,
+        data_mode: str = "live",
     ) -> AgentResponse:
         """Handle a single turn; simulation is opt-in and never an error fallback."""
         if not isinstance(user_message, str) or not user_message.strip():
@@ -189,7 +204,10 @@ class AgentOrchestrator:
 
         traces: list[ToolTrace] = []
         total_calls = 0
-        mode = "mock" if simulation_selected else "live"
+        if data_mode in {"erp", "online", "import", "mock"}:
+            mode = data_mode
+        else:
+            mode = "mock" if simulation_selected else "live"
         for round_index in range(self.max_tool_rounds):
             try:
                 assistant_message = self.client.complete(messages, tools=tool_definitions(), tool_choice="auto")
@@ -308,7 +326,7 @@ class AgentOrchestrator:
                     missing_fields=all_missing,
                     mode=mode,
                 )
-            needs_sim = any(needs_simulation_selection(name, args) for _, name, args in normalized)
+            needs_sim = any(needs_simulation_selection(name, args, mode=mode) for _, name, args in normalized)
             if needs_sim and not simulation_selected:
                 for call_id, name, args in normalized:
                     traces.append(self._make_trace(
@@ -347,7 +365,12 @@ class AgentOrchestrator:
             for call_id, name, arguments in normalized:
                 total_calls += 1
                 try:
-                    outcome = self.dispatcher.dispatch(name, arguments, simulation_selected=simulation_selected)
+                    outcome = self.dispatcher.dispatch(
+                        name,
+                        arguments,
+                        simulation_selected=simulation_selected,
+                        mode=mode,
+                    )
                     result = prepare_tree_for_model(json_safe(outcome.result))
                     sources = prepare_tree_for_model(outcome.sources)
                     status_value = prepare_text_for_model(outcome.status)

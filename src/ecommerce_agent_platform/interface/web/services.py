@@ -144,7 +144,58 @@ _LAST_RESEARCH: dict[str, Any] = {}
 _RESEARCH_LOCK = threading.Lock()
 
 
+def _research_mode(body: dict[str, Any]) -> str:
+    raw = body.get("mode")
+    if raw in (None, ""):
+        raw = body.get("data_mode")
+    if raw in (None, ""):
+        return "mock"
+    mode = str(raw).strip().lower()
+    if mode not in {"erp", "online", "import", "mock"}:
+        raise ApiError("mode 只能是 erp / online / import / mock")
+    return mode
+
+
 def product_research(body: dict[str, Any]) -> dict[str, Any]:
+    mode = _research_mode(body)
+    if mode == "online":
+        from .research_online import handle_online_research
+
+        online_body = {
+            "keyword": body.get("keyword"),
+            "marketplace": body.get("marketplace") or "US",
+            "mode": "online",
+        }
+        for key in ("sale_price", "target_profit", "fees_total", "actual_quote", "dimension_scores"):
+            if key in body and body.get(key) not in (None, ""):
+                online_body[key] = body.get(key)
+        result = handle_online_research(online_body)
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        payload = dict(result)
+        payload["is_mock"] = False
+        payload["keyword"] = data.get("keyword") or body.get("keyword")
+        payload["recommendation"] = data.get("recommendation")
+        payload["contains_simulated"] = bool(data.get("contains_simulated"))
+        with _RESEARCH_LOCK:
+            _LAST_RESEARCH["online"] = payload
+        return payload
+    if mode in {"erp", "import"}:
+        labels = {"erp": "教学 ERP", "import": "报表导入"}
+        return {
+            "status": "error",
+            "data": None,
+            "is_mock": False,
+            "reason_code": "mode_not_applicable",
+            "message": f"选品调研不使用{labels[mode]}。请选择在线采集，或由用户主动选择模拟模式。",
+            "meta": {
+                "mode": mode,
+                "source": f"{mode}:product_research",
+                "updated_at": None,
+                "completeness": "missing",
+                "is_mock": False,
+                "missing_fields": [],
+            },
+        }
     dataset = body.get("dataset") or "normal"
     if dataset not in ("normal", "missing"):
         raise ApiError("dataset 只能是 normal 或 missing")
@@ -244,6 +295,15 @@ def product_research(body: dict[str, Any]) -> dict[str, Any]:
         "evidence_complete": evidence_ok,
     }
     payload["engine"] = "ecommerce_agent_platform.context.product_research.run_research"
+    payload["meta"] = {
+        "mode": "mock",
+        "source": "mock:product_research_demo",
+        "updated_at": payload.get("as_of") or None,
+        "completeness": "complete" if payload.get("is_mock") else "partial",
+        "is_mock": True,
+        "missing_fields": list(payload.get("missing_all") or []),
+    }
+    payload["status"] = payload.get("status") or "ok"
     if dataset == "missing":
         payload["dataset_note"] = (
             "选品模块没有独立的缺数夹具：缺数异常阻断集按五维证据不齐调用 run_research（dimension_scores=None），"
@@ -254,7 +314,19 @@ def product_research(body: dict[str, Any]) -> dict[str, Any]:
 
 def product_research_markdown(dataset: str) -> str:
     with _RESEARCH_LOCK:
+        online = _LAST_RESEARCH.get("online")
         result = _LAST_RESEARCH.get(dataset)
+    if isinstance(online, dict) and (online.get("meta") or {}).get("mode") == "online" and dataset == "online":
+        data = online.get("data") or {}
+        lines = [
+            "# 在线选品报告",
+            f"- 关键词：{data.get('keyword') or ''}",
+            f"- 模式：online",
+            f"- 来源：{(online.get('meta') or {}).get('source')}",
+            f"- 建议：{data.get('recommendation') or '待核实'}",
+            f"- 状态：{online.get('status')}",
+        ]
+        return "\n".join(lines) + "\n"
     if result is None:
         product_research({"dataset": dataset})
         with _RESEARCH_LOCK:
@@ -309,6 +381,11 @@ class SupplyChainRuntime:
         return base
 
     def replenishment(self, body: dict[str, Any]) -> dict[str, Any]:
+        mode = str(body.get("mode") or body.get("data_mode") or "mock").strip().lower()
+        if mode not in {"erp", "online", "import", "mock"}:
+            raise ApiError("mode 只能是 erp / online / import / mock")
+        if mode != "mock":
+            return self._replenishment_external(body, mode)
         dataset = body.get("dataset") or "normal"
         sku = body.get("sku") or "white"
         if dataset not in ("normal", "missing"):
@@ -404,7 +481,159 @@ class SupplyChainRuntime:
             "recommendation": to_jsonable(suppliers.recommendation),
             "audit": [to_jsonable(a) for a in self.workflow.get_audit_trail(run_id)],
             "engine": "SupplyChainMvpWorkflowService.run_replenishment / evaluate_suppliers",
+            "mode": "mock",
+            "meta": {
+                "mode": "mock",
+                "source": "mock:demo_replenishment_snapshots",
+                "updated_at": to_jsonable(snap.as_of),
+                "completeness": "complete" if status == "ok" else "partial",
+                "is_mock": True,
+                "missing_fields": [],
+            },
         }
+
+    def _replenishment_external(self, body: dict[str, Any], mode: str) -> dict[str, Any]:
+        """非 mock 模式：只读外部数据，失败即停，禁止生成模拟草稿。"""
+        from datetime import date, timedelta
+
+        from ecommerce_agent_platform.interface.web.adapters.gateway import get_gateway
+        from ecommerce_agent_platform.interface.web.bootstrap import current_data_service
+
+        sku = str(body.get("sku") or "")
+        sku_key = str(body.get("sku_key") or "").strip()
+        if not sku_key and sku in SKU_CHOICES:
+            sku_key = SKU_CHOICES[sku]["sku_key"]
+        store_id = str(body.get("store_id") or "").strip()
+        warehouse_id = str(body.get("warehouse_id") or "").strip()
+        source = f"{mode}:supply_chain"
+        base = {
+            "status": "error",
+            "is_mock": False,
+            "mode": mode,
+            "sku": sku or None,
+            "sku_key": sku_key or None,
+            "draft": None,
+            "orders": [],
+            "recommendations_blocked": True,
+            "meta": {
+                "mode": mode,
+                "source": source,
+                "updated_at": None,
+                "completeness": "missing",
+                "is_mock": False,
+                "missing_fields": [],
+                "erp_label": "教学 ERP" if mode == "erp" else None,
+            },
+        }
+        if mode == "online":
+            base["reason_code"] = "online_not_applicable"
+            base["message"] = "供应链补货不使用在线采集。请选择教学 ERP、导入报表，或由用户主动选择模拟模式。"
+            return base
+        if mode == "import":
+            inventory = get_gateway().read(
+                "inventory",
+                {"sku_key": sku_key, "store_id": store_id, "warehouse_id": warehouse_id, "limit": 50, "offset": 0},
+                "import",
+            )
+            if inventory.get("status") == "error" or not inventory.get("data"):
+                base["reason_code"] = inventory.get("reason_code") or "import_data_missing"
+                base["message"] = inventory.get("message") or "导入模式下没有可用库存，已停止补货建议，未改用模拟数据。"
+                base["meta"] = inventory.get("meta") or base["meta"]
+                return base
+            base["status"] = "pending_verification"
+            base["reason_code"] = "import_replenishment_incomplete"
+            base["message"] = "已读取导入库存，但补货仍缺销量、在途或报价等字段，待核实，未生成模拟草稿。"
+            base["meta"] = inventory.get("meta") or base["meta"]
+            base["data"] = inventory.get("data")
+            return base
+
+        service = current_data_service()
+        if service is None:
+            from ecommerce_agent_platform.interface.web.adapters.registry import get_data_service
+            service = get_data_service()
+        if service is None or getattr(service, "_erp_client", None) is None:
+            # 允许测试注入的 FakeDataService：只要提供 read 即可继续
+            if service is None or not hasattr(service, "read"):
+                base["reason_code"] = "erp_client_unconfigured"
+                base["message"] = "教学 ERP 客户端未配置。当前 ERP 不可用，已停止补货建议，未生成模拟草稿。"
+                return base
+            probe = service.read("inventory", {"sku_key": sku_key or "probe", "limit": 1, "offset": 0}, "erp")
+            if isinstance(probe, dict) and probe.get("reason_code") in {"erp_client_missing", "erp_client_unconfigured"}:
+                base["reason_code"] = "erp_client_unconfigured"
+                base["message"] = probe.get("message") or "教学 ERP 客户端未配置。已停止补货建议，未生成模拟草稿。"
+                return base
+            if isinstance(probe, dict) and probe.get("status") == "error" and not probe.get("data"):
+                code = probe.get("reason_code")
+                base["reason_code"] = "erp_client_unconfigured" if code == "erp_client_missing" else (code or "erp_read_failed")
+                base["message"] = probe.get("message") or "教学 ERP 读取失败，已停止补货建议，未改用模拟数据。"
+                base["meta"] = probe.get("meta") or base["meta"]
+                return base
+
+        missing = [name for name, value in (("sku_key", sku_key), ("store_id", store_id), ("warehouse_id", warehouse_id)) if not value]
+        if missing:
+            base["reason_code"] = "missing_required_fields"
+            base["message"] = "ERP 补货需要 sku_key、store_id、warehouse_id，信息不足时不猜测，也不改用模拟快照。"
+            base["meta"]["missing_fields"] = missing
+            return base
+
+        as_of_raw = str(body.get("as_of") or date.today().isoformat())
+        try:
+            as_of = date.fromisoformat(as_of_raw[:10])
+        except ValueError:
+            base["reason_code"] = "invalid_as_of"
+            base["message"] = "as_of 必须是 YYYY-MM-DD。"
+            return base
+        end_date = str(body.get("end_date") or as_of.isoformat())
+        start_date = str(body.get("start_date") or (as_of - timedelta(days=29)).isoformat())
+        safety_days = body.get("safety_days", 7)
+        if isinstance(safety_days, bool) or isinstance(safety_days, float):
+            base["reason_code"] = "invalid_safety_days"
+            base["message"] = "safety_days 必须是整数。"
+            return base
+        try:
+            safety_days_int = int(safety_days)
+        except (TypeError, ValueError):
+            base["reason_code"] = "invalid_safety_days"
+            base["message"] = "safety_days 必须是整数。"
+            return base
+        budget = body.get("budget_cny") or "0"
+        from ecommerce_agent_platform.infrastructure.erp.replenishment_bridge import (
+            run_single_sku_replenishment_from_data_service,
+        )
+        try:
+            result = run_single_sku_replenishment_from_data_service(
+                service,
+                sku_key=sku_key,
+                store_id=store_id,
+                warehouse_id=warehouse_id,
+                as_of=as_of,
+                start_date=start_date,
+                end_date=end_date,
+                safety_days=safety_days_int,
+                budget_cny=str(budget),
+                mode="erp",
+            )
+        except Exception as exc:
+            base["reason_code"] = "erp_read_failed"
+            base["message"] = f"教学 ERP 补货读取失败：{type(exc).__name__}。未改用模拟数据。"
+            return base
+        payload = to_jsonable(result)
+        payload["is_mock"] = False
+        payload["mode"] = "erp"
+        payload["draft"] = None
+        payload["recommendations_blocked"] = payload.get("status") in {"error", "stop", "pending_verification"}
+        payload["meta"] = {
+            "mode": "erp",
+            "source": "erp:replenishment_bridge",
+            "updated_at": payload.get("as_of"),
+            "completeness": "complete" if payload.get("status") == "ok" else "partial",
+            "is_mock": False,
+            "missing_fields": list(payload.get("missing_fields") or []),
+            "erp_label": "教学 ERP",
+        }
+        if payload.get("reason_code") == "erp_client_missing":
+            payload["reason_code"] = "erp_client_unconfigured"
+        return payload
 
     def suppliers(self, sku_key: str) -> dict[str, Any]:
         with self.lock:
@@ -608,6 +837,9 @@ def _profit_reconciliation_mock(params: dict[str, str]) -> dict[str, Any]:
 
 def profit_csv(params: dict[str, str]) -> bytes:
     """与 Streamlit 页面 _csv_bytes 相同的列与缺失留空规则（缺失不写 0）。"""
+    mode = str(params.get("mode") or params.get("data_mode") or "mock").strip().lower()
+    if mode not in ("", "mock"):
+        raise ApiError("非模拟模式的利润导出须与当前数据模式一致；当前仅模拟模式提供 CSV 导出，ERP/导入失败时不会导出模拟差额。")
     q = profit_query(params)
     result = PROFIT.analyze(q)
     buffer = io.StringIO()

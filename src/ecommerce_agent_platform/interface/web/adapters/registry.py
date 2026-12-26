@@ -65,16 +65,8 @@ def register_knowledge_client(client: Any) -> None:
 
 
 def get_data_service() -> Any:
-    if _DATA_SERVICE is not None:
-        return _DATA_SERVICE
-    try:
-        from ecommerce_agent_platform.infrastructure.database.service import DataService  # type: ignore
-    except Exception:
-        return None
-    try:
-        return DataService()
-    except Exception:
-        return None
+    """返回已注册的统一数据层。禁止自动构造缺少 ERP 客户端的 DataService()。"""
+    return _DATA_SERVICE
 
 
 def get_erp_read_client() -> Any:

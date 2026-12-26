@@ -332,6 +332,7 @@ svg.chart{display:block;width:100%;height:auto}
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
         离线模拟 · 不执行真实外部操作
       </span>
+      <a class="btn-approve" id="openChat" href="/chat/">对话工作台</a>
       <button class="btn-approve" id="openApprovals">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 12l2 2 4-4"/><path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/></svg>
         L2 待审批 <span class="badge" id="aprBadge">0</span>
@@ -547,7 +548,8 @@ const PAGES = [
   { id:"profit", name:"利润与对账", sub:"Profit & Reconciliation", phase:"一期" },
   { id:"ads", name:"广告运营", sub:"Ads & Operations", phase:"二期" },
   { id:"cs", name:"智能客服", sub:"Service & Compliance", phase:"二期" },
-  { id:"imports", name:"数据导入", sub:"Excel / CSV Import", phase:"接入" }
+  { id:"imports", name:"数据导入", sub:"Excel / CSV Import", phase:"接入" },
+  { id:"chat", name:"对话工作台", sub:"DeepSeek Agent Chat", phase:"接入" }
 ];
 const ICONS = {
   research:'<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4-4"/></svg>',
@@ -555,7 +557,8 @@ const ICONS = {
   profit:'<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19V5"/><path d="M4 19h16"/><path d="M8 15l3-4 3 2 5-6"/></svg>',
   ads:'<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 5h18l-7 8v6l-4 2v-8z"/></svg>',
   cs:'<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5h16v11H9l-5 4z"/></svg>',
-  imports:'<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v12"/><path d="M8 11l4 4 4-4"/><path d="M5 19h14"/></svg>'
+  imports:'<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v12"/><path d="M8 11l4 4 4-4"/><path d="M5 19h14"/></svg>',
+  chat:'<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5h16v11H9l-5 4z"/></svg>'
 };
 function renderNav(){
   const pc = pendingCount();
@@ -1277,7 +1280,7 @@ function rerenderKeepFocus(id){
 document.addEventListener("click", (e) => {
   const t = e.target.closest("button, tr, .apr, #overlay");
   if (!t) return;
-  if (t.dataset.page){ S.page = t.dataset.page; render(); window.scrollTo(0,0); return; }
+  if (t.dataset.page){ if (t.dataset.page === "chat"){ location.href = "/chat/"; return; } S.page = t.dataset.page; render(); window.scrollTo(0,0); return; }
   if (t.dataset.ds){ S.ds = t.dataset.ds; render(); toast(S.ds === "missing" ? "已切换到缺数异常阻断集" : "已切换到正常演示集"); return; }
   if (t.id === "modeSwitch"){ S.mode = S.mode === "offline" ? "live" : "offline"; render(); toast(S.mode === "live" ? "已切换为实时连接模式（原型不调用外部接口）" : "已切换为离线演示模式"); return; }
   if (t.id === "openApprovals"){ openDrawer(); return; }
@@ -1404,14 +1407,20 @@ function fmtTime(s){ if (!s) return ""; return String(s).replace("T", " ").slice
 function srcChip(engine){ return '<span class="chip" title="' + esc(engine || "") + '"><span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:#16A34A;margin-right:5px"></span>来源 <code>Python context/</code></span>'; }
 
 function researchBody(){
-  return {
+  const mode = S.dataMode || "mock";
+  const body = {
     dataset: S.ds,
     marketplace: S.site.split(" ")[0],
-    sale_price: S.rSale,
-    fees_total: S.rFees,
-    target_profit: S.rTarget,
-    actual_quote: S.rQuote
+    mode: mode,
+    keyword: "pet water fountain"
   };
+  if (mode !== "online"){
+    body.sale_price = S.rSale;
+    body.fees_total = S.rFees;
+    body.target_profit = S.rTarget;
+    body.actual_quote = S.rQuote;
+  }
+  return body;
 }
 async function loadResearch(){
   try { LIVE.research[S.ds] = await apiPost("/api/product-research", researchBody()); LIVE.researchErr = null; }
@@ -1419,7 +1428,12 @@ async function loadResearch(){
 }
 async function loadSupply(){
   try {
-    LIVE.supply = await apiPost("/api/supply-chain/replenishment", { dataset: S.ds, sku: S.scSku, budget_cny: S.scBudget });
+    LIVE.supply = await apiPost("/api/supply-chain/replenishment", {
+      dataset: S.ds, sku: S.scSku, budget_cny: S.scBudget, mode: S.dataMode || "mock",
+      store_id: (S.store && S.store !== "全部店铺") ? S.store : "",
+      warehouse_id: "US-FBA-01",
+      sku_key: S.scSku === "red" ? "TEE-RD-S" : "store-A_T恤_白_M"
+    });
     LIVE.supplyErr = null;
   } catch (e){ LIVE.supplyErr = e.message; }
   await loadScState();
@@ -1490,6 +1504,20 @@ async function bootLive(){
 function renderResearchLive(){
   const d = LIVE.research[S.ds];
   if (!d) return pageHead("选品调研", "正在从 Python 业务层读取…", "") + '<div class="callout ' + (LIVE.researchErr ? "err" : "info") + '">' + (LIVE.researchErr ? "运行异常：" + esc(LIVE.researchErr) : "加载中") + '</div>';
+  if ((d.meta && d.meta.mode && d.meta.mode !== "mock") || d.status === "error" || !d.profit_view){
+    const data = d.data || {};
+    const warnings = ((d.meta && d.meta.warnings) || []).concat(data.missing || []);
+    let html = pageHead("选品调研", "按当前数据模式读取 · 失败不改用模拟", "");
+    html += metaBanner(d.meta, d.message);
+    html += '<div class="callout ' + (d.status === "error" || d.status === "stop" ? "err" : "pv") + ' mb"><b>' + esc(d.status || "error") + '：</b>' + esc(d.message || ((d.meta && d.meta.warnings) || []).join("；") || "已停止给出经营建议") + '。不会自动改用模拟数据。</div>';
+    html += '<div class="kpis k5">' +
+      kpi("建议", data.recommendation || d.recommendation || "待核实", "", "") +
+      kpi("综合评分", data.score && data.score.total ? esc(data.score.total) : null, "", "") +
+      kpi("模拟标记", String(d.is_mock === true), "", "") +
+      '</div>';
+    if (warnings.length) html += '<section class="card mb"><div class="card-h"><h2>失败原因与缺项</h2></div><div class="card-b"><ul>' + warnings.map(x => '<li>' + esc(x) + '</li>').join("") + '</ul></div></section>';
+    return html;
+  }
   const p = d.profit_view, sc = d.score;
   const m = S.ds === "missing";
   const steps = d.steps.map(s => ({ i:s.index, name:s.name, st:stKey(s.status), code:s.status, sum:s.summary, miss:s.missing || [], details:s.details || {} }));
@@ -1599,6 +1627,12 @@ function orderStateHtml(o){
 function renderSupplyLive(){
   const d = LIVE.supply;
   if (!d) return pageHead("供应链与补货", "正在从 Python 业务层读取…", "") + '<div class="callout ' + (LIVE.supplyErr ? "err" : "info") + '">' + (LIVE.supplyErr ? "运行异常：" + esc(LIVE.supplyErr) : "加载中") + '</div>';
+  if (d.status === "error" || d.recommendations_blocked || !d.calculation || !d.snapshot){
+    let html = pageHead("供应链与补货", "按当前数据模式读取 · 失败不生成模拟草稿", "");
+    html += metaBanner(d.meta, d.message);
+    html += '<div class="callout err mb"><b>补货建议已停止：</b>' + esc(d.message || LIVE.supplyErr || "读取失败") + '。不会自动改用模拟数据，也不会生成模拟草稿。</div>';
+    return html;
+  }
   const c = d.calculation, snap = d.snapshot, inv = snap.inventory || {};
   const blocked = d.status !== "ok";
   let html = pageHead("供应链与补货", "补货试算 → 选商 → 模拟采购草稿 → L2 审批 → 模拟 ERP · 由 <code>SupplyChainMvpWorkflowService</code> 实时计算",
@@ -2013,7 +2047,7 @@ document.addEventListener("click", async (e) => {
   const t = e.target.closest("button, tr, .apr, #overlay");
   if (!t) return;
   const stop = () => { e.stopImmediatePropagation(); e.preventDefault(); };
-  if (t.dataset.page){ stop(); S.page = t.dataset.page; await loadPage(); render(); window.scrollTo(0,0); return; }
+  if (t.dataset.page){ stop(); if (t.dataset.page === "chat"){ location.href = "/chat/"; return; } S.page = t.dataset.page; await loadPage(); render(); window.scrollTo(0,0); return; }
   if (t.dataset.ds){ stop(); S.ds = t.dataset.ds; S.pfSel = null; await loadPage(); if (S.page !== "supply") await loadScState(); render(); toast(S.ds === "missing" ? "已切换到缺数异常阻断集（后端重新计算）" : "已切换到正常演示集（后端重新计算）"); return; }
   if (t.id === "importSubmit"){
     stop();
@@ -2069,7 +2103,7 @@ document.addEventListener("click", async (e) => {
   }
 
   if (t.dataset.pfcur){ stop(); LIVE.pfCur = t.dataset.pfcur; S.pfSel = null; await loadProfit(); render(); return; }
-  if (t.id === "pfExport"){ stop(); const r = await downloadFrom("/api/profit-reconciliation/export.csv?dataset=" + S.ds + "&currency=" + LIVE.pfCur, "profit_reconciliation_differences.csv"); if (r) toast("后端已生成并导出 " + r.name + "（" + r.size + " 字节）"); return; }
+  if (t.id === "pfExport"){ stop(); const r = await downloadFrom("/api/profit-reconciliation/export.csv?dataset=" + S.ds + "&currency=" + LIVE.pfCur + "&mode=" + encodeURIComponent(S.dataMode || "mock"), "profit_reconciliation_differences.csv"); if (r) toast("后端已生成并导出 " + r.name + "（" + r.size + " 字节）"); return; }
 }, true);
 
 document.addEventListener("change", async (e) => {
@@ -2079,7 +2113,7 @@ document.addEventListener("change", async (e) => {
   if (el.id === "aprUnauth"){ S.aprUnauth = el.checked; return; }
   if (el.id === "siteSel"){ e.stopImmediatePropagation(); S.site = el.value; await loadPage(); render(); return; }
   if (el.id === "storeSel"){ e.stopImmediatePropagation(); S.store = el.value; await loadPage(); render(); return; }
-  if (el.id === "dataModeSel"){ e.stopImmediatePropagation(); S.dataMode = el.value; await loadPage(); render(); toast(S.dataMode === "mock" ? "已切换到模拟模式（结果标注为模拟）" : "已切换数据模式：" + S.dataMode); return; }
+  if (el.id === "dataModeSel"){ e.stopImmediatePropagation(); S.dataMode = el.value; LIVE.research = {}; LIVE.supply = null; LIVE.profit = null; LIVE.ads = null; LIVE.cs = null; LIVE.researchErr = null; LIVE.supplyErr = null; LIVE.profitErr = null; LIVE.adsErr = null; LIVE.csErr = null; await loadPage(); render(); toast(S.dataMode === "mock" ? "已切换到模拟模式（结果标注为模拟）" : "已切换数据模式：" + S.dataMode); return; }
   if (el.id === "importKindSel"){ e.stopImmediatePropagation(); S.importKind = el.value; render(); return; }
   if (el.dataset && el.dataset.field === "scBudget"){ e.stopImmediatePropagation(); S.scBudget = el.value; await loadSupply(); render(); return; }
 }, true);
