@@ -528,6 +528,16 @@ class SupplyChainRuntime:
             base["message"] = "供应链补货不使用在线采集。请选择教学 ERP、导入报表，或由用户主动选择模拟模式。"
             return base
         if mode == "import":
+            missing = [name for name, value in (("sku_key", sku_key), ("store_id", store_id), ("warehouse_id", warehouse_id)) if not value]
+            if missing:
+                base["reason_code"] = "missing_required_fields"
+                base["message"] = "导入补货需要 sku_key、store_id、warehouse_id，信息不足时不猜测，也不改用模拟快照。"
+                base["meta"]["missing_fields"] = missing
+                return base
+            blocked = self._combination_allowed(mode, store_id, warehouse_id, sku_key)
+            if blocked is not None:
+                base.update(blocked)
+                return base
             inventory = get_gateway().read(
                 "inventory",
                 {"sku_key": sku_key, "store_id": store_id, "warehouse_id": warehouse_id, "limit": 50, "offset": 0},
@@ -572,6 +582,10 @@ class SupplyChainRuntime:
             base["reason_code"] = "missing_required_fields"
             base["message"] = "ERP 补货需要 sku_key、store_id、warehouse_id，信息不足时不猜测，也不改用模拟快照。"
             base["meta"]["missing_fields"] = missing
+            return base
+        blocked = self._combination_allowed("erp", store_id, warehouse_id, sku_key)
+        if blocked is not None:
+            base.update(blocked)
             return base
 
         as_of_raw = str(body.get("as_of") or date.today().isoformat())
@@ -709,7 +723,6 @@ class SupplyChainRuntime:
             }
         from ecommerce_agent_platform.interface.web.adapters.gateway import get_gateway
         inventory = get_gateway().read("inventory", {"limit": 200, "offset": 0}, mode)
-        products = get_gateway().read("products", {"limit": 200, "offset": 0}, mode) if mode == "erp" else {"status": "ok", "data": []}
         if inventory.get("status") == "error":
             return {
                 "status": "error",
@@ -722,23 +735,37 @@ class SupplyChainRuntime:
                 "message": inventory.get("message") or "无法读取有效库存目录，请先接入数据或改选其他模式。",
                 "meta": inventory.get("meta") or {"mode": mode, "is_mock": False, "completeness": "missing", "missing_fields": [], "source": f"{mode}:inventory", "updated_at": None},
             }
+        completeness = str((inventory.get("meta") or {}).get("completeness") or "missing")
+        if completeness != "complete":
+            return {
+                "status": "error",
+                "mode": mode,
+                "is_mock": False,
+                "stores": [],
+                "warehouses": [],
+                "skus": [],
+                "reason_code": "catalog_incomplete",
+                "message": "库存目录分页未读完，不能把当前页当作完整可选范围，已停止补货建议。",
+                "meta": inventory.get("meta") or {"mode": mode, "is_mock": False, "completeness": completeness, "missing_fields": [], "source": f"{mode}:inventory", "updated_at": None},
+            }
         rows = []
         stores: list[str] = []
         warehouses: list[str] = []
-        for row in list(inventory.get("data") or []) + list(products.get("data") or []):
+        for row in list(inventory.get("data") or []):
             if not isinstance(row, dict):
                 continue
             store_id = str(row.get("store_id") or "").strip()
             warehouse_id = str(row.get("warehouse_id") or row.get("wid") or "").strip()
             sku_key = str(row.get("sku_key") or row.get("sku") or "").strip()
-            if store_id and store_id not in stores:
+            if not (store_id and warehouse_id and sku_key):
+                continue
+            if store_id not in stores:
                 stores.append(store_id)
-            if warehouse_id and warehouse_id not in warehouses:
+            if warehouse_id not in warehouses:
                 warehouses.append(warehouse_id)
-            if sku_key:
-                item = {"store_id": store_id or None, "warehouse_id": warehouse_id or None, "sku_key": sku_key}
-                if item not in rows:
-                    rows.append(item)
+            item = {"store_id": store_id, "warehouse_id": warehouse_id, "sku_key": sku_key}
+            if item not in rows:
+                rows.append(item)
         if not rows:
             return {
                 "status": "error",
@@ -759,6 +786,33 @@ class SupplyChainRuntime:
             "warehouses": warehouses,
             "skus": rows,
             "meta": inventory.get("meta"),
+        }
+
+    def _combination_allowed(self, mode: str, store_id: str, warehouse_id: str, sku_key: str) -> dict[str, Any] | None:
+        catalog = self.catalog({"mode": mode})
+        if catalog.get("status") != "ok":
+            return catalog
+        allowed = any(
+            isinstance(row, dict)
+            and row.get("store_id") == store_id
+            and row.get("warehouse_id") == warehouse_id
+            and row.get("sku_key") == sku_key
+            for row in (catalog.get("skus") or [])
+        )
+        if allowed:
+            return None
+        return {
+            "status": "error",
+            "mode": mode,
+            "is_mock": False,
+            "draft": None,
+            "recommendations_blocked": True,
+            "reason_code": "invalid_combination",
+            "message": "店铺、仓库与 SKU 组合不在当前完整目录中，已停止补货建议。",
+            "sku_key": sku_key,
+            "store_id": store_id,
+            "warehouse_id": warehouse_id,
+            "meta": catalog.get("meta") or {"mode": mode, "is_mock": False, "completeness": "missing", "missing_fields": [], "source": f"{mode}:inventory", "updated_at": None},
         }
 
     def suppliers(self, sku_key: str) -> dict[str, Any]:
