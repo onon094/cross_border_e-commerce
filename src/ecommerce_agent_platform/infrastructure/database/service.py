@@ -17,6 +17,7 @@ import os
 from typing import Any
 
 from ecommerce_agent_platform.infrastructure.database.contracts import (
+    filter_error_detail_code,
     make_envelope,
     normalize_dataset_name,
     normalize_filters,
@@ -170,11 +171,13 @@ class DataService:
             raw_envelope = fn(dataset, filters)
             envelope = validate_envelope(raw_envelope, expected_mode=mode)
         except ErpReadOnlyError as exc:
+            detail_code = filter_error_detail_code(getattr(exc, "error_detail_code", None))
             return self._error_and_audit(
                 dataset=dataset,
                 mode=mode,
                 source=source_hint,
                 reason_code=exc.reason_code,
+                error_detail_code=detail_code,
                 message=str(exc),
             )
         except Exception as exc:
@@ -199,7 +202,9 @@ class DataService:
         source: str,
         reason_code: str,
         message: str,
+        error_detail_code: str | None = None,
     ) -> dict[str, Any]:
+        safe_detail = filter_error_detail_code(error_detail_code)
         env = make_envelope(
             status="error",
             data=[],
@@ -208,6 +213,7 @@ class DataService:
             updated_at=None,
             completeness="missing",
             reason_code=reason_code,
+            error_detail_code=safe_detail,
             message=message,
         )
         self._audit_read(dataset, mode, env, action="read_error")
@@ -224,6 +230,15 @@ class DataService:
         if self._sqlite_store is None:
             return
         meta = envelope["meta"]
+        detail: dict[str, Any] = {
+            "updated_at": meta["updated_at"],
+            "from_cache": meta.get("from_cache", False),
+        }
+        safe_detail = filter_error_detail_code(
+            envelope.get("error_detail_code") or meta.get("error_detail_code")
+        )
+        if safe_detail is not None:
+            detail["error_detail_code"] = safe_detail
         self._sqlite_store.append_audit(
             actor="data_service",
             action=action,
@@ -234,10 +249,7 @@ class DataService:
             completeness=meta["completeness"],
             is_mock=meta["is_mock"],
             reason_code=envelope["reason_code"],
-            detail={
-                "updated_at": meta["updated_at"],
-                "from_cache": meta.get("from_cache", False),
-            },
+            detail=detail,
         )
 
 

@@ -380,11 +380,13 @@ def profit_from_mode(params: dict[str, Any], fallback) -> dict[str, Any]:
     }
     for name, result in reads.items():
         if result.get("status") == "error":
+            detail_code = result.get("error_detail_code") or (result.get("meta") or {}).get("error_detail_code")
             err = error_envelope(
                 mode=mode,
                 source=str((result.get("meta") or {}).get("source") or name),
                 message=result.get("message") or f"{name} 读取失败，已停止利润与对账建议",
                 reason_code=result.get("reason_code") or "source_failed",
+                error_detail_code=detail_code,
             )
             err["recommendations_blocked"] = True
             err["sources"] = {k: {"status": v.get("status"), "meta": v.get("meta"), "message": v.get("message")} for k, v in reads.items()}

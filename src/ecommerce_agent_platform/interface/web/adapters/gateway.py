@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ecommerce_agent_platform.infrastructure.database.contracts import filter_error_detail_code
 from ecommerce_agent_platform.infrastructure.imports.service import get_import_service
 
 from .envelope import envelope, error_envelope, now_iso
@@ -169,6 +170,12 @@ class DataGateway:
                             result["message"] = (
                                 "教学 ERP 客户端未配置。请注册 DataService 或只读 ERP 客户端后再使用 erp 模式。"
                             )
+                    detail_code = filter_error_detail_code(
+                        result.get("error_detail_code") or result["meta"].get("error_detail_code")
+                    )
+                    if detail_code is not None:
+                        result["error_detail_code"] = detail_code
+                        result["meta"]["error_detail_code"] = detail_code
                     return result
                 if isinstance(result, dict) and "data" in result and "meta" in result:
                     items = result.get("data") or []

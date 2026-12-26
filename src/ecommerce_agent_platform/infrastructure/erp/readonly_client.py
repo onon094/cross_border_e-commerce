@@ -31,8 +31,10 @@ from ecommerce_agent_platform.infrastructure.erp.auth_client import (
     ErpAuthConfig,
     ErpAuthConfigError,
     ErpAuthError,
+    ErpAuthNetworkError,
     HttpSender,
     _build_ssl_context,
+    _classify_tls_error as _auth_classify_tls_error,
     _validate_base_url,
     _validate_timeout,
 )
@@ -180,26 +182,8 @@ class _ReadOnlyNoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _classify_tls_error(exc: ssl.SSLError) -> tuple[str, str]:
-    """区分 TLS 证书不受信任与证书地址不匹配（严格脱敏，不回显主机或证书原始内容）。"""
-    text = str(exc).lower()
-    verify_code = getattr(exc, "verify_code", None)
-    if (
-        verify_code in (62, 63, 64)
-        or "hostname mismatch" in text
-        or "ip address mismatch" in text
-        or "doesn't match" in text
-    ):
-        return "erp_tls_hostname_mismatch", "ERP 只读请求 TLS 证书地址与访问主机不匹配"
-    if (
-        verify_code in (18, 19, 20, 21)
-        or "self-signed" in text
-        or "self signed" in text
-        or "unable to get local issuer" in text
-        or "untrusted" in text
-        or "certificate verify failed" in text
-    ):
-        return "erp_tls_untrusted", "ERP 只读请求 TLS 证书不受信任（自签名或根证书缺失）"
-    return "erp_network_error", "ERP 只读请求 TLS 证书或主机名校验失败"
+    """复用认证层的脱敏 TLS 分类，确保认证与读取分类口径一致。"""
+    return _auth_classify_tls_error(exc, scope="ERP 只读请求")
 
 
 def _default_send(
@@ -434,7 +418,21 @@ class ErpReadOnlyClient:
             raise ErpReadOnlyConfigError("未提供 access_token 或 ERP 认证配置，无法发起受保护请求")
         try:
             token = self._auth_client.fetch_access_token()
+        except ErpAuthNetworkError as exc:
+            detail = getattr(exc, "error_detail_code", "erp_network_error")
+            raise ErpReadOnlyNetworkError(
+                f"ERP 认证连接失败：{exc}",
+                detail_code=detail,
+            ) from None
+        except ErpAuthConfigError as exc:
+            raise ErpReadOnlyConfigError(f"ERP 认证配置无效：{exc}") from None
         except ErpAuthError as exc:
+            detail = getattr(exc, "error_detail_code", None)
+            if detail == "erp_permission_denied":
+                raise ErpReadOnlyAuthError(
+                    f"ERP 认证权限不足：{exc}",
+                    detail_code="erp_permission_denied",
+                ) from None
             raise ErpReadOnlyAuthError(
                 f"ERP 认证失败：{exc}",
                 detail_code="erp_auth_failed",

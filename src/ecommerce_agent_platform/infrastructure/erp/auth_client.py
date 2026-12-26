@@ -38,17 +38,69 @@ HttpSender = Callable[..., tuple[int, bytes]]
 class ErpAuthError(RuntimeError):
     """ERP 认证异常基类（所有子异常消息均严格脱敏）。"""
 
+    default_detail_code: str = "erp_auth_failed"
+
+    def __init__(self, message: str = "", *, detail_code: str | None = None) -> None:
+        self.error_detail_code = detail_code or self.default_detail_code
+        super().__init__(message)
+
 
 class ErpAuthConfigError(ErpAuthError):
     """认证配置缺失、格式非法或 CA 证书无效。"""
+
+    default_detail_code = "erp_config_invalid"
 
 
 class ErpAuthNetworkError(ErpAuthError):
     """TLS 校验失败、超时、重定向拦截或网络连接失败。"""
 
+    default_detail_code = "erp_network_error"
+
+    def __init__(self, message: str = "", *, detail_code: str | None = None) -> None:
+        resolved = detail_code or _infer_network_detail_code(message)
+        super().__init__(message, detail_code=resolved)
+
 
 class ErpAuthResponseError(ErpAuthError):
     """非 200 HTTP 状态、响应超限、非法 JSON、业务 code 非 0 或缺少令牌。"""
+
+    default_detail_code = "erp_auth_failed"
+
+
+def _infer_network_detail_code(message: str) -> str:
+    """兼容仅传固定脱敏文案构造的 ErpAuthNetworkError，不读取或暴露原始异常。"""
+    if "超时" in message:
+        return "erp_timeout"
+    if "地址与访问主机不匹配" in message:
+        return "erp_tls_hostname_mismatch"
+    if "不受信任" in message:
+        return "erp_tls_untrusted"
+    if "TLS 证书" in message:
+        return "erp_tls_verification_failed"
+    return "erp_network_error"
+
+
+def _classify_tls_error(exc: ssl.SSLError, *, scope: str = "认证请求") -> tuple[str, str]:
+    """区分 TLS 证书不受信任与证书地址不匹配（严格脱敏，不回显主机或证书原始内容）。"""
+    text = str(exc).lower()
+    verify_code = getattr(exc, "verify_code", None)
+    if (
+        verify_code in (62, 63, 64)
+        or "hostname mismatch" in text
+        or "ip address mismatch" in text
+        or "doesn't match" in text
+    ):
+        return "erp_tls_hostname_mismatch", f"{scope} TLS 证书地址与访问主机不匹配"
+    if (
+        verify_code in (18, 19, 20, 21)
+        or "self-signed" in text
+        or "self signed" in text
+        or "unable to get local issuer" in text
+        or "untrusted" in text
+        or "certificate verify failed" in text
+    ):
+        return "erp_tls_untrusted", f"{scope} TLS 证书不受信任（自签名或根证书缺失）"
+    return "erp_tls_verification_failed", f"{scope} TLS 证书或主机名校验失败"
 
 
 def _validate_non_blank_str(name: str, value: object) -> str:
@@ -195,30 +247,45 @@ def _default_send(
         code = exc.code
         if 300 <= code < 400:
             raise ErpAuthNetworkError(
-                f"认证请求收到重定向响应（HTTP {code}），已禁止跟随"
+                f"认证请求收到重定向响应（HTTP {code}），已禁止跟随",
+                detail_code="erp_network_error",
             ) from None
-        raise ErpAuthResponseError(f"认证请求失败：HTTP {code}") from None
-    except (ssl.SSLCertVerificationError, ssl.SSLError):
-        raise ErpAuthNetworkError("认证请求 TLS 证书或主机名校验失败") from None
+        if code == 403:
+            raise ErpAuthResponseError(
+                "认证请求权限不足：HTTP 403",
+                detail_code="erp_permission_denied",
+            ) from None
+        if code == 401:
+            raise ErpAuthResponseError(
+                "认证请求认证失败：HTTP 401",
+                detail_code="erp_auth_failed",
+            ) from None
+        raise ErpAuthResponseError(f"认证请求失败：HTTP {code}", detail_code="erp_auth_failed") from None
+    except (ssl.SSLCertVerificationError, ssl.SSLError) as exc:
+        detail_code, msg = _classify_tls_error(exc, scope="认证请求")
+        raise ErpAuthNetworkError(msg, detail_code=detail_code) from None
     except (TimeoutError, socket.timeout):
-        raise ErpAuthNetworkError("认证请求超时") from None
+        raise ErpAuthNetworkError("认证请求超时", detail_code="erp_timeout") from None
     except http.client.HTTPException:
-        raise ErpAuthNetworkError("认证请求 HTTP 协议响应异常") from None
+        raise ErpAuthNetworkError("认证请求 HTTP 协议响应异常", detail_code="erp_network_error") from None
     except urllib.error.URLError as exc:
         reason = exc.reason
         if isinstance(reason, (ssl.SSLCertVerificationError, ssl.SSLError)):
-            raise ErpAuthNetworkError("认证请求 TLS 证书或主机名校验失败") from None
+            detail_code, msg = _classify_tls_error(reason, scope="认证请求")
+            raise ErpAuthNetworkError(msg, detail_code=detail_code) from None
         if isinstance(reason, (TimeoutError, socket.timeout)):
-            raise ErpAuthNetworkError("认证请求超时") from None
-        raise ErpAuthNetworkError("认证请求网络连接失败") from None
+            raise ErpAuthNetworkError("认证请求超时", detail_code="erp_timeout") from None
+        raise ErpAuthNetworkError("认证请求网络连接失败", detail_code="erp_network_error") from None
 
 
 def _parse_access_token(status_code: int, raw_body: bytes) -> str:
     """严格校验 HTTP 200、code 为数字 0（排除布尔值）且 data.access_token 为非空白字符串。"""
     if 300 <= status_code < 400:
         raise ErpAuthNetworkError(f"认证请求收到重定向响应（HTTP {status_code}），已禁止跟随")
+    if status_code == 403:
+        raise ErpAuthResponseError("认证请求权限不足：HTTP 403", detail_code="erp_permission_denied")
     if status_code != 200:
-        raise ErpAuthResponseError(f"认证请求失败：HTTP {status_code}")
+        raise ErpAuthResponseError(f"认证请求失败：HTTP {status_code}", detail_code="erp_auth_failed")
 
     if len(raw_body) > MAX_RESPONSE_BYTES:
         raise ErpAuthResponseError("认证响应体超过允许大小上限")

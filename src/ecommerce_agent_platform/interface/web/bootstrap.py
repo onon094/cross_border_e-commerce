@@ -71,6 +71,12 @@ def classify_erp_error(exc: BaseException | None) -> dict[str, str]:
                 "reason_code": "erp_tls_untrusted",
                 "message": "ERP 证书不受信任（自签名或缺少可信 CA，请通过 ERP_CA_BUNDLE 注入已确认证书）",
             }
+        if detail == "erp_tls_verification_failed":
+            return {
+                "category": "证书校验失败",
+                "reason_code": "erp_tls_verification_failed",
+                "message": "ERP 证书或主机名校验失败（请核对可信 CA 与访问地址）",
+            }
         if detail == "erp_timeout":
             return {
                 "category": "网络超时",
@@ -211,6 +217,7 @@ def _make_config_error_handler(init_error: dict[str, Any]):
             updated_at=None,
             completeness="missing",
             reason_code=init_error["reason_code"],
+            error_detail_code=init_error["reason_code"],
             message=init_error["message"],
         )
 

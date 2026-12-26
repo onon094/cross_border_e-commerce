@@ -12,6 +12,26 @@ from typing import Any
 DATA_MODES = ("erp", "online", "import", "mock")
 RESULT_STATUSES = ("ok", "pending_verification", "stop", "error")
 COMPLETENESS_VALUES = ("complete", "partial", "missing")
+ALLOWED_ERROR_DETAIL_CODES = frozenset({
+    "erp_client_unconfigured",
+    "erp_config_invalid",
+    "erp_tls_untrusted",
+    "erp_tls_hostname_mismatch",
+    "erp_tls_verification_failed",
+    "erp_timeout",
+    "erp_network_error",
+    "erp_auth_failed",
+    "erp_permission_denied",
+    "erp_response_error",
+    "erp_forbidden_path",
+})
+
+
+def filter_error_detail_code(value: Any) -> str | None:
+    """仅允许白名单内的稳定细分错误码透出，防止异常细节或凭据泄露。"""
+    if type(value) is str and value in ALLOWED_ERROR_DETAIL_CODES:
+        return value
+    return None
 
 ALLOWED_STANDARD_FILTERS = (
     "store_id",
@@ -135,6 +155,7 @@ def make_envelope(
     missing_fields: Sequence[str] = (),
     reason_code: str | None = None,
     message: str | None = None,
+    error_detail_code: str | None = None,
     extra_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """构建符合三期跨模块契约的标准返回信封。"""
@@ -145,6 +166,7 @@ def make_envelope(
         raise ValueError(f"非法 completeness：{completeness!r}")
     if type(source) is not str or not source.strip():
         raise ValueError("meta.source 必须为非空字符串")
+    safe_detail = filter_error_detail_code(error_detail_code)
 
     meta: dict[str, Any] = {
         "mode": valid_mode,
@@ -154,6 +176,8 @@ def make_envelope(
         "is_mock": valid_mode == "mock",
         "missing_fields": [str(f) for f in missing_fields],
     }
+    if safe_detail is not None:
+        meta["error_detail_code"] = safe_detail
     if extra_meta:
         for k, v in extra_meta.items():
             if k not in meta:
@@ -166,6 +190,8 @@ def make_envelope(
         "reason_code": reason_code,
         "message": message,
     }
+    if safe_detail is not None:
+        envelope["error_detail_code"] = safe_detail
     return envelope
 
 

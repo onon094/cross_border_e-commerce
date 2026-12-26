@@ -575,6 +575,9 @@ class SupplyChainRuntime:
                 base["reason_code"] = "erp_client_unconfigured" if code == "erp_client_missing" else (code or "erp_read_failed")
                 base["message"] = probe.get("message") or "教学 ERP 读取失败，已停止补货建议，未改用模拟数据。"
                 base["meta"] = probe.get("meta") or base["meta"]
+                detail_code = probe.get("error_detail_code") or (base["meta"] or {}).get("error_detail_code")
+                if detail_code:
+                    base["error_detail_code"] = detail_code
                 return base
 
         missing = [name for name, value in (("sku_key", sku_key), ("store_id", store_id), ("warehouse_id", warehouse_id)) if not value]
@@ -686,6 +689,9 @@ class SupplyChainRuntime:
             "missing_fields": list(payload.get("missing_fields") or []),
             "erp_label": "教学 ERP",
         }
+        detail_code = payload.get("error_detail_code")
+        if detail_code:
+            payload["meta"]["error_detail_code"] = detail_code
         if payload.get("reason_code") == "erp_client_missing":
             payload["reason_code"] = "erp_client_unconfigured"
         return payload
@@ -724,7 +730,8 @@ class SupplyChainRuntime:
         from ecommerce_agent_platform.interface.web.adapters.gateway import get_gateway
         inventory = get_gateway().read("inventory", {"limit": 200, "offset": 0}, mode)
         if inventory.get("status") == "error":
-            return {
+            err_meta = inventory.get("meta") or {"mode": mode, "is_mock": False, "completeness": "missing", "missing_fields": [], "source": f"{mode}:inventory", "updated_at": None}
+            err_payload: dict[str, Any] = {
                 "status": "error",
                 "mode": mode,
                 "is_mock": False,
@@ -733,8 +740,12 @@ class SupplyChainRuntime:
                 "skus": [],
                 "reason_code": inventory.get("reason_code") or "catalog_unavailable",
                 "message": inventory.get("message") or "无法读取有效库存目录，请先接入数据或改选其他模式。",
-                "meta": inventory.get("meta") or {"mode": mode, "is_mock": False, "completeness": "missing", "missing_fields": [], "source": f"{mode}:inventory", "updated_at": None},
+                "meta": err_meta,
             }
+            detail_code = inventory.get("error_detail_code") or err_meta.get("error_detail_code")
+            if detail_code:
+                err_payload["error_detail_code"] = detail_code
+            return err_payload
         completeness = str((inventory.get("meta") or {}).get("completeness") or "missing")
         if completeness != "complete":
             return {

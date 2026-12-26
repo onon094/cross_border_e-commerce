@@ -27,6 +27,7 @@ def envelope(
     missing_fields: list[str] | None = None,
     reason_code: str | None = None,
     message: str | None = None,
+    error_detail_code: str | None = None,
     extra_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if status not in STATUSES:
@@ -43,19 +44,24 @@ def envelope(
         "is_mock": bool(is_mock),
         "missing_fields": list(missing_fields or []),
     }
+    if error_detail_code:
+        meta["error_detail_code"] = error_detail_code
     if extra_meta:
         meta.update(extra_meta)
     if mode == "erp":
         meta.setdefault("erp_label", ERP_LABEL)
     if mode == "mock":
         meta["is_mock"] = True
-    return {
+    payload = {
         "status": status,
         "data": [] if data is None else data,
         "meta": meta,
         "reason_code": reason_code,
         "message": message,
     }
+    if error_detail_code:
+        payload["error_detail_code"] = error_detail_code
+    return payload
 
 
 def error_envelope(
@@ -64,6 +70,7 @@ def error_envelope(
     source: str,
     message: str,
     reason_code: str,
+    error_detail_code: str | None = None,
     missing_fields: list[str] | None = None,
     completeness: str = "missing",
 ) -> dict[str, Any]:
@@ -77,6 +84,7 @@ def error_envelope(
         is_mock=mode == "mock",
         missing_fields=missing_fields,
         reason_code=reason_code,
+        error_detail_code=error_detail_code,
         message=message,
     )
 

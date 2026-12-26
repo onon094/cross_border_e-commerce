@@ -548,7 +548,7 @@ def run_single_sku_replenishment_from_data_service(
         envelopes[label] = env
 
         if env.get("status") == "error":
-            return {
+            err_result: dict[str, Any] = {
                 "status": "error",
                 "sku_key": sku_key,
                 "store_id": store_id,
@@ -563,6 +563,10 @@ def run_single_sku_replenishment_from_data_service(
                 "supplier_quotes_selected": [],
                 "calculation": None,
             }
+            detail_code = env.get("error_detail_code") or (env.get("meta") or {}).get("error_detail_code")
+            if detail_code:
+                err_result["error_detail_code"] = detail_code
+            return err_result
 
         meta = env.get("meta", {})
         completeness = meta.get("completeness")
