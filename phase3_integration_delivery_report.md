@@ -7,7 +7,7 @@
 - 启动：`PYTHONPATH=src python -X utf8 run_web_demo.py`，默认 `http://127.0.0.1:8508/`
 - 本报告区分 **离线自动化测试**、**本机 HTTP 实测**、**真实外部验证**。未部署服务器，未推送 `main` / `feat/mvp-integration-demo` / 各功能分支，未做真实业务写入。
 
-最终提交 SHA 以本分支最新提交为准，见文末。
+集成实现提交：`f08efaa04b355fffd1bbcb9a25da3a48acb5161c`。最终分支 SHA 见文末。
 
 ## 1. 合并记录
 
@@ -164,4 +164,5 @@ PYTHONPATH=src python -X utf8 -m pytest -q
 
 ## 8. 最终 SHA
 
-集成修复提交后的完整 SHA 以 `git rev-parse HEAD` 为准，推送后同步更新本节。
+- 集成实现提交：`f08efaa04b355fffd1bbcb9a25da3a48acb5161c`
+- 本报告补记后的分支最终 SHA 以推送后的 `integration/phase3-demo` HEAD 为准，验收时请直接读取远端完整 SHA。
