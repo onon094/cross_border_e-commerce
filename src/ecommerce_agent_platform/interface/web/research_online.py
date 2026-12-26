@@ -33,6 +33,9 @@ from ecommerce_agent_platform.context.product_research import (
 )
 from ecommerce_agent_platform.context.product_research.models import now_iso
 from ecommerce_agent_platform.context.product_research.money import format_percent
+from ecommerce_agent_platform.context.product_research.online_controls import (
+    diagnose_proxy_config,
+)
 from ecommerce_agent_platform.context.product_research.providers import (
     online_marketplace_supported,
 )
@@ -56,6 +59,7 @@ def _envelope(status: str, data, mode: str, source: str,
     if mode == "online":
         meta["cache_hit"] = bool(cache_hit)
         meta["partial_success"] = bool(partial_success)
+        meta["proxy"] = diagnose_proxy_config()
     return {
         "status": status,
         "data": data,

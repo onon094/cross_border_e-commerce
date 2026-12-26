@@ -156,6 +156,7 @@ class AgentOrchestrator:
             history=prior,
             simulation_selected=selected,
             data_mode=response_mode,
+            conversation_scope=store_key,
         )
         blocked_history = result.status in {
             "unsafe_input_blocked",
@@ -180,6 +181,7 @@ class AgentOrchestrator:
         history: Sequence[Mapping[str, Any]] = (),
         simulation_selected: bool = False,
         data_mode: str = "live",
+        conversation_scope: str | None = None,
     ) -> AgentResponse:
         """Handle a single turn; simulation is opt-in and never an error fallback."""
         if not isinstance(user_message, str) or not user_message.strip():
@@ -388,11 +390,16 @@ class AgentOrchestrator:
             for call_id, name, arguments in normalized:
                 total_calls += 1
                 try:
+                    dispatch_kwargs: dict[str, Any] = {
+                        "simulation_selected": simulation_selected,
+                        "mode": mode,
+                    }
+                    if isinstance(self.dispatcher, AgentToolDispatcher) and conversation_scope:
+                        dispatch_kwargs["conversation_scope"] = conversation_scope
                     outcome = self.dispatcher.dispatch(
                         name,
                         arguments,
-                        simulation_selected=simulation_selected,
-                        mode=mode,
+                        **dispatch_kwargs,
                     )
                     result = prepare_tree_for_model(json_safe(outcome.result))
                     sources = prepare_tree_for_model(outcome.sources)

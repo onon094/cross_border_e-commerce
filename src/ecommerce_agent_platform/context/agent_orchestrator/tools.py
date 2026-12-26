@@ -242,6 +242,9 @@ def _parse_date(value: Any, field: str) -> date:
 class AgentToolDispatcher:
     """Invoke only the five existing modules, under an explicit simulation gate."""
 
+    def __init__(self) -> None:
+        self._online_session_results: dict[tuple[str, str, str], dict[str, Any]] = {}
+
     def dispatch(
         self,
         tool_name: str,
@@ -249,6 +252,7 @@ class AgentToolDispatcher:
         *,
         simulation_selected: bool,
         mode: str = "mock",
+        conversation_scope: str | None = None,
     ) -> ToolOutcome:
         if tool_name not in _TOOL_BY_NAME:
             raise ToolCallValidationError("illegal_tool_call", "工具不在 allowlist 中")
@@ -259,7 +263,7 @@ class AgentToolDispatcher:
                 "该模块只提供本地演示数据；请先由用户显式选择模拟数据",
             )
         if resolved_mode != "mock":
-            return self._dispatch_external(tool_name, arguments, resolved_mode)
+            return self._dispatch_external(tool_name, arguments, resolved_mode, conversation_scope=conversation_scope)
         handler = {
             "agent_supply_chain": self._supply_chain,
             "agent_product_research": self._product_research,
@@ -269,12 +273,19 @@ class AgentToolDispatcher:
         }[tool_name]
         return handler(arguments)
 
-    def _dispatch_external(self, tool_name: str, arguments: Mapping[str, Any], mode: str) -> ToolOutcome:
+    def _dispatch_external(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        mode: str,
+        *,
+        conversation_scope: str | None = None,
+    ) -> ToolOutcome:
         """按用户选择的外部模式调用已接入服务；失败明确报错，绝不回退模拟。"""
         if tool_name == "agent_advertising_operations" and arguments.get("operation") == "propose_change":
             return self._advertising_operations(arguments)
         if tool_name == "agent_product_research":
-            return self._product_research_external(arguments, mode)
+            return self._product_research_external(arguments, mode, conversation_scope=conversation_scope)
         if tool_name == "agent_supply_chain":
             return self._supply_chain_external(arguments, mode)
         if tool_name == "agent_profit_reconciliation":
@@ -300,7 +311,13 @@ class AgentToolDispatcher:
             "not_requested",
         )
 
-    def _product_research_external(self, arguments: Mapping[str, Any], mode: str) -> ToolOutcome:
+    def _product_research_external(
+        self,
+        arguments: Mapping[str, Any],
+        mode: str,
+        *,
+        conversation_scope: str | None = None,
+    ) -> ToolOutcome:
         if mode != "online":
             return self._error_outcome(
                 "选品调研仅支持在线采集或用户主动选择的模拟模式，未改用模拟数据。",
@@ -308,33 +325,55 @@ class AgentToolDispatcher:
                 source=f"{mode}:product_research",
                 reason_code="mode_not_applicable",
             )
-        from ecommerce_agent_platform.interface.web.research_online import handle_online_research
+        keyword = str(arguments.get("keyword") or "").strip()
+        if not keyword:
+            return self._error_outcome(
+                "在线选品必须提供非空关键词，未代填演示词。",
+                mode=mode,
+                source="online:amazon+google_trends",
+                reason_code="missing_keyword",
+            )
+        marketplace = str(arguments.get("marketplace") or "US").strip().upper()
+        norm_kw = " ".join(keyword.lower().split())
+        session_key = (conversation_scope, marketplace, norm_kw) if conversation_scope else None
+        reused = False
+        if session_key is not None and session_key in self._online_session_results:
+            payload = json.loads(json.dumps(self._online_session_results[session_key]))
+            reused = True
+        else:
+            from ecommerce_agent_platform.interface.web.research_online import handle_online_research
 
-        payload = handle_online_research({
-            "keyword": arguments.get("keyword"),
-            "marketplace": arguments.get("marketplace") or "US",
-            "mode": "online",
-        })
+            payload = handle_online_research({
+                "keyword": keyword,
+                "marketplace": marketplace,
+                "mode": "online",
+            })
+            if session_key is not None and isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+                self._online_session_results[session_key] = json.loads(json.dumps(payload))
         data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        if isinstance(payload.get("meta"), dict):
+            payload["meta"]["reused_session_result"] = reused
         sources = []
         for item in data.get("sources") or []:
             if isinstance(item, dict):
+                src_mode = item.get("mode")
                 sources.append({
                     "label": item.get("source") or "online",
                     "source": item.get("source"),
                     "is_mock": False,
                     "mode": "online",
-                    "source_mode": item.get("mode"),
+                    "source_mode": src_mode,
                     "status": item.get("status"),
                     "error_code": item.get("error_code"),
                     "http_status": item.get("http_status"),
                     "retry_after_seconds": item.get("retry_after_seconds"),
-                    "cached": bool(item.get("cached")),
+                    "cached": bool(item.get("cached")) or src_mode == "缓存",
                     "dependency_missing": item.get("dependency_missing"),
                     "updated_at": item.get("collected_at"),
+                    "reused_session_result": reused,
                 })
         if not sources:
-            sources = [{"label": (payload.get("meta") or {}).get("source") or "online:amazon+google_trends", "is_mock": False, "mode": "online"}]
+            sources = [{"label": (payload.get("meta") or {}).get("source") or "online:amazon+google_trends", "is_mock": False, "mode": "online", "reused_session_result": reused}]
         status = "success" if payload.get("status") in {"ok", "pending_verification"} else "error"
         return ToolOutcome(status, json_safe(payload), tuple(sources), "not_requested")
 

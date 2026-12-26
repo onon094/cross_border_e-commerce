@@ -112,6 +112,11 @@ class TrendSeries:
     formula: str | None = None
     confidence: str | None = None
     collected_at: str | None = None
+    geo: str | None = None
+    geo_label: str | None = None
+    timeframe: str | None = None
+    point_count: int | None = None
+    source: str | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "TrendSeries":
@@ -123,7 +128,11 @@ class TrendSeries:
                    yoy_growth=dec("yoy_growth"), peak_months=list(d.get("peak_months") or []),
                    yoy_evidence=d.get("yoy_evidence"), seasonality_evidence=d.get("seasonality_evidence"),
                    evidence=d.get("evidence"), formula=d.get("formula"),
-                   confidence=d.get("confidence"), collected_at=d.get("collected_at") or d.get("data_timestamp"))
+                   confidence=d.get("confidence"), collected_at=d.get("collected_at") or d.get("data_timestamp"),
+                   geo=d.get("geo"), geo_label=d.get("geo_label"),
+                   timeframe=d.get("timeframe"),
+                   point_count=d.get("point_count") if d.get("point_count") is not None else len(pts),
+                   source=d.get("source"))
 
     def to_dict(self) -> dict:
         return {
@@ -136,6 +145,11 @@ class TrendSeries:
             "yoy_evidence": self.yoy_evidence, "seasonality_evidence": self.seasonality_evidence,
             "evidence": self.evidence, "formula": self.formula, "confidence": self.confidence,
             "data_timestamp": self.collected_at,
+            "geo": self.geo,
+            "geo_label": self.geo_label,
+            "timeframe": self.timeframe,
+            "point_count": self.point_count if self.point_count is not None else len(self.points),
+            "source": self.source,
             "note": "相对热度指数，非实际销量",
         }
 

@@ -199,6 +199,10 @@ def _render_online_markdown(online: dict[str, Any], result_id: str) -> str:
     sources = data.get("sources") if isinstance(data.get("sources"), list) else []
     steps = data.get("steps") if isinstance(data.get("steps"), list) else []
     candidates = data.get("candidates") if isinstance(data.get("candidates"), list) else []
+    trend = data.get("trend") if isinstance(data.get("trend"), dict) else {}
+    details_by_asin = data.get("details_by_asin") if isinstance(data.get("details_by_asin"), dict) else {}
+    analysis_history = data.get("analysis_history") if isinstance(data.get("analysis_history"), list) else []
+    proxy = meta.get("proxy") if isinstance(meta.get("proxy"), dict) else None
     warnings_raw = list(meta.get("warnings") or []) + list(data.get("missing") or [])
     warnings: list[str] = []
     for item in warnings_raw:
@@ -222,6 +226,13 @@ def _render_online_markdown(online: dict[str, Any], result_id: str) -> str:
         f"- 来源标识：{meta.get('source') or 'online:amazon+google_trends'}",
         f"- 报告更新时间：{meta.get('updated_at') or '待核实'}",
         f"- 是否命中缓存：{bool(meta.get('cache_hit'))}",
+    ]
+    if proxy:
+        lines.append(
+            f"- 代理配置：模式={proxy.get('selected_mode')}；生效来源={proxy.get('effective_source')}；"
+            f"生效地址={proxy.get('effective_proxy') or '无'}；冲突={bool(proxy.get('conflict_detected'))}"
+        )
+    lines += [
         "",
         "## 各数据源状态与原采集时间",
         "",
@@ -230,9 +241,11 @@ def _render_online_markdown(online: dict[str, Any], result_id: str) -> str:
         for src in sources:
             if not isinstance(src, dict):
                 continue
+            src_mode = src.get("mode") or "unknown"
+            mode_label = src_mode if (not src.get("cached") or src_mode == "缓存") else f"{src_mode}（缓存）"
             detail_parts = [
                 f"状态={src.get('status') or 'unknown'}",
-                f"模式={src.get('mode') or 'unknown'}" + ("（缓存）" if src.get("cached") else ""),
+                f"模式={mode_label}",
                 f"原采集时间={src.get('collected_at') or '待核实'}",
             ]
             if src.get("http_status") is not None:
@@ -248,6 +261,13 @@ def _render_online_markdown(online: dict[str, Any], result_id: str) -> str:
             lines.append(f"- {src.get('source') or 'unknown'}：" + "；".join(detail_parts))
     else:
         lines.append("- 无数据源状态记录")
+    if trend.get("data"):
+        lines += [
+            "",
+            "## Google Trends 摘要（相对热度指数，非销量）",
+            "",
+            f"- 地区：{trend.get('geo_label') or '待核实'}；时间范围：{trend.get('timeframe') or '待核实'}；点数：{trend.get('point_count') or len(trend.get('data') or [])}；方向：{trend.get('direction') or '待核实'}",
+        ]
     if steps:
         lines += ["", "## 九步调研摘要", ""]
         for step in steps:
@@ -268,6 +288,28 @@ def _render_online_markdown(online: dict[str, Any], result_id: str) -> str:
             )
     else:
         lines.append("- 无真实候选")
+    if details_by_asin:
+        lines += ["", "## 已采集商品详情（单 ASIN 按需只读）", ""]
+        for asin, det in details_by_asin.items():
+            if not isinstance(det, dict):
+                continue
+            if det.get("status") == "ok":
+                rev = det.get("review_summary") if isinstance(det.get("review_summary"), dict) else {}
+                p_txt = f"{det.get('price')} {det.get('currency')}" if det.get("price") and det.get("currency") else "待核实"
+                lines.append(
+                    f"- ASIN {asin}（模式={det.get('mode')}，原采集时间={det.get('collected_at')}）：品牌={det.get('brand') or '待核实'}；"
+                    f"价格={p_txt}；评分={det.get('rating') or '待核实'}；评论数={det.get('review_count') if det.get('review_count') is not None else '待核实'}；"
+                    f"公开评论样本={rev.get('review_sample_count') or 0} 条"
+                )
+            else:
+                lines.append(f"- ASIN {asin}：详情获取失败（{det.get('error_code')}，原采集时间={det.get('collected_at')}）：{det.get('failure_reason')}")
+    if analysis_history:
+        lines += ["", "## 本会话分析与追问记录", ""]
+        for entry in analysis_history:
+            if not isinstance(entry, dict):
+                continue
+            role_label = "提问" if entry.get("role") == "user" else ("分析（已调用模型）" if entry.get("model_called") else "分析（未调用模型·仅事实）")
+            lines.append(f"- **{role_label}**：{entry.get('content')}")
     lines += ["", "## 缺项与警告", ""]
     if warnings:
         lines.extend(f"- {w}" for w in warnings)
@@ -475,6 +517,97 @@ def product_research_markdown(
         with _RESEARCH_LOCK:
             result = _LAST_RESEARCH[dataset]
     return export_markdown(result)
+
+
+def product_research_proxy_status() -> dict[str, Any]:
+    from ecommerce_agent_platform.context.product_research.online_controls import diagnose_proxy_config
+    return {"status": "ok", "proxy": diagnose_proxy_config()}
+
+
+def product_research_detail(
+    body: dict[str, Any],
+    *,
+    session_id: str | None = None,
+    detail_fetcher=None,
+) -> dict[str, Any]:
+    from ecommerce_agent_platform.context.product_research.online_controls import get_default_cache
+    from ecommerce_agent_platform.context.product_research.product_detail import (
+        AmazonDetailFetcher,
+        validate_asin,
+    )
+
+    rid = str(body.get("result_id") or "").strip()
+    sid = _clean_session_id(session_id if session_id is not None else body.get("session_id"))
+    snapshot = _get_online_result(rid, sid)
+    valid_asin = validate_asin(body.get("asin"))
+    if not valid_asin:
+        raise ApiError("ASIN 格式无效（须为 10 位大写字母或数字），拒绝请求任意地址", status=400, code="invalid_asin")
+    data = snapshot.get("data") if isinstance(snapshot.get("data"), dict) else {}
+    allowed_asins = {
+        str(item.get("asin") or "").strip().upper()
+        for item in (data.get("candidates") or [])
+        if isinstance(item, dict) and item.get("asin")
+    }
+    if valid_asin not in allowed_asins:
+        raise ApiError(f"ASIN {valid_asin} 不在本次查询候选中，拒绝抓取非候选商品", status=400, code="asin_not_in_candidates")
+    marketplace = str(data.get("marketplace") or "US").upper()
+    fetcher = detail_fetcher or AmazonDetailFetcher(cache=get_default_cache())
+    detail = fetcher.fetch_detail(valid_asin, marketplace=marketplace)
+    with _RESEARCH_LOCK:
+        entry = _ONLINE_RESULTS.get(rid)
+        if entry is not None and entry[1] == sid:
+            stored_data = entry[2].setdefault("data", {})
+            if isinstance(stored_data, dict):
+                stored_data.setdefault("details_by_asin", {})[valid_asin] = copy.deepcopy(detail)
+    return {
+        "status": detail.get("status") or "error",
+        "result_id": rid,
+        "asin": valid_asin,
+        "detail": detail,
+        "search_preserved": True,
+    }
+
+
+def product_research_analyze(
+    body: dict[str, Any],
+    *,
+    session_id: str | None = None,
+    llm_client=None,
+) -> dict[str, Any]:
+    from ecommerce_agent_platform.context.product_research.evidence_analysis import (
+        analyze_online_research,
+    )
+
+    rid = str(body.get("result_id") or "").strip()
+    sid = _clean_session_id(session_id if session_id is not None else body.get("session_id"))
+    snapshot = _get_online_result(rid, sid)
+    data = snapshot.get("data") if isinstance(snapshot.get("data"), dict) else {}
+    history = list(data.get("analysis_history") or [])
+    question = str(body.get("question") or "").strip()
+    result = analyze_online_research(snapshot, question, history, client=llm_client)
+    if result.get("status") in {"ok", "facts_only"}:
+        q_text = result.get("question") or question
+        new_turns = [
+            {"role": "user", "content": q_text, "updated_at": result.get("updated_at")},
+            {
+                "role": "assistant",
+                "content": result.get("answer") or "",
+                "model_called": bool(result.get("model_called")),
+                "updated_at": result.get("updated_at"),
+            },
+        ]
+        with _RESEARCH_LOCK:
+            entry = _ONLINE_RESULTS.get(rid)
+            if entry is not None and entry[1] == sid:
+                stored_data = entry[2].setdefault("data", {})
+                if isinstance(stored_data, dict):
+                    hist = list(stored_data.get("analysis_history") or [])
+                    hist.extend(new_turns)
+                    stored_data["analysis_history"] = hist[-12:]
+                    history = list(stored_data["analysis_history"])
+    result["result_id"] = rid
+    result["history"] = history
+    return result
 
 
 # ---------------------------------------------------------------- 供应链

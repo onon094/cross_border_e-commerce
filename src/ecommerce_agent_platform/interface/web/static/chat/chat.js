@@ -329,7 +329,20 @@
       list.forEach((source) => {
         let value = source;
         if (source && typeof source === "object") {
-          value = source.name || source.source || source.title || source.url || source.path || JSON.stringify(source);
+          const name = source.name || source.source || source.title || source.url || source.path;
+          if (name) {
+            const parts = [String(name)];
+            const srcMode = source.source_mode || "";
+            if (srcMode) parts.push(srcMode);
+            else if (source.cached === true) parts.push("缓存");
+            if (source.status) parts.push(statusLabel(source.status));
+            if (source.error_code && source.error_code !== "ok") parts.push(`错误码：${source.error_code}`);
+            if (source.updated_at) parts.push(`采集时间：${source.updated_at}`);
+            if (source.reused_session_result === true) parts.push("复用本会话结果");
+            value = parts.join(" · ");
+          } else {
+            value = JSON.stringify(source);
+          }
         }
         sourceList.appendChild(el("div", "ac-source-item", formatDisplayValue(value)));
       });

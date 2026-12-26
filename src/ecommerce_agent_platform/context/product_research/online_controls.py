@@ -1,19 +1,25 @@
-"""在线选品采集的合规控制组件（限频、冷却、本地 SQLite TTL 缓存、错误分类）。
+"""在线选品采集的合规控制组件（限频、冷却、本地 SQLite TTL 缓存、代理诊断、错误分类）。
 
 设计原则：
-- 仅使用 Python 标准库（sqlite3 / threading / time / email.utils / json）。
+- 仅使用 Python 标准库（sqlite3 / threading / time / email.utils / json / urllib）。
 - 遵守站点访问规则：不对 403/404/429/验证码做重试或绕过；尊重 Retry-After 并设置冷却期。
+- 支持进程级代理模式 PR_PROXY_MODE（auto / system / env / direct），不修改系统代理、不静默绕过、不关闭 TLS。
 - 缓存仅保存成功、非空的真实在线结果（不含 Cookie、Token、响应头或凭据），并保留原始 collected_at。
 - 默认缓存文件位于 var/online_research_cache.sqlite3（已加入 .gitignore，不提交 Git）。
 """
 from __future__ import annotations
 
 import email.utils
+import errno
 import json
 import os
 import sqlite3
+import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,18 +33,25 @@ ERROR_CAPTCHA_OR_BOT = "captcha_or_bot_check"
 ERROR_MISSING_DEPENDENCY = "missing_dependency"
 ERROR_HTTP = "http_error"
 ERROR_TIMEOUT = "timeout"
+ERROR_CONNECTION_REFUSED = "connection_refused"
 ERROR_NETWORK = "network_error"
 ERROR_PARSE = "parse_error"
 ERROR_EMPTY = "empty_result"
 ERROR_UNSUPPORTED_MARKETPLACE = "unsupported_marketplace"
 ERROR_COOLDOWN = "cooldown_active"
+ERROR_INVALID_ASIN = "invalid_asin"
+ERROR_ASIN_MISMATCH = "asin_mismatch"
+
+VALID_PROXY_MODES = frozenset({"auto", "system", "env", "direct"})
 
 DEFAULT_MIN_INTERVALS: dict[str, float] = {
     "amazon": 2.0,
+    "amazon_detail": 3.0,
     "google_trends": 5.0,
 }
 DEFAULT_CACHE_TTLS: dict[str, int] = {
     "amazon": 3600,
+    "amazon_detail": 3600,
     "google_trends": 21600,
 }
 DEFAULT_429_COOLDOWN_S = 60.0
@@ -53,6 +66,170 @@ class SourceErrorInfo:
     retry_after_seconds: int | None = None
     dependency_missing: str | None = None
     elapsed_ms: int | None = None
+
+
+def sanitize_proxy_url(raw: str | None) -> str | None:
+    """脱敏代理 URL：剥离 user:pass@ 凭据，仅保留 scheme://host[:port]。"""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if "://" not in text:
+        text = "http://" + text
+    try:
+        parsed = urllib.parse.urlsplit(text)
+    except Exception:
+        return "<invalid-proxy>"
+    host = parsed.hostname
+    if not host:
+        return "<invalid-proxy>"
+    scheme = (parsed.scheme or "http").lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        return f"{scheme}://{host}:<invalid-port>"
+    return f"{scheme}://{host}:{port}" if port is not None else f"{scheme}://{host}"
+
+
+def _proxy_endpoint(raw: str | None) -> tuple[str, str, int | None] | None:
+    safe = sanitize_proxy_url(raw)
+    if not safe or safe.startswith("<") or "<invalid-port>" in safe:
+        return None
+    parsed = urllib.parse.urlsplit(safe)
+    return (parsed.scheme.lower(), (parsed.hostname or "").lower(), parsed.port)
+
+
+def get_proxy_mode(override: str | None = None) -> str:
+    raw = (override if override is not None else os.environ.get("PR_PROXY_MODE")) or "auto"
+    mode = raw.strip().lower()
+    if mode not in VALID_PROXY_MODES:
+        return "auto"
+    return mode
+
+
+def get_env_proxies() -> dict[str, str]:
+    """读取进程环境变量中的代理（HTTPS_PROXY / HTTP_PROXY / ALL_PROXY），保留原值供请求使用。"""
+    out: dict[str, str] = {}
+    for scheme, keys in (
+        ("https", ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")),
+        ("http", ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")),
+    ):
+        for key in keys:
+            val = (os.environ.get(key) or "").strip()
+            if val:
+                out[scheme] = val
+                break
+    return out
+
+
+def get_system_proxies() -> dict[str, str]:
+    """读取操作系统代理设置（不修改系统设置、不优先读取环境变量）。"""
+    proxies: dict[str, str] = {}
+    try:
+        if sys.platform == "win32" and hasattr(urllib.request, "getproxies_registry"):
+            proxies = dict(urllib.request.getproxies_registry())
+        elif sys.platform == "darwin" and hasattr(urllib.request, "getproxies_macosx_sysconf"):
+            proxies = dict(urllib.request.getproxies_macosx_sysconf())
+    except Exception:
+        proxies = {}
+    out: dict[str, str] = {}
+    for scheme in ("https", "http"):
+        val = (proxies.get(scheme) or "").strip()
+        if val:
+            if "://" not in val:
+                val = "http://" + val
+            out[scheme] = val
+    return out
+
+
+def resolve_proxies(proxy_mode: str | None = None) -> tuple[str, str, dict[str, str]]:
+    """按进程级代理模式解析生效代理：(selected_mode, effective_source, proxies_dict)。"""
+    mode = get_proxy_mode(proxy_mode)
+    if mode == "direct":
+        return mode, "direct", {}
+    env_p = get_env_proxies()
+    sys_p = get_system_proxies()
+    if mode == "system":
+        return mode, ("system" if sys_p else "none"), sys_p
+    if mode == "env":
+        return mode, ("env" if env_p else "none"), env_p
+    # auto: 与 Python urllib/requests 默认优先级一致（环境变量优先，其次系统代理）
+    if env_p:
+        return mode, "env", env_p
+    if sys_p:
+        return mode, "system", sys_p
+    return mode, "none", {}
+
+
+def diagnose_proxy_config(proxy_mode: str | None = None) -> dict[str, Any]:
+    """生成脱敏代理诊断信息，自动检测环境变量代理与系统代理冲突（不写死端口）。"""
+    selected_mode, effective_source, effective = resolve_proxies(proxy_mode)
+    env_p = get_env_proxies()
+    sys_p = get_system_proxies()
+    env_url = env_p.get("https") or env_p.get("http")
+    sys_url = sys_p.get("https") or sys_p.get("http")
+    eff_url = effective.get("https") or effective.get("http")
+    env_ep = _proxy_endpoint(env_url)
+    sys_ep = _proxy_endpoint(sys_url)
+    conflict = bool(env_ep and sys_ep and env_ep != sys_ep)
+    hint = None
+    if conflict:
+        hint = (
+            f"检测到代理冲突：环境变量代理为 {sanitize_proxy_url(env_url)}，"
+            f"系统代理为 {sanitize_proxy_url(sys_url)}。"
+            "若当前请求报连接拒绝，请在启动时显式指定 --proxy-mode system 或 PR_PROXY_MODE=system，"
+            "或更正当前进程 HTTP_PROXY/HTTPS_PROXY 环境变量。"
+        )
+    elif selected_mode == "env" and not env_p:
+        hint = "当前指定 PR_PROXY_MODE=env，但进程未设置 HTTP_PROXY/HTTPS_PROXY。"
+    elif selected_mode == "system" and not sys_p:
+        hint = "当前指定 PR_PROXY_MODE=system，但未检测到操作系统代理。"
+    return {
+        "selected_mode": selected_mode,
+        "effective_source": effective_source,
+        "effective_proxy": sanitize_proxy_url(eff_url),
+        "env_proxy": sanitize_proxy_url(env_url),
+        "system_proxy": sanitize_proxy_url(sys_url),
+        "conflict_detected": conflict,
+        "hint": hint,
+    }
+
+
+def build_proxy_opener(proxy_mode: str | None = None):
+    """构造遵守所选代理配置且保持默认 TLS 校验的 urllib opener 与 proxies 字典。"""
+    _mode, source, proxies = resolve_proxies(proxy_mode)
+    if source == "direct":
+        handler = urllib.request.ProxyHandler({})
+    elif proxies:
+        handler = urllib.request.ProxyHandler(proxies)
+    else:
+        # 未配置代理时也明确传递空映射，避免隐式读取意外状态；TLS 校验始终保持默认开启
+        handler = urllib.request.ProxyHandler({})
+    director = urllib.request.build_opener(handler)
+
+    def _open(req: urllib.request.Request, timeout: float = 15.0):
+        return director.open(req, timeout=timeout)
+
+    return _open, (dict(proxies) if proxies else None)
+
+
+def is_connection_refused(exc: BaseException) -> bool:
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, ConnectionRefusedError):
+        return True
+    err_no = getattr(exc, "errno", None)
+    if err_no in {errno.ECONNREFUSED, 10061}:
+        return True
+    reason = getattr(exc, "reason", None)
+    if getattr(reason, "errno", None) in {errno.ECONNREFUSED, 10061}:
+        return True
+    winerr = getattr(exc, "winerror", None) or getattr(reason, "winerror", None)
+    if winerr == 10061:
+        return True
+    text = str(exc).lower()
+    return ("10061" in text) or ("connection refused" in text) or ("积极拒绝" in text)
 
 
 def default_cache_path() -> Path:
@@ -120,6 +297,7 @@ def _env_int(name: str, default: int) -> int:
 def get_source_min_interval(source: str) -> float:
     env_map = {
         "amazon": "PR_AMAZON_MIN_INTERVAL_S",
+        "amazon_detail": "PR_AMAZON_DETAIL_MIN_INTERVAL_S",
         "google_trends": "PR_TRENDS_MIN_INTERVAL_S",
     }
     base = DEFAULT_MIN_INTERVALS.get(source, 2.0)

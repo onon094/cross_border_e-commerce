@@ -30,6 +30,7 @@ from .models import Candidate, SourceStatus, TrendSeries, now_iso
 from .online_controls import (
     DEFAULT_429_COOLDOWN_S,
     ERROR_CAPTCHA_OR_BOT,
+    ERROR_CONNECTION_REFUSED,
     ERROR_COOLDOWN,
     ERROR_EMPTY,
     ERROR_HTTP,
@@ -42,8 +43,11 @@ from .online_controls import (
     ERROR_UNSUPPORTED_MARKETPLACE,
     OnlineResearchCache,
     SourceRateLimiter,
+    build_proxy_opener,
+    diagnose_proxy_config,
     get_default_cache,
     get_default_rate_limiter,
+    is_connection_refused,
     parse_retry_after,
 )
 
@@ -188,6 +192,7 @@ class AmazonSearchCrawler:
         max_retries: int = 0,
         opener=None,
         sleeper=time.sleep,
+        proxy_mode: str | None = None,
     ):
         self.timeout = timeout
         self._rate_limiter = rate_limiter
@@ -195,6 +200,7 @@ class AmazonSearchCrawler:
         self._max_retries = max(0, int(max_retries))
         self._opener = opener
         self._sleeper = sleeper
+        self._proxy_mode = proxy_mode
         self._reset_last()
 
     def _reset_last(self) -> None:
@@ -210,7 +216,8 @@ class AmazonSearchCrawler:
     def _urlopen(self, req: urllib.request.Request):
         if self._opener is not None:
             return self._opener(req, timeout=self.timeout)
-        return urllib.request.urlopen(req, timeout=self.timeout)
+        opener, _proxies = build_proxy_opener(self._proxy_mode)
+        return opener(req, timeout=self.timeout)
 
     def search(self, keyword: str, marketplace: str = "US", limit: int = 10) -> list[dict]:
         self._reset_last()
@@ -302,8 +309,13 @@ class AmazonSearchCrawler:
                 self.last_error = f"Amazon HTTP {code}（可能限流/拦截），已停止该源，不绕过限制"
                 self.last_elapsed_ms = int((time.perf_counter() - started) * 1000)
                 return []
-            except Exception as e:  # 网络失败/超时等，隔离该源
-                if _is_timeout_exception(e):
+            except Exception as e:  # 网络失败/超时/连接拒绝等，隔离该源
+                if is_connection_refused(e):
+                    self.last_error_code = ERROR_CONNECTION_REFUSED
+                    diag = diagnose_proxy_config(self._proxy_mode)
+                    extra = f"；{diag['hint']}" if diag.get("hint") else ""
+                    self.last_error = f"Amazon 连接被拒绝（{type(e).__name__}）{extra}"
+                elif _is_timeout_exception(e):
                     self.last_error_code = ERROR_TIMEOUT
                     if attempt < self._max_retries:
                         self._sleeper(min(1.5 * (2 ** attempt), 5.0))
@@ -439,11 +451,13 @@ class GoogleTrendsProvider:
         rate_limiter: SourceRateLimiter | None = None,
         cache: OnlineResearchCache | None = None,
         opener=None,
+        proxy_mode: str | None = None,
     ):
         self.timeout = timeout
         self._rate_limiter = rate_limiter
         self._cache = cache
         self._opener = opener
+        self._proxy_mode = proxy_mode
         self._reset_last()
 
     def _reset_last(self) -> None:
@@ -459,7 +473,8 @@ class GoogleTrendsProvider:
     def _urlopen(self, req: urllib.request.Request):
         if self._opener is not None:
             return self._opener(req, timeout=self.timeout)
-        return urllib.request.urlopen(req, timeout=self.timeout)
+        opener, _proxies = build_proxy_opener(self._proxy_mode)
+        return opener(req, timeout=self.timeout)
 
     def fetch(self, keyword: str, marketplace: str = "US", timeframe: str = "12m") -> dict | None:
         self._reset_last()
@@ -498,7 +513,9 @@ class GoogleTrendsProvider:
         if self._rate_limiter is not None:
             self._rate_limiter.wait_turn("google_trends")
         try:
-            pytrends = TrendReq(hl=hl, tz=0, timeout=(self.timeout, self.timeout))
+            _opener, resolved_proxies = build_proxy_opener(self._proxy_mode)
+            requests_args = {"proxies": resolved_proxies} if resolved_proxies is not None else {"proxies": {}}
+            pytrends = TrendReq(hl=hl, tz=0, timeout=(self.timeout, self.timeout), requests_args=requests_args)
             pytrends.build_payload([keyword], geo=geo, timeframe=tf)
             df = pytrends.interest_over_time()
             if df is None or df.empty or keyword not in df.columns:
@@ -506,9 +523,21 @@ class GoogleTrendsProvider:
                 self.last_error = "Google Trends 空结果"
                 self.last_elapsed_ms = int((time.perf_counter() - started) * 1000)
                 return None
-            points = [{"date": idx.strftime("%Y-%m-%d"), "value": int(v)}
-                      for idx, v in df[keyword].items()]
-            summary = self._summarize(keyword, points, source="google_trends_pytrends")
+            points = []
+            for idx, v in df[keyword].items():
+                if isinstance(v, bool) or v is None:
+                    continue
+                try:
+                    num = int(v)
+                except (TypeError, ValueError):
+                    continue
+                points.append({"date": idx.strftime("%Y-%m-%d"), "value": num})
+            if not points:
+                self.last_error_code = ERROR_EMPTY
+                self.last_error = "Google Trends 返回空/无效时间序列"
+                self.last_elapsed_ms = int((time.perf_counter() - started) * 1000)
+                return None
+            summary = self._summarize(keyword, points, source="google_trends_pytrends", geo=geo, timeframe=tf, marketplace=mp)
             self.last_collected_at = summary["collected_at"]
             self.last_error_code = ERROR_OK
             self.last_elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -527,6 +556,11 @@ class GoogleTrendsProvider:
                 self.last_http_status = 503
                 self.last_error_code = ERROR_SERVICE_UNAVAILABLE
                 self.last_error = f"Google Trends HTTP 503：{type(e).__name__}: {e}；已停止该源"
+            elif is_connection_refused(e):
+                self.last_error_code = ERROR_CONNECTION_REFUSED
+                diag = diagnose_proxy_config(self._proxy_mode)
+                extra = f"；{diag['hint']}" if diag.get("hint") else ""
+                self.last_error = f"Google Trends 连接被拒绝（{type(e).__name__}）{extra}"
             elif _is_timeout_exception(e):
                 self.last_error_code = ERROR_TIMEOUT
                 self.last_error = f"Google Trends 请求超时：{type(e).__name__}: {e}"
@@ -585,7 +619,12 @@ class GoogleTrendsProvider:
             self.last_elapsed_ms = int((time.perf_counter() - t0) * 1000)
             return None
         except Exception as e:
-            if _is_timeout_exception(e):
+            if is_connection_refused(e):
+                self.last_error_code = ERROR_CONNECTION_REFUSED
+                diag = diagnose_proxy_config(self._proxy_mode)
+                extra = f"；{diag['hint']}" if diag.get("hint") else ""
+                self.last_error = f"Google Trends 连接被拒绝（{type(e).__name__}）{extra}；pytrends 未安装"
+            elif _is_timeout_exception(e):
                 self.last_error_code = ERROR_TIMEOUT
                 self.last_error = f"Google Trends 请求超时：{type(e).__name__}: {e}；pytrends 未安装"
             else:
@@ -620,15 +659,26 @@ class GoogleTrendsProvider:
             payload2 = json.loads(text2[text2.index("{"):])
             points = []
             for row in payload2["default"]["timelineData"]:
-                vals = row.get("value") or [None]
-                d = datetime.fromtimestamp(int(row["time"]), tz=timezone.utc).strftime("%Y-%m-%d")
-                points.append({"date": d, "value": vals[0]})
+                if not isinstance(row, dict) or "time" not in row:
+                    continue
+                vals = row.get("value")
+                if not isinstance(vals, list) or not vals:
+                    continue
+                raw_val = vals[0]
+                if isinstance(raw_val, bool) or raw_val is None:
+                    continue
+                try:
+                    num = int(raw_val)
+                    d = datetime.fromtimestamp(int(row["time"]), tz=timezone.utc).strftime("%Y-%m-%d")
+                except (TypeError, ValueError, OSError):
+                    continue
+                points.append({"date": d, "value": num})
             if not points:
                 self.last_error_code = ERROR_EMPTY
-                self.last_error = "Google Trends 空结果（widgetdata 无时间序列）"
+                self.last_error = "Google Trends 空结果（widgetdata 无有效时间序列）"
                 self.last_elapsed_ms = int((time.perf_counter() - t0) * 1000)
                 return None
-            summary = self._summarize(keyword, points, source="google_trends_explore")
+            summary = self._summarize(keyword, points, source="google_trends_explore", geo=geo, timeframe=tf, marketplace=marketplace)
             self.last_collected_at = summary["collected_at"]
             self.last_error_code = ERROR_OK
             self.last_elapsed_ms = int((time.perf_counter() - t0) * 1000)
@@ -656,7 +706,16 @@ class GoogleTrendsProvider:
             self.last_elapsed_ms = int((time.perf_counter() - t0) * 1000)
             return None
 
-    def _summarize(self, keyword: str, points: list[dict], source: str) -> dict:
+    def _summarize(
+        self,
+        keyword: str,
+        points: list[dict],
+        source: str,
+        *,
+        geo: str = "",
+        timeframe: str = "today 12-m",
+        marketplace: str = "US",
+    ) -> dict:
         vals = [p["value"] for p in points if p["value"] is not None]
         direction, growth = None, None
         if len(vals) >= 6:
@@ -668,14 +727,18 @@ class GoogleTrendsProvider:
             direction = "上行" if tail > head * 1.1 else ("下行" if tail < head * 0.9 else "平稳")
         peak = max(points, key=lambda p: p["value"] or -1) if points else None
         ts = now_iso()
+        geo_label = "全球(geo=\"\")" if not geo else geo
         return {
             "keyword": keyword, "data": points, "direction": direction,
             "growth": growth, "yoy_growth": None,  # 无去年同期证据不编造
             "yoy_evidence": None, "seasonality_evidence": None,
-            "evidence": f"相对热度指数首尾三分段均值对比（{source}），非实际销量",
+            "evidence": f"相对热度指数首尾三分段均值对比（{source}，地区={geo_label}，时间范围={timeframe}，点数={len(points)}），非实际销量",
             "formula": "growth=(尾段均值-首段均值)/首段均值",
             "peak_months": [{"month": peak["date"][:7], "value": peak["value"]}] if peak else [],
             "source": source, "confidence": "medium",
+            "geo": geo, "geo_label": geo_label,
+            "marketplace": marketplace, "timeframe": timeframe,
+            "point_count": len(points),
             "data_timestamp": ts, "collected_at": ts,
         }
 

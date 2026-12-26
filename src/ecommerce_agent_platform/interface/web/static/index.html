@@ -367,7 +367,7 @@ const S = {
   mode: "offline",
   site: "US 美国站",
   store: "store-A",
-  rStep: 7, rKeyword: "pet water fountain", rSale: "30.00", rFees: "15.00", rTarget: "6.00", rQuote: "8.00",
+  rStep: 7, rKeyword: "", rSale: "30.00", rFees: "15.00", rTarget: "6.00", rQuote: "8.00",
   rSearch: "", rFilter: "all", rSel: null,
   scSku: "white", scWindow: "auto", scBudget: "10000.00", scSupplier: null,
   scSkuKey: "", scWarehouse: "", scSafetyDays: "",
@@ -1363,6 +1363,7 @@ document.addEventListener("input", (e) => {
   if (el.dataset && el.dataset.field){ S[el.dataset.field] = el.value; return; }
   if (el.id === "aprComment"){ S.aprComment = el.value; return; }
   if (el.id === "rKeywordInput"){ S.rKeyword = el.value; return; }
+  if (el.id === "rAnalyzeInput"){ S.rQuestion = el.value; return; }
   const map = { rSearch:"rSearch", scSearch:"scSearch", pfSearch:"pfSearch", adSearch:"adSearch", csSearch:"csSearch" };
   if (map[el.id]){ S[map[el.id]] = el.value; rerenderKeepFocus(); }
 });
@@ -1379,6 +1380,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.drawer
 const LIVE = {
   on: false, checked: false, health: null,
   research: { normal: null, missing: null }, researchErr: null, rOnlineValidationErr: null,
+  proxyStatus: null, rDetailBusy: null, rDetailErr: null, rAnalyzeBusy: false, rAnalyzeErr: null, rQuestion: "",
   supply: null, supplyErr: null, supplyCatalog: null, scState: null,
   profit: { key: null, data: null }, profitErr: null,
   ads: null, adsErr: null, cs: null, csErr: null, importResult: null, importErr: null,
@@ -1576,9 +1578,19 @@ async function loadCs(){
     LIVE.csErr = (LIVE.cs && LIVE.cs.status === "error") ? (LIVE.cs.message || "客服数据读取失败") : null;
   } catch (e){ LIVE.csErr = e.message; LIVE.cs = null; }
 }
+async function loadProxyStatus(){
+  try { const r = await api("/api/product-research/proxy-status"); LIVE.proxyStatus = r && r.proxy ? r.proxy : null; }
+  catch (e){ LIVE.proxyStatus = null; }
+}
 async function loadPage(){
   if (!LIVE.on) return;
-  if (S.page === "research") await loadResearch();
+  if (S.page === "research"){
+    if ((S.dataMode || "mock") === "online"){
+      await loadProxyStatus();
+      return;
+    }
+    await loadResearch();
+  }
   else if (S.page === "supply") await loadSupply();
   else if (S.page === "profit") await loadProfit();
   else if (S.page === "ads") await loadAds();
@@ -1598,13 +1610,27 @@ async function bootLive(){
   if (S.drawer) renderDrawer();
 }
 
+function proxyCardHtml(proxy){
+  if (!proxy) return "";
+  const cls = proxy.conflict_detected ? "err" : "info";
+  const txt = "代理模式：" + esc(proxy.selected_mode || "auto") +
+    " · 生效来源：" + esc(proxy.effective_source || "none") +
+    " · 生效地址：" + esc(proxy.effective_proxy || "无") +
+    (proxy.env_proxy ? " · 环境变量：" + esc(proxy.env_proxy) : "") +
+    (proxy.system_proxy ? " · 系统代理：" + esc(proxy.system_proxy) : "");
+  return '<div class="callout ' + cls + ' mb"><div><b>代理诊断：</b>' + txt + (proxy.hint ? '<div class="mt small">' + esc(proxy.hint) + '</div>' : '') + '</div></div>';
+}
+function sourceModeText(s){
+  const m = s.mode || "未知";
+  return (s.cached && m !== "缓存") ? (m + " (缓存)") : m;
+}
 function onlineToolbarHtml(){
   return '<section class="card mb"><div class="card-b"><div class="btn-row" style="gap:8px;align-items:flex-end;flex-wrap:wrap">' +
     '<label class="fld" style="min-width:260px"><span>在线查询关键词</span><input id="rKeywordInput" value="' + esc(S.rKeyword) + '" placeholder="请输入关键词，例如：pet water fountain"></label>' +
     '<button class="btn primary sm" id="rOnlineRun">发起在线采集</button>' +
     '<button class="btn sm" id="rUseExampleKw">填入示例词</button>' +
     '<button class="btn sm" id="rExportMd">导出 Markdown 报告</button>' +
-    '<span class="note">仅 US 站在线 · 限频保护 + 本地 TTL 缓存 · 遇 429/503/验证码立即停止，绝不改用模拟数据</span>' +
+    '<span class="note">仅 US 站在线 · 切换模式/填示例词/刷新/导出均不触发采集 · 遇 429/503/验证码立即停止</span>' +
   '</div>' + (LIVE.rOnlineValidationErr ? '<div class="callout err mt">' + esc(LIVE.rOnlineValidationErr) + '</div>' : '') + '</div></section>';
 }
 /* ---------- 选品调研（真实 run_research） ---------- */
@@ -1612,8 +1638,8 @@ function renderResearchLive(){
   const d = LIVE.research[S.ds];
   if (!d){
     if ((S.dataMode || "mock") === "online"){
-      return pageHead("选品调研", "按当前数据模式读取 · 失败不改用模拟", "") + onlineToolbarHtml() +
-        '<div class="callout ' + (LIVE.researchErr ? "err" : "info") + '">' + (LIVE.researchErr ? esc(LIVE.researchErr) : "请输入关键词后点击“发起在线采集”") + '</div>';
+      return pageHead("选品调研", "按当前数据模式读取 · 失败不改用模拟", "") + proxyCardHtml(LIVE.proxyStatus) + onlineToolbarHtml() +
+        '<div class="callout ' + (LIVE.researchErr ? "err" : "info") + '">' + (LIVE.researchErr ? esc(LIVE.researchErr) : "请输入具体产品关键词后点击“发起在线采集”；切换模式与刷新不会自动请求外网。") + '</div>';
     }
     return pageHead("选品调研", "正在从 Python 业务层读取…", "") + '<div class="callout ' + (LIVE.researchErr ? "err" : "info") + '">' + (LIVE.researchErr ? "运行异常：" + esc(LIVE.researchErr) : "加载中") + '</div>';
   }
@@ -1624,6 +1650,8 @@ function renderResearchLive(){
     const sources = Array.isArray(data.sources) ? data.sources : [];
     const steps = Array.isArray(data.steps) ? data.steps : [];
     const cands = Array.isArray(data.candidates) ? data.candidates : [];
+    const detailsMap = (data.details_by_asin && typeof data.details_by_asin === "object") ? data.details_by_asin : {};
+    const analysisHist = Array.isArray(data.analysis_history) ? data.analysis_history : [];
     const trend = data.trend || {};
     const trendPts = Array.isArray(trend.data) ? trend.data.map(t => ({ l: String(t.date || "").slice(5, 10), v: t.value })) : [];
     const warnings = (meta.warnings || []).concat(data.missing || []);
@@ -1632,19 +1660,20 @@ function renderResearchLive(){
     let html = pageHead("选品调研", "按当前数据模式读取 · 失败不改用模拟" + cacheTag, isOnline ? '<span class="chip">关键词 <code>' + esc(data.keyword || d.keyword || "") + '</code></span>' + srcChip(meta.source || "online:amazon+google_trends") : "");
     html += metaBanner(meta, d.message);
     if (isOnline){
+      html += proxyCardHtml(meta.proxy || LIVE.proxyStatus);
       html += onlineToolbarHtml();
     }
-    html += '<div class="callout ' + (d.status === "error" || d.status === "stop" ? "err" : "pv") + ' mb"><b>' + esc(d.status || "error") + '：</b>' + esc(d.message || (d.status === "error" ? "部分或全部在线数据源失败，已停止给出经营建议" : "当前证据不齐，相关指标标待核实")) + '。不会自动改用模拟数据。</div>';
+    html += '<div class="callout ' + (d.status === "error" || d.status === "stop" ? "err" : "pv") + ' mb"><b>' + esc(data.overall_label || d.status || "error") + '：</b>' + esc(d.message || (d.status === "error" ? (meta.partial_success ? "部分数据源失败，已保留成功源真实结果并停止给出确定经营建议" : "在线数据源采集失败，已停止给出经营建议") : "当前证据不齐，相关指标标待核实")) + '。不会自动改用模拟数据。</div>';
     html += '<div class="kpis k5">' +
       kpi("建议", esc(data.recommendation || d.recommendation || "待核实"), "", "") +
       kpi("综合评分", data.score && data.score.total ? esc(data.score.total) : null, "", "") +
       kpi("候选样本数", String(cands.length), "", "") +
-      kpi("趋势数据点", String(trendPts.length), "", "") +
+      kpi("趋势数据点", String(trendPts.length), "", trendPts.length ? '<span>方向：' + esc(trend.direction || "待核实") + '</span>' : "") +
       kpi("模拟标记", String(d.is_mock === true), "", meta.cache_hit ? "<span>含未过期缓存（保留原采集时间）</span>" : "") +
       '</div>';
     if (sources.length){
-      html += '<section class="card mb"><div class="card-h"><h2>数据源状态明细</h2></div><div class="tbl-wrap"><table class="tbl"><thead><tr><th>数据源</th><th>状态</th><th>模式</th><th>HTTP</th><th>错误码</th><th>Retry-After</th><th>缺依赖</th><th>采集时间</th><th>说明</th></tr></thead><tbody>' +
-        sources.map(s => '<tr><td>' + esc(s.source) + '</td><td>' + stag(stKey(s.status), s.status) + '</td><td>' + esc(s.mode) + (s.cached ? " (缓存)" : "") + '</td><td>' + esc(s.http_status ?? "—") + '</td><td><code>' + esc(s.error_code || "—") + '</code></td><td>' + esc(s.retry_after_seconds != null ? s.retry_after_seconds + "s" : "—") + '</td><td>' + esc(s.dependency_missing || "—") + '</td><td>' + esc(s.collected_at || "—") + '</td><td>' + esc(s.failure_reason || "正常") + '</td></tr>').join("") +
+      html += '<section class="card mb"><div class="card-h"><h2>数据源状态明细</h2></div><div class="tbl-wrap"><table class="tbl"><thead><tr><th>数据源</th><th>状态</th><th>模式</th><th>HTTP</th><th>错误码</th><th>Retry-After</th><th>缺依赖</th><th>原采集时间</th><th>说明</th></tr></thead><tbody>' +
+        sources.map(s => '<tr><td>' + esc(s.source) + '</td><td>' + stag(stKey(s.status), s.status) + '</td><td>' + esc(sourceModeText(s)) + '</td><td>' + esc(s.http_status ?? "—") + '</td><td><code>' + esc(s.error_code || "—") + '</code></td><td>' + esc(s.retry_after_seconds != null ? s.retry_after_seconds + "s" : "—") + '</td><td>' + esc(s.dependency_missing || "—") + '</td><td>' + esc(s.collected_at || "—") + '</td><td>' + esc(s.failure_reason || "正常") + '</td></tr>').join("") +
         '</tbody></table></div></section>';
     }
     if (steps.length){
@@ -1656,16 +1685,47 @@ function renderResearchLive(){
     if (isOnline && (cands.length || trendPts.length)){
       html += '<div class="grid g2 mb">';
       html += '<section class="card"><div class="card-h"><h2>Google Trends 相对热度<span class="sub">非销量</span></h2></div><div class="card-b">' +
-        (trendPts.length ? lineChart(trendPts, { id:"trendOnline", label:"Google Trends 相对热度" }) : '<div class="callout pv">趋势数据缺失（限流或失败），不填模拟数据。</div>') +
+        (trendPts.length ? (lineChart(trendPts, { id:"trendOnline", label:"Google Trends 相对热度" }) + '<div class="note mt">地区：' + esc(trend.geo_label || "待核实") + ' · 时间范围：' + esc(trend.timeframe || "待核实") + ' · 点数：' + esc(trend.point_count || trendPts.length) + ' · 方向：' + esc(trend.direction || "待核实") + '</div>') : '<div class="callout pv">趋势数据缺失（限流、代理冲突或失败），不影响已知商品对比，不填模拟数据。</div>') +
         '</div></section>';
       html += '<section class="card"><div class="card-h"><h2>利润与评分状态</h2></div><div class="card-b">' +
-        '<div class="note">在线模式不自动使用演示售价/费用/评分；缺失时标待核实。当前利润状态：<b>' + esc((data.profit && data.profit.status) || "pending_verification") + '</b>；评分状态：<b>' + esc((data.score && data.score.status) || "pending_verification") + '</b>。</div>' +
+        '<div class="note">在线模式不自动使用演示售价/费用/评分；缺少售价、成本或运费不算利润。当前利润状态：<b>' + esc((data.profit && data.profit.status) || "pending_verification") + '</b>；评分状态：<b>' + esc((data.score && data.score.status) || "pending_verification") + '</b>。</div>' +
         '</div></section></div>';
     }
     if (cands.length){
-      html += '<section class="card mb"><div class="card-h"><h2>实时竞品候选<span class="sub">Amazon US 搜索样本 · ASIN 未映射 sku_key · 销量恒待核实</span></h2></div><div class="tbl-wrap"><table class="tbl"><thead><tr><th>排名</th><th>ASIN</th><th>标题</th><th>品牌</th><th class="r">价格</th><th class="r">评分</th><th class="r">评论数</th><th class="r">估算销量</th><th>映射 SKU</th><th>采集时间</th></tr></thead><tbody>' +
-        cands.map(r => '<tr><td class="num">' + esc(r.rank) + '</td><td class="id">' + esc(r.asin) + '</td><td>' + (r.url ? '<a href="' + esc(r.url) + '" target="_blank" rel="noopener noreferrer">' + esc(r.title) + '</a>' : esc(r.title)) + '</td><td>' + (r.brand ? esc(r.brand) : unk("待核实")) + '</td><td class="r">' + (r.price ? money(r.price, r.currency || "USD") : unk("待核实")) + '</td><td class="r">' + (r.rating ?? unk("待核实")) + '</td><td class="r num">' + (r.review_count === null || r.review_count === undefined ? unk("待核实") : thousands(String(r.review_count))) + '</td><td class="r">' + unk("待核实") + '</td><td>' + (r.sku_key ? esc(r.sku_key) : unk("未映射")) + '</td><td>' + esc(r.collected_at || "—") + '</td></tr>').join("") +
+      html += '<section class="card mb"><div class="card-h"><h2>实时竞品候选<span class="sub">Amazon US 搜索样本 · 点选单个 ASIN 查公开详情 · 销量恒待核实</span></h2></div><div class="tbl-wrap"><table class="tbl"><thead><tr><th>排名</th><th>ASIN</th><th>标题</th><th>品牌</th><th class="r">价格</th><th class="r">评分</th><th class="r">评论数</th><th class="r">估算销量</th><th>原采集时间</th><th>详情</th></tr></thead><tbody>' +
+        cands.map(r => '<tr><td class="num">' + esc(r.rank) + '</td><td class="id">' + esc(r.asin) + '</td><td>' + (r.url ? '<a href="' + esc(r.url) + '" target="_blank" rel="noopener noreferrer">' + esc(r.title) + '</a>' : esc(r.title)) + '</td><td>' + (r.brand ? esc(r.brand) : unk("待核实")) + '</td><td class="r">' + (r.price ? money(r.price, r.currency || "USD") : unk("待核实")) + '</td><td class="r">' + (r.rating ?? unk("待核实")) + '</td><td class="r num">' + (r.review_count === null || r.review_count === undefined ? unk("待核实") : thousands(String(r.review_count))) + '</td><td class="r">' + unk("待核实") + '</td><td>' + esc(r.collected_at || "—") + '</td><td><button class="btn sm" data-detail-asin="' + esc(r.asin) + '">' + (LIVE.rDetailBusy === r.asin ? "读取中…" : "查看详情") + '</button></td></tr>').join("") +
         '</tbody></table></div></section>';
+    }
+    const detailKeys = Object.keys(detailsMap);
+    if (detailKeys.length || LIVE.rDetailErr){
+      html += '<section class="card mb"><div class="card-h"><h2>商品详情与公开评论样本<span class="sub">单 ASIN 按需只读 · 详情失败保留搜索结果</span></h2></div><div class="card-b">';
+      if (LIVE.rDetailErr) html += '<div class="callout err mb">' + esc(LIVE.rDetailErr) + '</div>';
+      detailKeys.forEach(asin => {
+        const det = detailsMap[asin];
+        if (!det) return;
+        if (det.status === "ok"){
+          const rev = det.review_summary || {};
+          html += '<div class="step-detail mb"><b>ASIN ' + esc(det.asin) + '</b> · ' + esc(det.mode) + ' · 原采集时间：' + esc(det.collected_at) + ' · 来源：<code>' + esc(det.source) + '</code>' +
+            '<div class="small mt">标题：' + (det.url ? '<a href="' + esc(det.url) + '" target="_blank" rel="noopener noreferrer">' + esc(det.title || "待核实") + '</a>' : esc(det.title || "待核实")) + '</div>' +
+            '<div class="small">品牌：' + esc(det.brand || "待核实") + ' · 价格：' + esc(det.price ? (det.price + " " + (det.currency || "")) : "待核实") + ' · 评分：' + esc(det.rating || "待核实") + ' · 评论数：' + esc(det.review_count != null ? det.review_count : "待核实") + '</div>' +
+            '<div class="small mt"><b>公开评论：</b>' + esc(rev.note || "无") + '（样本 ' + esc(rev.review_sample_count || 0) + ' 条）</div>' +
+            ((rev.pain_points || []).length ? '<div class="small">低分痛点：' + esc(rev.pain_points.join("；")) + '</div>' : '') +
+          '</div>';
+        } else {
+          html += '<div class="callout err mb"><b>ASIN ' + esc(asin) + ' 详情失败（' + esc(det.error_code) + '）：</b>' + esc(det.failure_reason || "采集失败") + '（原采集时间：' + esc(det.collected_at || "—") + '；搜索结果已保留）</div>';
+        }
+      });
+      html += '</div></section>';
+    }
+    if (isOnline && d.result_id){
+      html += '<section class="card mb"><div class="card-h"><h2>基于本会话结果的分析与连续追问<span class="sub">复用当前查询，不重复采集，不补模拟数据</span></h2></div><div class="card-b">' +
+        '<div class="btn-row" style="gap:8px;align-items:flex-end;flex-wrap:wrap">' +
+          '<label class="fld" style="flex:1;min-width:280px"><span>分析问题 / 追问</span><input id="rAnalyzeInput" value="' + esc(S.rQuestion || "") + '" placeholder="例如：对比已知商品价格与评分，能否给出统一定价？"></label>' +
+          '<button class="btn primary sm" id="rAnalyzeBtn">' + (LIVE.rAnalyzeBusy ? "分析中…" : "分析 / 追问") + '</button>' +
+        '</div>' +
+        (LIVE.rAnalyzeErr ? '<div class="callout err mt">' + esc(LIVE.rAnalyzeErr) + '</div>' : '') +
+        (analysisHist.length ? '<div class="mt">' + analysisHist.map(h => '<div class="step-detail mb"><b>' + (h.role === "user" ? "你的提问" : (h.model_called ? "DeepSeek 分析（基于真实证据）" : "事实总结（未调用模型）")) + '</b><div style="white-space:pre-wrap;margin-top:4px">' + esc(h.content) + '</div></div>').join("") + '</div>' : '<div class="note mt">点击“分析 / 追问”将仅基于本会话已采集的脱敏事实运行；未配置 DeepSeek 密钥时仍展示事实对比并明确说明未调用模型。</div>') +
+      '</div></section>';
     }
     if (warnings.length) html += '<section class="card mb"><div class="card-h"><h2>失败原因与缺项</h2></div><div class="card-b"><ul>' + warnings.map(x => '<li>' + esc(x) + '</li>').join("") + '</ul></div></section>';
     return html;
@@ -2063,8 +2123,8 @@ async function decideLive(kind){
   await loadScState();
   render();
 }
-async function downloadFrom(url, fallbackName){
-  const res = await fetch(url);
+async function downloadFrom(url, fallbackName, headers){
+  const res = await fetch(url, headers ? { headers } : undefined);
   if (!res.ok){ toast("导出失败：HTTP " + res.status); return null; }
   const blob = await res.blob();
   const cd = res.headers.get("Content-Disposition") || "";
@@ -2253,6 +2313,44 @@ document.addEventListener("click", async (e) => {
   }
   if (t.id === "rRecalc"){ stop(); ["rSale","rFees","rTarget","rQuote"].forEach(k => { const el = document.getElementById(k); if (el && !el.disabled) S[k] = el.value; }); await loadResearch(); render(); const p = LIVE.research[S.ds] && LIVE.research[S.ds].profit_view; toast(LIVE.researchErr ? "后端返回：" + LIVE.researchErr : "后端已复算：最高可接受采购价 " + (p && p.max_purchase_price !== null ? p.max_purchase_price + " USD" : "未知 / 待核实")); return; }
   if (t.id === "rReset"){ stop(); S.rSale = "30.00"; S.rFees = "15.00"; S.rTarget = "6.00"; S.rQuote = "8.00"; await loadResearch(); render(); return; }
+  if (t.dataset.detailAsin){
+    stop();
+    const cur = LIVE.research[S.ds];
+    if (!cur || !cur.result_id){ toast("当前没有可用的在线查询结果"); return; }
+    LIVE.rDetailBusy = t.dataset.detailAsin; LIVE.rDetailErr = null; render();
+    try {
+      const r = await api("/api/product-research/detail", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Research-Session": RESEARCH_SESSION_ID },
+        body: JSON.stringify({ result_id: cur.result_id, asin: t.dataset.detailAsin }),
+      });
+      if (cur.data){ cur.data.details_by_asin = cur.data.details_by_asin || {}; cur.data.details_by_asin[t.dataset.detailAsin] = r.detail; }
+      toast(r.status === "ok" ? "已读取 " + t.dataset.detailAsin + " 公开详情" : "详情获取失败（已保留搜索结果）");
+    } catch (err){ LIVE.rDetailErr = err.message; toast("详情读取异常：" + err.message); }
+    finally { LIVE.rDetailBusy = null; render(); }
+    return;
+  }
+  if (t.id === "rAnalyzeBtn"){
+    stop();
+    const cur = LIVE.research[S.ds];
+    if (!cur || !cur.result_id){ toast("请先发起在线采集再分析"); return; }
+    const qEl = document.getElementById("rAnalyzeInput");
+    const q = qEl ? qEl.value.trim() : String(S.rQuestion || "").trim();
+    S.rQuestion = q;
+    LIVE.rAnalyzeBusy = true; LIVE.rAnalyzeErr = null; render();
+    try {
+      const r = await api("/api/product-research/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Research-Session": RESEARCH_SESSION_ID },
+        body: JSON.stringify({ result_id: cur.result_id, question: q }),
+      });
+      if (cur.data && Array.isArray(r.history)) cur.data.analysis_history = r.history;
+      S.rQuestion = "";
+      toast(r.model_called ? "已完成 DeepSeek 证据分析" : "未调用模型，已返回基于事实的确定性总结");
+    } catch (err){ LIVE.rAnalyzeErr = err.message; toast("分析异常：" + err.message); }
+    finally { LIVE.rAnalyzeBusy = false; render(); }
+    return;
+  }
   if (t.id === "rExportMd"){
     stop();
     if (S.dataMode === "online"){
@@ -2261,9 +2359,7 @@ document.addEventListener("click", async (e) => {
         toast("当前没有可导出的在线查询结果，请先发起在线采集");
         return;
       }
-      const sep = cur.export_url.includes("?") ? "&" : "?";
-      const url = cur.export_url + sep + "session_id=" + encodeURIComponent(RESEARCH_SESSION_ID);
-      const r = await downloadFrom(url, "product_research_online.md");
+      const r = await downloadFrom(cur.export_url, "product_research_online.md", { "X-Research-Session": RESEARCH_SESSION_ID });
       if (r) toast("已从后端导出 " + r.name);
       return;
     }

@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -15,7 +17,17 @@ SRC = HERE / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from ecommerce_agent_platform.interface.web.server import main  # noqa: E402
+from ecommerce_agent_platform.interface.web.server import main as server_main  # noqa: E402
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--proxy-mode", choices=("auto", "system", "env", "direct"), default=None)
+    known, rest = parser.parse_known_args(argv)
+    if known.proxy_mode:
+        os.environ["PR_PROXY_MODE"] = known.proxy_mode
+    server_main(rest)
+
 
 if __name__ == "__main__":
     main()

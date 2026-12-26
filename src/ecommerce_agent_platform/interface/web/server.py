@@ -23,8 +23,14 @@ MAX_BODY = 8_000_000
 class Handler(BaseHTTPRequestHandler):
     server_version = "RouteAWebDemo/1.0"
 
-    def log_message(self, fmt: str, *args) -> None:  # 简洁日志
-        sys.stderr.write("[web] " + (fmt % args) + "\n")
+    def log_message(self, fmt: str, *args) -> None:  # 简洁日志（剥离查询串，防泄露 result_id / session_id）
+        msg = fmt % args
+        msg = msg.replace(self.path, urlparse(self.path).path) if getattr(self, "path", None) else msg
+        sys.stderr.write("[web] " + msg + "\n")
+
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        safe_path = urlparse(getattr(self, "path", "") or "").path
+        self.log_message('"%s %s %s" %s %s', self.command, safe_path, self.request_version, str(code), str(size))
 
     # ---------- helpers ----------
     def _send(self, status: int, body: bytes, content_type: str, headers: dict[str, str] | None = None) -> None:
@@ -118,6 +124,8 @@ class Handler(BaseHTTPRequestHandler):
                 body = dict(params)
                 body.setdefault("mode", "online")
                 self._json(svc.product_research(body))
+            elif path == "/api/product-research/proxy-status":
+                self._json(svc.product_research_proxy_status())
             elif path == "/api/product-research/export-markdown":
                 ds = params.get("dataset") or "normal"
                 if ds not in ("normal", "missing", "online"):
@@ -244,6 +252,12 @@ class Handler(BaseHTTPRequestHandler):
                 payload = dict(body)
                 payload.setdefault("mode", "online")
                 self._json(svc.product_research(payload))
+            elif path == "/api/product-research/detail":
+                sid = self.headers.get("X-Research-Session")
+                self._json(svc.product_research_detail(body, session_id=sid))
+            elif path == "/api/product-research/analyze":
+                sid = self.headers.get("X-Research-Session")
+                self._json(svc.product_research_analyze(body, session_id=sid))
             elif path == "/api/chat":
                 from .chat_api import handle_chat
                 payload, status = handle_chat(body)
