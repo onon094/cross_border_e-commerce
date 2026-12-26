@@ -113,6 +113,10 @@ class ErpReadOnlyError(RuntimeError):
 
     reason_code: str = "erp_error"
 
+    def __init__(self, message: str = "", *, detail_code: str | None = None) -> None:
+        self.error_detail_code = detail_code or self.reason_code
+        super().__init__(message)
+
 
 class ErpReadOnlyForbiddenError(ErpReadOnlyError):
     """尝试访问非白名单路径或写接口。"""
@@ -175,6 +179,29 @@ class _ReadOnlyNoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise ErpReadOnlyNetworkError(f"ERP 只读请求收到重定向（HTTP {code}），已禁止跟随") from None
 
 
+def _classify_tls_error(exc: ssl.SSLError) -> tuple[str, str]:
+    """区分 TLS 证书不受信任与证书地址不匹配（严格脱敏，不回显主机或证书原始内容）。"""
+    text = str(exc).lower()
+    verify_code = getattr(exc, "verify_code", None)
+    if (
+        verify_code in (62, 63, 64)
+        or "hostname mismatch" in text
+        or "ip address mismatch" in text
+        or "doesn't match" in text
+    ):
+        return "erp_tls_hostname_mismatch", "ERP 只读请求 TLS 证书地址与访问主机不匹配"
+    if (
+        verify_code in (18, 19, 20, 21)
+        or "self-signed" in text
+        or "self signed" in text
+        or "unable to get local issuer" in text
+        or "untrusted" in text
+        or "certificate verify failed" in text
+    ):
+        return "erp_tls_untrusted", "ERP 只读请求 TLS 证书不受信任（自签名或根证书缺失）"
+    return "erp_network_error", "ERP 只读请求 TLS 证书或主机名校验失败"
+
+
 def _default_send(
     request: urllib.request.Request,
     *,
@@ -204,21 +231,31 @@ def _default_send(
             raise ErpReadOnlyNetworkError(
                 f"ERP 只读请求收到重定向（HTTP {code}），已禁止跟随"
             ) from None
-        if code in (401, 403):
-            raise ErpReadOnlyAuthError(f"ERP 只读请求认证或权限失败：HTTP {code}") from None
+        if code == 401:
+            raise ErpReadOnlyAuthError(
+                "ERP 只读请求认证失败：HTTP 401",
+                detail_code="erp_auth_failed",
+            ) from None
+        if code == 403:
+            raise ErpReadOnlyAuthError(
+                "ERP 只读请求权限不足：HTTP 403",
+                detail_code="erp_permission_denied",
+            ) from None
         raise ErpReadOnlyResponseError(f"ERP 只读请求失败：HTTP {code}") from None
-    except (ssl.SSLCertVerificationError, ssl.SSLError):
-        raise ErpReadOnlyNetworkError("ERP 只读请求 TLS 证书或主机名校验失败") from None
+    except (ssl.SSLCertVerificationError, ssl.SSLError) as exc:
+        detail_code, msg = _classify_tls_error(exc)
+        raise ErpReadOnlyNetworkError(msg, detail_code=detail_code) from None
     except (TimeoutError, socket.timeout):
-        raise ErpReadOnlyNetworkError("ERP 只读请求超时") from None
+        raise ErpReadOnlyNetworkError("ERP 只读请求超时", detail_code="erp_timeout") from None
     except http.client.HTTPException:
         raise ErpReadOnlyNetworkError("ERP 只读请求 HTTP 协议响应异常") from None
     except urllib.error.URLError as exc:
         reason = exc.reason
         if isinstance(reason, (ssl.SSLCertVerificationError, ssl.SSLError)):
-            raise ErpReadOnlyNetworkError("ERP 只读请求 TLS 证书或主机名校验失败") from None
+            detail_code, msg = _classify_tls_error(reason)
+            raise ErpReadOnlyNetworkError(msg, detail_code=detail_code) from None
         if isinstance(reason, (TimeoutError, socket.timeout)):
-            raise ErpReadOnlyNetworkError("ERP 只读请求超时") from None
+            raise ErpReadOnlyNetworkError("ERP 只读请求超时", detail_code="erp_timeout") from None
         raise ErpReadOnlyNetworkError("ERP 只读请求网络连接失败") from None
 
 
@@ -398,7 +435,10 @@ class ErpReadOnlyClient:
         try:
             token = self._auth_client.fetch_access_token()
         except ErpAuthError as exc:
-            raise ErpReadOnlyAuthError(f"ERP 认证失败：{exc}") from None
+            raise ErpReadOnlyAuthError(
+                f"ERP 认证失败：{exc}",
+                detail_code="erp_auth_failed",
+            ) from None
         self._access_token = token
         return token
 
@@ -432,8 +472,16 @@ class ErpReadOnlyClient:
         )
         if 300 <= status_code < 400:
             raise ErpReadOnlyNetworkError(f"ERP 只读请求收到重定向（HTTP {status_code}），已禁止跟随")
-        if status_code in (401, 403):
-            raise ErpReadOnlyAuthError(f"ERP 只读请求认证或权限失败：HTTP {status_code}")
+        if status_code == 401:
+            raise ErpReadOnlyAuthError(
+                "ERP 只读请求认证失败：HTTP 401",
+                detail_code="erp_auth_failed",
+            )
+        if status_code == 403:
+            raise ErpReadOnlyAuthError(
+                "ERP 只读请求权限不足：HTTP 403",
+                detail_code="erp_permission_denied",
+            )
         if status_code != 200:
             raise ErpReadOnlyResponseError(f"ERP 只读请求失败：HTTP {status_code}")
         if len(raw_body) > MAX_READ_RESPONSE_BYTES:
