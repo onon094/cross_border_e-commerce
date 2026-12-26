@@ -1,0 +1,19 @@
+{
+  "versions": [
+    {
+      "fee_rate_version": "US-FEE-2026Q4",
+      "region": "US",
+      "fee_type": "platform_and_fulfillment",
+      "effective_from": "2026-10-01",
+      "effective_to": "2026-12-31",
+      "notes": "演示用费率版本。缺版本时只标记差异，不认定平台多收费。"
+    }
+  ],
+  "classroom_fee_diff": {
+    "expected_amount": "-12.00",
+    "actual_amount": "-15.00",
+    "difference": "-3.00",
+    "fee_rate_version": null,
+    "conclusion": "pending_verification"
+  }
+}
