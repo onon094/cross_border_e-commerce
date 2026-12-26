@@ -223,14 +223,54 @@ def test_chat_ui_mode_and_conversation_id_contract_preserves_redacted_history():
     assert "buyer@example.com" not in serialized
 
 
+def test_same_conversation_id_does_not_share_history_across_data_modes():
+    client = ScriptedClient([
+        {"role": "assistant", "content": "live answer one"},
+        {"role": "assistant", "content": "mock answer one"},
+        {"role": "assistant", "content": "live answer two"},
+    ])
+    orchestrator = AgentOrchestrator(client=client)
+
+    orchestrator.handle_turn("live-only-context", conversation_id="shared-session", mode=None)
+    orchestrator.handle_turn("mock-only-context", conversation_id="shared-session", mode="mock")
+    orchestrator.handle_turn("continue live session", conversation_id="shared-session", mode=None)
+
+    mock_messages = json.dumps(client.requests[1]["messages"], ensure_ascii=False)
+    live_followup_messages = json.dumps(client.requests[2]["messages"], ensure_ascii=False)
+    assert "live-only-context" not in mock_messages
+    assert "mock-only-context" not in live_followup_messages
+    assert "live-only-context" in live_followup_messages
+
+
+def test_different_conversation_ids_do_not_share_history_within_one_mode():
+    client = ScriptedClient([
+        {"role": "assistant", "content": "session A answer"},
+        {"role": "assistant", "content": "session B answer"},
+        {"role": "assistant", "content": "session A followup answer"},
+    ])
+    orchestrator = AgentOrchestrator(client=client)
+
+    orchestrator.handle_turn("session-A-only-context", conversation_id="session-A", mode="mock")
+    orchestrator.handle_turn("session-B-only-context", conversation_id="session-B", mode="mock")
+    orchestrator.handle_turn("continue session A", conversation_id="session-A", mode="mock")
+
+    session_b_messages = json.dumps(client.requests[1]["messages"], ensure_ascii=False)
+    session_a_followup_messages = json.dumps(client.requests[2]["messages"], ensure_ascii=False)
+    assert "session-A-only-context" not in session_b_messages
+    assert "session-B-only-context" not in session_a_followup_messages
+    assert "session-A-only-context" in session_a_followup_messages
+
+
 def test_unavailable_data_mode_does_not_call_deepseek_or_fall_back_to_mock():
     client = ScriptedClient([])
-    result = AgentOrchestrator(client=client).handle_turn("看库存", mode="erp")
+    orchestrator = AgentOrchestrator(client=client)
 
-    assert result.status == "mode_not_available"
-    assert result.error_code == "mode_not_available"
-    assert "没有自动切换" in result.text
-    assert result.mode == "erp"
+    for mode in ("erp", "online", "import"):
+        result = orchestrator.handle_turn("看合成库存", mode=mode)
+        assert result.status == "mode_not_available"
+        assert result.error_code == f"{mode}_source_unavailable"
+        assert "没有自动切换" in result.text
+        assert result.mode == mode
     assert client.requests == []
 
 

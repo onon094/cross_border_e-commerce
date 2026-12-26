@@ -140,8 +140,9 @@ def test_ui_posts_expected_conversation_contract_without_switching_modes() -> No
     source = JS.read_text(encoding="utf-8")
     assert 'method: "POST"' in source
     assert "message: redacted.text" in source
-    assert "conversation_id: conversationId" in source
-    assert "mode: modeSelect.value" in source
+    assert "conversation_id: conversationIds.get(requestMode) || null" in source
+    assert "conversationIds.set(requestMode, String(payload.conversation_id))" in source
+    assert "mode: requestMode" in source
     assert 'value="' not in source or all(f"{mode}:" in source for mode in ("erp", "online", "import", "mock"))
     assert 'erp: "教学 ERP"' in source
     assert 'online: "在线采集"' in source
@@ -294,6 +295,7 @@ await root.querySelector(".ac-compose").requestSubmit();
 console.log(JSON.stringify({
   captured,
   text: root.textContent,
+  inputValue: input.value,
   hasScriptNode: Boolean(root.querySelector("script")),
   hasApprovalAction: Boolean(root.querySelector(".ac-approve")),
   conversation: app.element.textContent.includes("conv-ui-01")
@@ -308,6 +310,13 @@ app.destroy();
     assert "jane@example.com" not in request["message"]
     assert "415" not in request["message"]
     assert "世纪大道100号" not in request["message"]
+    assert "jane@example.com" not in payload["text"]
+    assert "415" not in payload["text"]
+    assert "世纪大道100号" not in payload["text"]
+    assert "[邮箱已遮蔽]" in payload["text"]
+    assert "[电话已遮蔽]" in payload["text"]
+    assert "[地址已遮蔽]" in payload["text"]
+    assert payload["inputValue"] == ""
     assert "工具调用过程 · 1 项" in payload["text"]
     assert "agent_supply_chain" in payload["text"]
     assert "SKU-001 补货建议" in payload["text"]
@@ -403,3 +412,127 @@ def test_tool_and_result_content_is_never_promoted_to_clickable_actions() -> Non
     assert "submitPurchase" not in source
     assert "executeAction" not in source
     assert "不提供执行按钮" in source
+
+
+def test_each_data_mode_keeps_its_own_conversation_id_and_transcript() -> None:
+    script = _DOM_SHIM + r"""
+const { mount } = require(process.argv[1]);
+const root = makeRoot();
+const modes = ["erp", "online", "import", "mock"];
+const requests = [];
+const turnCounts = Object.fromEntries(modes.map((mode) => [mode, 0]));
+const app = mount(root, {
+  fetchImpl: async (_url, init) => {
+    const request = JSON.parse(init.body);
+    requests.push(request);
+    const turn = ++turnCounts[request.mode];
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        status: "ok",
+        mode: request.mode,
+        conversation_id: `conversation-${request.mode}-${turn}`,
+        reply: `assistant-${request.mode}-turn-${turn}`
+      })
+    };
+  }
+});
+const modeSelect = root.querySelector(".ac-mode-select");
+const input = root.querySelector(".ac-input");
+const messages = root.querySelector(".ac-messages");
+async function sendInMode(mode, turn) {
+  modeSelect.value = mode;
+  await modeSelect.dispatchAsync("change", {});
+  input.value = `user-${mode}-turn-${turn}`;
+  await root.querySelector(".ac-compose").requestSubmit();
+}
+for (const mode of modes) await sendInMode(mode, 1);
+for (const mode of modes) await sendInMode(mode, 2);
+const transcripts = {};
+for (const mode of modes) {
+  modeSelect.value = mode;
+  await modeSelect.dispatchAsync("change", {});
+  transcripts[mode] = messages.textContent;
+}
+console.log(JSON.stringify({ requests, transcripts }));
+app.destroy();
+"""
+    payload = _run_node_json(script)
+    requests = payload["requests"]
+    transcripts = payload["transcripts"]
+    modes = ("erp", "online", "import", "mock")
+    for index, mode in enumerate(modes):
+        first_request = requests[index]
+        second_request = requests[index + len(modes)]
+        assert first_request["mode"] == mode
+        assert first_request["conversation_id"] is None
+        assert second_request["mode"] == mode
+        assert second_request["conversation_id"] == f"conversation-{mode}-1"
+        assert f"user-{mode}-turn-1" in transcripts[mode]
+        assert f"assistant-{mode}-turn-1" in transcripts[mode]
+        assert f"user-{mode}-turn-2" in transcripts[mode]
+        assert f"assistant-{mode}-turn-2" in transcripts[mode]
+        for other_mode in modes:
+            if other_mode != mode:
+                assert f"user-{other_mode}-turn-1" not in transcripts[mode]
+                assert f"assistant-{other_mode}-turn-1" not in transcripts[mode]
+                assert f"user-{other_mode}-turn-2" not in transcripts[mode]
+                assert f"assistant-{other_mode}-turn-2" not in transcripts[mode]
+
+
+def test_each_data_mode_keeps_an_independent_server_conversation() -> None:
+    script = _DOM_SHIM + r"""
+const { mount } = require(process.argv[1]);
+const root = makeRoot();
+const requests = [];
+const turnCounts = {};
+const app = mount(root, {
+  fetchImpl: async (url, init) => {
+    const request = JSON.parse(init.body);
+    requests.push({ url, method: init.method, headers: init.headers, request });
+    turnCounts[request.mode] = (turnCounts[request.mode] || 0) + 1;
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        status: "completed",
+        reply: "已返回",
+        mode: request.mode,
+        conversation_id: `${request.mode}-session-${turnCounts[request.mode]}`
+      })
+    };
+  }
+});
+const mode = root.querySelector(".ac-mode-select");
+const input = root.querySelector(".ac-input");
+const form = root.querySelector(".ac-compose");
+async function send(selectedMode, text) {
+  mode.value = selectedMode;
+  input.value = text;
+  await form.requestSubmit();
+}
+await send("erp", "ERP 首轮");
+await send("online", "online 首轮");
+await send("erp", "ERP 后续");
+await send("import", "import 首轮");
+await root.querySelector(".ac-btn").dispatchAsync("click", {});
+await send("erp", "新对话 ERP 首轮");
+console.log(JSON.stringify(requests));
+app.destroy();
+"""
+    requests = _run_node_json(script)
+    assert [item["url"] for item in requests] == ["/api/chat"] * 5
+    assert [item["method"] for item in requests] == ["POST"] * 5
+    assert all(item["headers"]["Content-Type"] == "application/json" for item in requests)
+    assert [item["request"]["mode"] for item in requests] == ["erp", "online", "erp", "import", "erp"]
+    assert [item["request"]["conversation_id"] for item in requests] == [
+        None,
+        None,
+        "erp-session-1",
+        None,
+        None,
+    ]
+    assert [set(item["request"]) for item in requests] == [
+        {"message", "conversation_id", "mode"}
+    ] * 5

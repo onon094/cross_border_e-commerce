@@ -4,7 +4,7 @@
 
 在 `infrastructure/llm` 新增基于标准库 `urllib` 的 DeepSeek Chat Completions 客户端；读取 `DEEPSEEK_API_KEY`、可选 `DEEPSEEK_BASE_URL` / `DEEPSEEK_MODEL`，采用 HTTPS，并对缺少密钥、超时、网络、HTTP 和响应格式错误返回独立状态。调用失败不自动生成模拟答复。
 
-在 `context/agent_orchestrator` 新增多轮工具调用编排、严格五模块 allowlist、工具参数校验、注入拦截、买家信息脱敏、跨模块调用和 UI 数据契约。每条工具事件提供调用名、参数、结果、来源、更新时间、模拟标记和审批状态；响应 `to_dict()` 可直接转为 JSON，并带 `reply`、`tool_calls`、`result_cards`、`sources`、`missing_fields`、`follow_up_question`、`conversation_id` 等工作台字段。对话上下文按进程内会话 ID 保存，仅保留脱敏文本。
+在 `context/agent_orchestrator` 新增多轮工具调用编排、严格五模块 allowlist、工具参数校验、注入拦截、买家信息脱敏、跨模块调用和 UI 数据契约。每条工具事件提供调用名、参数、结果、来源、更新时间、模拟标记和审批状态；响应 `to_dict()` 可直接转为 JSON，并带 `reply`、`tool_calls`、`result_cards`、`sources`、`missing_fields`、`follow_up_question`、`conversation_id` 等工作台字段。对话上下文按 `(mode, conversation_id)` 保存，仅保留脱敏文本。
 
 ## 五模块安全调用边界
 
@@ -20,23 +20,31 @@
 
 日本格式地址及带标签的地址字段会被脱敏；字典键和值、工具来源标签也会递归脱敏。若当前消息、历史、工具参数或工具结果中仍有无法可靠处理的地址样式，工作台会在向模型继续传递前 fail-closed，并只返回通用安全提示。`simulation_selected` 仅接受布尔值；字符串 `"false"` 等非布尔值不会启用模拟模式。跨模块结果中只要存在客服 `pending_human_review`，最终审批状态就保留人工复核要求。
 
-## UI 对接约定
+## `POST /api/chat` 接入契约与当前边界
 
-聊天请求可将 UI 的 `message`、`conversation_id`、`mode` 传给 `AgentOrchestrator.handle_turn(...)`，再调用 `AgentResponse.to_dict()` 返回 JSON。当前 `mock` 是唯一可运行的业务数据模式；`erp`、`online`、`import` 尚未接入，会返回 `mode_not_available` 且不切换到模拟数据。DeepSeek key 缺失时返回 `missing_api_key`；超时/网络错误也分别返回，不切换模式。
+`src/ecommerce_agent_platform/context/agent_orchestrator/http_adapter.py` 提供请求适配：严格接受 `message`、`conversation_id`、`mode` 三个字段，把 UI 的 `message` 映射到 `AgentOrchestrator.handle_turn(user_message=...)`，再通过 `AgentResponse.to_dict()` 序列化响应。只由 `mode="mock"` 导出 `simulation_selected=True`；未知字段、非法模式和错误类型会被拒绝。路由必须复用长期存活的同一个编排器实例，以保存多轮上下文。
+
+完整字段、响应、会话隔离要求及建议 HTTP 状态映射见 `docs/agent_chat_api_contract.md`。其中 HTTP 状态表是供接入参考的**建议契约**，并非当前路由的已实现行为。公共 `interface/web/server.py` 与 `services.py` 由 SWE 统一修改；当前分支尚无 `POST /api/chat` 路由，因此仍需项目方指定 SWE 接手人完成服务层接入。
+
+编排器以 `(mode, conversation_id)` 隔离历史；同一会话 ID 在不同模式下不会共享上下文，不同会话也彼此独立。`erp`、`online`、`import` 目前均未接入 Agent 工具链：分别返回 `erp_source_unavailable`、`online_source_unavailable`、`import_source_unavailable`，不会调用模型或静默回退到本地模拟数据。现有在线选品流水线会在特定失败路径读回 mock，因此不直接作为 `online` 模式适配器；当前未发现可用的用户导入数据适配器。
 
 ## 验证
 
-- 安全定向测试：19 passed；覆盖合成日本地址脱敏与 fail-closed、字典键/来源标签脱敏、模拟选择类型校验和跨模块审批状态。
-- 相关测试：26 passed，1 skipped；完整离线回归：991 passed，1 skipped，共 992 项。DeepSeek API key 在运行前已移除，真实对话测试跳过；未发起真实 API 调用。
-- 本轮未部署服务器。
+- 定向离线测试：45 passed、1 skipped；覆盖会话/模式隔离、`message` 到 `user_message` 映射、未知字段拒绝、三种不可用数据模式不调用模型/不回退、业务工具结果卡片序列化及 UI 集成。DeepSeek live smoke 在普通测试中显式 opt-in，默认跳过。
+- 完整离线回归：1002 passed、1 skipped（DeepSeek live smoke 因未设置 opt-in 和 API key 跳过）。本轮全回归前已清除相关环境变量，未发起新的真实 API 调用。
+- 已在授权密钥环境中完成一次显式 opt-in 的真实 DeepSeek smoke：1/1 passed；文本-only 对话收到 `pong`，`mode=live`、`is_mock=false`、无工具调用。未执行业务写入。
+- 未部署服务器。
 
 ## 交付文件
 
 - `src/ecommerce_agent_platform/infrastructure/llm/deepseek_client.py`
 - `src/ecommerce_agent_platform/context/agent_orchestrator/`
+- `src/ecommerce_agent_platform/context/agent_orchestrator/http_adapter.py`
 - `config/agent_chat/`
 - `tests/fixtures/agent_chat/`
 - `tests/unit/test_agent_chat_orchestrator.py`
 - `tests/unit/test_deepseek_client.py`
 - `tests/integration/test_agent_chat_module_dispatch.py`
+- `tests/integration/test_agent_chat_http_adapter.py`
 - `tests/integration/test_agent_chat_deepseek_live.py`
+- `docs/agent_chat_api_contract.md`

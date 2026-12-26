@@ -122,11 +122,16 @@ class AgentOrchestrator:
         ):
             return self._response("invalid_input", "user_id 格式无效。", error_code="invalid_user_id", mode=mode or "live")
         if mode in {"erp", "online", "import"} and not self.external_modes:
-            labels = {"erp": "教学 ERP", "online": "在线采集", "import": "报表导入"}
+            unavailable = {
+                "erp": ("教学 ERP", "erp_source_unavailable"),
+                "online": ("在线采集", "online_source_unavailable"),
+                "import": ("报表导入", "import_source_unavailable"),
+            }
+            label, error_code = unavailable[mode]
             return self._response(
                 "mode_not_available",
-                f"{labels[mode]}数据源尚未接入；没有自动切换到本地模拟数据。请接入该数据源，或由你显式选择“本地模拟”。",
-                error_code="mode_not_available",
+                f"{label}数据源目前不可用；没有自动切换到本地模拟数据。接入该数据源后重试，或由你显式选择“本地模拟”。",
+                error_code=error_code,
                 mode=mode,
             )
         if mode == "mock" and simulation_selected is False:
@@ -551,7 +556,7 @@ class AgentOrchestrator:
             text=anonymize_text(text),
             tool_calls=tuple(traces),
             missing_fields=tuple(missing_fields),
-            source="deepseek" if status not in {"unsafe_input_blocked", "invalid_input", "simulation_required", "address_input_blocked", "address_data_blocked"} else "agent_orchestrator",
+            source="deepseek" if status not in {"unsafe_input_blocked", "invalid_input", "simulation_required", "mode_not_available", "address_input_blocked", "address_data_blocked"} else "agent_orchestrator",
             updated_at=_now(),
             approval_status=approval,
             mode=mode,

@@ -84,7 +84,9 @@
     const fetcher = config.fetchImpl || global.fetch;
     const timeoutMs = Number(config.timeoutMs) > 0 ? Number(config.timeoutMs) : 45000;
     const initialMode = Object.prototype.hasOwnProperty.call(MODES, config.initialMode) ? config.initialMode : "erp";
-    let conversationId = null;
+    // Keep server-side histories separate when the user changes data mode.
+    const conversationIds = new Map();
+    const modeTranscripts = new Map();
     let busy = false;
     let destroyed = false;
     let activeController = null;
@@ -216,13 +218,19 @@
     app.append(topbar, notice, content, footer);
     container.appendChild(app);
 
+    function showCurrentTranscript() {
+      const transcript = modeTranscripts.get(modeSelect.value) || [];
+      messages.replaceChildren();
+      if (transcript.length) transcript.forEach((message) => messages.appendChild(message));
+      else messages.appendChild(welcome);
+    }
     function updateMode() {
       const isMock = modeSelect.value === "mock";
       modeChip.className = `ac-mode-chip${isMock ? " is-mock" : ""}`;
       modeChip.textContent = isMock ? "模拟模式 · 将显示模拟标记" : `数据模式：${modeLabel(modeSelect.value)}`;
       if (isMock) modeChip.setAttribute("title", "本地模拟仅在你主动选择后使用");
       else modeChip.removeAttribute("title");
-      conversationId = null;
+      showCurrentTranscript();
     }
     function updateNetwork() {
       const online = !global.navigator || global.navigator.onLine !== false;
@@ -245,12 +253,21 @@
       if (welcome.parentNode) welcome.remove();
       const wrapper = el("article", `ac-message is-${kind}`);
       wrapper.appendChild(el("div", "ac-message-label", label));
+      const transcript = modeTranscripts.get(modeSelect.value) || [];
+      transcript.push(wrapper);
+      modeTranscripts.set(modeSelect.value, transcript);
       messages.appendChild(wrapper);
       return wrapper;
     }
-    function addUserMessage(original, redactions) {
+    function removeMessage(message) {
+      const transcript = modeTranscripts.get(modeSelect.value) || [];
+      const index = transcript.indexOf(message);
+      if (index >= 0) transcript.splice(index, 1);
+      message.remove();
+    }
+    function addUserMessage(displayText, redactions) {
       const message = makeMessage("user", "你");
-      message.appendChild(el("div", "ac-message-bubble", original));
+      message.appendChild(el("div", "ac-message-bubble", displayText));
       const count = Object.values(redactions).reduce((sum, value) => sum + value, 0);
       if (count > 0) {
         const names = [];
@@ -493,13 +510,13 @@
         return;
       }
       const redacted = redactSensitiveText(original);
-      addUserMessage(original, redacted.categories);
+      addUserMessage(redacted.text, redacted.categories);
       input.value = "";
       input.setAttribute("placeholder", "输入问题；按 Enter 发送，Shift + Enter 换行");
       const waiting = addWaiting();
       setBusy(true);
       if (typeof fetcher !== "function") {
-        waiting.remove();
+        removeMessage(waiting);
         setBusy(false);
         addError("当前环境没有可用的浏览器请求能力。", "对话服务不可用", "请在支持 Fetch API 的新版 Web 中打开工作台。");
         return;
@@ -512,10 +529,11 @@
         if (activeController) activeController.abort();
       }, timeoutMs);
       try {
+        const requestMode = modeSelect.value;
         const request = {
           message: redacted.text,
-          conversation_id: conversationId,
-          mode: modeSelect.value,
+          conversation_id: conversationIds.get(requestMode) || null,
+          mode: requestMode,
         };
         const response = await fetcher(endpoint, {
           method: "POST",
@@ -529,7 +547,7 @@
         } catch (_) {
           payload = null;
         }
-        waiting.remove();
+        removeMessage(waiting);
         if (!payload || typeof payload !== "object") {
           const info = errorMessage("invalid_response", "对话服务返回了无法读取的响应。", response.status);
           addError(info.body, info.title, info.help);
@@ -538,11 +556,11 @@
           const info = errorMessage(code, payload.message || payload.detail || "", response.status);
           addError(info.body, info.title, info.help);
         } else {
-          if (payload.conversation_id) conversationId = String(payload.conversation_id);
+          if (payload.conversation_id) conversationIds.set(requestMode, String(payload.conversation_id));
           renderResponse(payload);
         }
       } catch (error) {
-        waiting.remove();
+        removeMessage(waiting);
         const info = timedOut
           ? errorMessage("timeout", "", 0, { name: "AbortError" })
           : errorMessage("network_error", "", 0, error);
@@ -555,7 +573,8 @@
     }
     function resetConversation() {
       if (busy) return;
-      conversationId = null;
+      conversationIds.clear();
+      modeTranscripts.clear();
       messages.replaceChildren(welcome);
       input.value = "";
       input.setAttribute("placeholder", "输入问题；按 Enter 发送，Shift + Enter 换行");
