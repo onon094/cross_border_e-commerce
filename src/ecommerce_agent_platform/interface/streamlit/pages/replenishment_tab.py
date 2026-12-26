@@ -369,12 +369,70 @@ def _build_params_signature(
     )
 
 
+def _build_po_draft_context(
+    result: ReplenishmentSimulationResult | None,
+) -> tuple[str, str, int, Decimal] | None:
+    """提取用于绑定采购草稿的当前有效试算上下文（请求标识、SKU、建议件数、预算上限）。"""
+    if result is None:
+        return None
+    calc = result.calculation
+    if (
+        calc.status != CalculationStatus.OK
+        or calc.suggested_qty is None
+        or calc.suggested_qty <= 0
+    ):
+        return None
+    return (
+        result.idempotency_key,
+        calc.sku_key,
+        calc.suggested_qty,
+        calc.budget_cny,
+    )
+
+
+def _invalidate_active_po_draft() -> None:
+    """切换商品/场景、修改参数或停算时立即解除活动草稿（历史草稿仍保留在 sc_po_drafts_by_key）。"""
+    st.session_state["sc_current_po"] = None
+    st.session_state["sc_current_po_budget"] = None
+    st.session_state["sc_current_po_context"] = None
+
+
+def _on_restore_saved_po_draft() -> None:
+    """显式按原请求标识恢复已保存的采购草稿与对应试算参数（回调在控件实例化前执行）。"""
+    selected_key = st.session_state.get("sc_restore_draft_radio")
+    saved_map: dict[str, dict] = st.session_state.get("sc_po_drafts_by_key", {})
+    entry = saved_map.get(str(selected_key))
+    if entry is None:
+        return
+    snapshot: SkuReplenishmentSnapshot = entry["snapshot"]
+    result: ReplenishmentSimulationResult = entry["result"]
+    st.session_state["sc_selected_product_key"] = entry["product_key"]
+    st.session_state["sc_selected_scenario_key"] = entry["scenario_key"]
+    st.session_state["sc_selected_snapshot_id"] = snapshot.snapshot_id
+    st.session_state["sc_lead_time_days"] = entry["lead_time_days"]
+    st.session_state["sc_safety_days"] = entry["safety_days"]
+    st.session_state["sc_budget_cny"] = float(entry["budget_cny"])
+    st.session_state["sc_request_id_input"] = result.idempotency_key
+    st.session_state["sc_last_result"] = result
+    st.session_state["sc_last_result_params_signature"] = entry["signature"]
+    st.session_state["sc_current_run_id"] = result.idempotency_key
+    st.session_state["sc_current_po"] = entry["purchase_order"]
+    st.session_state["sc_current_po_budget"] = entry["budget_cny"]
+    st.session_state["sc_current_po_context"] = entry["context"]
+    _show_workflow_notice(
+        "info",
+        f"已按原请求 `{result.idempotency_key}` 恢复采购草稿（SKU `{entry['purchase_order'].sku_key}`，"
+        f"{entry['purchase_order'].qty} 件，预算 ¥{entry['budget_cny']:.2f}）。",
+    )
+
+
 def _sync_form_to_snapshot(snapshot: SkuReplenishmentSnapshot) -> None:
-    """同步当前选中快照的默认参数，并按需推进自动请求标识。"""
+    """同步当前选中快照的默认参数，解除旧活动草稿并按需推进自动请求标识。"""
     st.session_state["sc_selected_snapshot_id"] = snapshot.snapshot_id
     st.session_state["sc_lead_time_days"] = snapshot.rule.lead_time_days
     st.session_state["sc_safety_days"] = snapshot.rule.safety_days
     st.session_state["sc_budget_cny"] = float(snapshot.rule.budget_cny)
+    _invalidate_active_po_draft()
     _bump_request_id_if_needed()
 
 
@@ -400,15 +458,17 @@ def _on_select_scenario(product: _ProductOption, scenario_key: str) -> None:
 
 
 def _on_param_change() -> None:
-    """主动修改交期、安全天数或预算后按需推进自动请求标识。"""
+    """主动修改交期、安全天数或预算后立即解除旧活动草稿，并按需推进自动请求标识。"""
+    _invalidate_active_po_draft()
     _bump_request_id_if_needed()
 
 
 def _on_reset_defaults(snapshot: SkuReplenishmentSnapshot) -> None:
-    """恢复当前场景的默认参数。"""
+    """恢复当前场景的默认参数并解除旧活动草稿。"""
     st.session_state["sc_lead_time_days"] = snapshot.rule.lead_time_days
     st.session_state["sc_safety_days"] = snapshot.rule.safety_days
     st.session_state["sc_budget_cny"] = float(snapshot.rule.budget_cny)
+    _invalidate_active_po_draft()
     _bump_request_id_if_needed()
 
 
@@ -550,6 +610,10 @@ def _ensure_session_state() -> (
         st.session_state["sc_current_po"] = None
     if "sc_current_po_budget" not in st.session_state:
         st.session_state["sc_current_po_budget"] = None
+    if "sc_current_po_context" not in st.session_state:
+        st.session_state["sc_current_po_context"] = None
+    if "sc_po_drafts_by_key" not in st.session_state:
+        st.session_state["sc_po_drafts_by_key"] = {}
     if "sc_current_approval_id" not in st.session_state:
         st.session_state["sc_current_approval_id"] = None
     if "sc_last_erp_receipt" not in st.session_state:
@@ -1169,6 +1233,9 @@ def render_replenishment_tab() -> None:
             st.session_state["sc_last_result_params_signature"] = current_signature
             st.session_state["sc_submitted_keys"].add(cleaned_key)
             st.session_state["sc_current_run_id"] = cleaned_key
+            new_po_context = _build_po_draft_context(result)
+            if new_po_context is None or st.session_state.get("sc_current_po_context") != new_po_context:
+                _invalidate_active_po_draft()
 
     last_result: ReplenishmentSimulationResult | None = st.session_state.get("sc_last_result")
     last_sig = st.session_state.get("sc_last_result_params_signature")
@@ -1429,7 +1496,22 @@ def _render_mvp_procurement_panel(
         st.warning("当前商品暂无配置模拟供应商候选（FR-024/025/026）。")
         chosen_supplier = None
 
-    # 2. 生成采购草稿与模拟送审（FR-027 / FR-030 / FR-031）
+    # 2. 生成采购草稿与模拟送审（FR-027 / FR-030 / FR-031｜SC-01 强绑定当前最新有效试算上下文）
+    active_po_context = _build_po_draft_context(last_result)
+    cur_po_state: PurchaseOrder | None = st.session_state.get("sc_current_po")
+    cur_po_budget_state: Decimal | None = st.session_state.get("sc_current_po_budget")
+    cur_po_context_state = st.session_state.get("sc_current_po_context")
+    po_matches_current = (
+        cur_po_state is not None
+        and cur_po_budget_state is not None
+        and active_po_context is not None
+        and cur_po_context_state == active_po_context
+        and cur_po_state.idempotency_key == active_po_context[0]
+        and cur_po_state.sku_key == active_po_context[1]
+        and cur_po_state.qty == active_po_context[2]
+        and cur_po_budget_state == active_po_context[3]
+    )
+
     st.markdown("**2. 采购单草稿与模拟送审（FR-027）**")
     btn_c1, btn_c2, btn_c3 = st.columns(3, gap="small")
     build_po_clicked = btn_c1.button(
@@ -1440,6 +1522,7 @@ def _render_mvp_procurement_panel(
     submit_apr_clicked = btn_c2.button(
         "提交模拟审批",
         key="sc_submit_approval_btn",
+        disabled=not po_matches_current,
         width="stretch",
     )
     pay_demo_clicked = btn_c3.button(
@@ -1454,16 +1537,30 @@ def _render_mvp_procurement_panel(
         else:
             po_key = last_result.idempotency_key
             build_res = workflow.build_purchase_order_draft(
-                active_run_id,
+                po_key,
                 last_result,
                 chosen_supplier,
                 idempotency_key=po_key,
                 autonomy_mode=autonomy_mode,
             )
             if build_res.status == "ok" and build_res.purchase_order is not None:
+                po_ctx = _build_po_draft_context(last_result)
                 st.session_state["sc_current_po"] = build_res.purchase_order
                 st.session_state["sc_current_po_budget"] = build_res.budget_cny
+                st.session_state["sc_current_po_context"] = po_ctx
                 st.session_state["sc_current_run_id"] = po_key
+                st.session_state["sc_po_drafts_by_key"][po_key] = {
+                    "result": last_result,
+                    "snapshot": current_snapshot,
+                    "signature": st.session_state.get("sc_last_result_params_signature"),
+                    "product_key": st.session_state.get("sc_selected_product_key"),
+                    "scenario_key": st.session_state.get("sc_selected_scenario_key"),
+                    "lead_time_days": int(st.session_state.get("sc_lead_time_days", 0)),
+                    "safety_days": int(st.session_state.get("sc_safety_days", 0)),
+                    "purchase_order": build_res.purchase_order,
+                    "budget_cny": build_res.budget_cny,
+                    "context": po_ctx,
+                }
                 _show_workflow_notice("success", build_res.message)
             elif build_res.status == "pending_verification":
                 _show_workflow_notice("warning", build_res.message)
@@ -1472,34 +1569,35 @@ def _render_mvp_procurement_panel(
         st.rerun()
 
     if submit_apr_clicked:
-        cur_po: PurchaseOrder | None = st.session_state.get("sc_current_po")
-        cur_budget: Decimal = (
-            st.session_state.get("sc_current_po_budget")
-            if st.session_state.get("sc_current_po_budget") is not None
-            else to_decimal(st.session_state.get("sc_budget_cny", 0))
-        )
-        sub_res = workflow.submit_purchase_order(
-            active_run_id,
-            cur_po,
-            budget_cny=cur_budget,
-            autonomy_mode=autonomy_mode,
-        )
-        if sub_res.status == "ok" and sub_res.approval_id is not None:
-            st.session_state["sc_current_approval_id"] = sub_res.approval_id
+        if not po_matches_current or cur_po_state is None or cur_po_budget_state is None:
             _show_workflow_notice(
-                "info" if sub_res.reused else "success",
-                f"{sub_res.message}（审批编号：`{sub_res.approval_id}`，当前状态：`{sub_res.record_state.value if sub_res.record_state else 'UNKNOWN'}`）",
+                "error",
+                "当前试算已变更、已停止或尚未匹配采购草稿，禁止提交旧草稿；请重新生成当前草稿或按原请求恢复。",
             )
-        elif sub_res.status == "pending_verification":
-            _show_workflow_notice("warning", sub_res.message)
         else:
-            _show_workflow_notice("error", sub_res.message)
+            # 严格以草稿自身的原请求标识和原预算送审，保证审批记录与审计账本完全一致。
+            sub_res = workflow.submit_purchase_order(
+                cur_po_state.idempotency_key,
+                cur_po_state,
+                budget_cny=cur_po_budget_state,
+                autonomy_mode=autonomy_mode,
+            )
+            if sub_res.status == "ok" and sub_res.approval_id is not None:
+                st.session_state["sc_current_approval_id"] = sub_res.approval_id
+                _show_workflow_notice(
+                    "info" if sub_res.reused else "success",
+                    f"{sub_res.message}（审批编号：`{sub_res.approval_id}`，当前状态：`{sub_res.record_state.value if sub_res.record_state else 'UNKNOWN'}`）",
+                )
+            elif sub_res.status == "pending_verification":
+                _show_workflow_notice("warning", sub_res.message)
+            else:
+                _show_workflow_notice("error", sub_res.message)
         st.rerun()
 
     if pay_demo_clicked:
         pay_amount = (
-            st.session_state["sc_current_po"].total_amount_cny
-            if st.session_state.get("sc_current_po") is not None
+            cur_po_state.total_amount_cny
+            if po_matches_current and cur_po_state is not None
             else Decimal("4800.00")
         )
         pay_decision = workflow.attempt_payment(
@@ -1514,20 +1612,36 @@ def _render_mvp_procurement_panel(
         )
         st.rerun()
 
-    cur_po_display: PurchaseOrder | None = st.session_state.get("sc_current_po")
-    if cur_po_display is not None:
-        cur_budget_display = st.session_state.get("sc_current_po_budget")
-        over_flag = (
-            cur_budget_display is not None
-            and cur_po_display.total_amount_cny > cur_budget_display
-        )
+    if po_matches_current and cur_po_state is not None and cur_po_budget_state is not None:
+        over_flag = cur_po_state.total_amount_cny > cur_po_budget_state
         st.caption(
-            f"当前待审/已建草稿：`{cur_po_display.sku_key}` ｜ 供应商 `{cur_po_display.supplier_id}` ｜ "
-            f"数量 `{cur_po_display.qty}` 件 ｜ 单价 `¥{cur_po_display.unit_price_cny:.2f}` ｜ "
-            f"总额 `¥{cur_po_display.total_amount_cny:.2f}` ｜ 幂等键 `{cur_po_display.idempotency_key}` ｜ "
+            f"当前待审/已建草稿：`{cur_po_state.sku_key}` ｜ 供应商 `{cur_po_state.supplier_id}` ｜ "
+            f"数量 `{cur_po_state.qty}` 件 ｜ 单价 `¥{cur_po_state.unit_price_cny:.2f}` ｜ "
+            f"总额 `¥{cur_po_state.total_amount_cny:.2f}` ｜ 预算 `¥{cur_po_budget_state:.2f}` ｜ "
+            f"幂等键 `{cur_po_state.idempotency_key}` ｜ "
             f"不可撤销 `reversibility=False` ｜ 必经审批 `approval_required=True`"
-            + (f" ｜ 超预算 `budget_conflict`" if over_flag else "")
+            + (" ｜ 超预算 `budget_conflict`" if over_flag else "")
         )
+    else:
+        saved_drafts_map: dict[str, dict] = st.session_state.get("sc_po_drafts_by_key", {})
+        if saved_drafts_map:
+            st.caption(
+                "当前试算尚未绑定有效采购草稿（切换商品、修改参数或停算后旧草稿自动失效并禁止直接提交）；"
+                "如需继续操作原草稿，请在下方按原请求标识显式恢复。"
+            )
+            saved_keys = list(saved_drafts_map.keys())
+            st.radio(
+                "选择要按原请求恢复的历史草稿",
+                options=saved_keys,
+                index=len(saved_keys) - 1,
+                horizontal=True,
+                key="sc_restore_draft_radio",
+            )
+            st.button(
+                "恢复原请求草稿",
+                key="sc_restore_po_btn",
+                on_click=_on_restore_saved_po_draft,
+            )
 
     # 3. 模拟审批流转与 4. 模拟 ERP 写入
     st.markdown("**3. 审批流转与模拟 ERP 采购执行（FR-028 / FR-029 / FR-032）**")

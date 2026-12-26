@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
+import threading
 from typing import Any
 
 from ecommerce_agent_platform.context.supply_chain.application.replenishment.dto import (
@@ -147,6 +148,21 @@ class WorkflowErpExecutionResult:
     approval_record: ApprovalRecord | None = None
 
 
+@dataclass(frozen=True)
+class _PurchaseOrderDraftBinding:
+    """草稿权威绑定快照：防止提交阶段错配 run_id、SKU、供应商、数量、单价或预算。"""
+
+    run_id: str
+    idempotency_key: str
+    sku_key: str
+    supplier_id: str
+    qty: int
+    unit_price_cny: Decimal
+    total_amount_cny: Decimal
+    budget_cny: Decimal
+    over_budget: bool
+
+
 class SupplyChainMvpWorkflowService:
     """供应链 Agent MVP 完整端到端模拟编排服务。"""
 
@@ -164,6 +180,8 @@ class SupplyChainMvpWorkflowService:
         self._control_plane = control_plane
         self._erp_writer = erp_writer
         self._audit_ledger = audit_ledger
+        self._draft_bindings: dict[str, _PurchaseOrderDraftBinding] = {}
+        self._binding_lock = threading.RLock()
 
     def run_replenishment(
         self,
@@ -352,6 +370,60 @@ class SupplyChainMvpWorkflowService:
         over_budget = po.total_amount_cny > calc.budget_cny
         over_amount = po.total_amount_cny - calc.budget_cny if over_budget else Decimal("0.00")
 
+        # 已登记或已送审的同幂等键禁止重新绑定为不同载荷或预算（SC-01）。
+        with self._binding_lock:
+            existing_binding = self._draft_bindings.get(po_key)
+            already_submitted = (
+                self._control_plane.get_by_idempotency_key(po_key) is not None
+                or self._po_repository.get_by_idempotency_key(po_key) is not None
+            )
+            if already_submitted and existing_binding is not None:
+                rebuild_diffs: list[str] = []
+                if existing_binding.sku_key != po.sku_key:
+                    rebuild_diffs.append("sku_key")
+                if existing_binding.supplier_id != po.supplier_id:
+                    rebuild_diffs.append("supplier_id")
+                if existing_binding.qty != po.qty:
+                    rebuild_diffs.append("qty")
+                if existing_binding.unit_price_cny != po.unit_price_cny:
+                    rebuild_diffs.append("unit_price_cny")
+                if existing_binding.budget_cny != calc.budget_cny:
+                    rebuild_diffs.append("budget_cny")
+                if rebuild_diffs:
+                    msg = (
+                        f"幂等键 {po_key!r} 已登记或提交审批，禁止覆写为不同草稿"
+                        f"（冲突字段：{'、'.join(rebuild_diffs)}）。"
+                    )
+                    self._audit_ledger.append(
+                        run_id=existing_binding.run_id,
+                        actor_role="system_policy",
+                        action_type="po_draft_blocked",
+                        object_ref=po.sku_key,
+                        idempotency_key=po_key,
+                        result="stop",
+                        before_state="submitted",
+                        after_state="blocked",
+                        budget_cny=_dec_str(existing_binding.budget_cny),
+                        cargo_value_cny=_dec_str(po.total_amount_cny),
+                        reason=msg,
+                    )
+                    return PurchaseDraftBuildResult(
+                        status="stop",
+                        message=msg,
+                        budget_cny=existing_binding.budget_cny,
+                    )
+            self._draft_bindings[po_key] = _PurchaseOrderDraftBinding(
+                run_id=run_id,
+                idempotency_key=po_key,
+                sku_key=po.sku_key,
+                supplier_id=po.supplier_id,
+                qty=po.qty,
+                unit_price_cny=po.unit_price_cny,
+                total_amount_cny=po.total_amount_cny,
+                budget_cny=calc.budget_cny,
+                over_budget=over_budget,
+            )
+
         decision = evaluate_policy(
             ActionIntent(
                 action_type=ActionType.PURCHASE_ORDER,
@@ -427,7 +499,83 @@ class SupplyChainMvpWorkflowService:
                 message=msg,
             )
 
-        over_budget = purchase_order.total_amount_cny > budget_cny
+        submitted_budget = to_decimal(budget_cny)
+
+        # SC-01 服务层强校验：提交的 run_id / SKU / 供应商 / 数量 / 单价 / 总额 / 预算必须与原草稿完全一致。
+        with self._binding_lock:
+            binding = self._draft_bindings.get(purchase_order.idempotency_key)
+        mismatch_fields: list[str] = []
+        audit_run_id = run_id
+        audit_budget = submitted_budget
+        audit_cargo = purchase_order.total_amount_cny
+        if binding is not None:
+            audit_run_id = binding.run_id
+            audit_budget = binding.budget_cny
+            audit_cargo = binding.total_amount_cny
+            if run_id != binding.run_id:
+                mismatch_fields.append(f"run_id({run_id!r}!={binding.run_id!r})")
+            if purchase_order.sku_key != binding.sku_key:
+                mismatch_fields.append("sku_key")
+            if purchase_order.supplier_id != binding.supplier_id:
+                mismatch_fields.append("supplier_id")
+            if purchase_order.qty != binding.qty:
+                mismatch_fields.append("qty")
+            if purchase_order.unit_price_cny != binding.unit_price_cny:
+                mismatch_fields.append("unit_price_cny")
+            if purchase_order.total_amount_cny != binding.total_amount_cny:
+                mismatch_fields.append("total_amount_cny")
+            if submitted_budget != binding.budget_cny:
+                mismatch_fields.append(
+                    f"budget_cny({format_cny(submitted_budget)}!={format_cny(binding.budget_cny)})"
+                )
+        else:
+            repl_draft = next(
+                (
+                    d
+                    for d in self._replenishment_service.list_drafts()
+                    if d.idempotency_key == purchase_order.idempotency_key
+                ),
+                None,
+            )
+            if repl_draft is not None:
+                audit_budget = repl_draft.budget_cny
+                if purchase_order.sku_key != repl_draft.sku_key:
+                    mismatch_fields.append("sku_key")
+                if purchase_order.qty != repl_draft.suggested_qty:
+                    mismatch_fields.append("qty")
+                if submitted_budget != repl_draft.budget_cny:
+                    mismatch_fields.append(
+                        f"budget_cny({format_cny(submitted_budget)}!={format_cny(repl_draft.budget_cny)})"
+                    )
+
+        if mismatch_fields:
+            msg = (
+                f"草稿绑定校验失败（SC-01），禁止错配提交：幂等键 {purchase_order.idempotency_key!r} "
+                f"不一致字段：{'、'.join(mismatch_fields)}；未新建或覆盖审批单，原草稿保留。"
+            )
+            self._audit_ledger.append(
+                run_id=audit_run_id,
+                actor_role="system_policy",
+                action_type="po_submit_context_mismatch",
+                object_ref=purchase_order.sku_key,
+                idempotency_key=purchase_order.idempotency_key,
+                result="stop",
+                before_state="pending_control_plane",
+                after_state="rejected_mismatch",
+                budget_cny=_dec_str(audit_budget),
+                cargo_value_cny=_dec_str(audit_cargo),
+                reason=msg,
+            )
+            return WorkflowSubmitResult(
+                status="stop",
+                intake_status=PolicyIntakeStatus.CONFLICT,
+                approval_id=None,
+                record_state=None,
+                reused=False,
+                message=msg,
+            )
+
+        over_budget = purchase_order.total_amount_cny > submitted_budget
         decision = evaluate_policy(
             ActionIntent(
                 action_type=ActionType.PURCHASE_ORDER,
