@@ -1,0 +1,210 @@
+{
+  "dataset_id": "missing",
+  "is_mock": true,
+  "source": "tests/fixtures/profit_reconciliation/missing/dataset.json",
+  "as_of": "2026-12-15",
+  "period": {"start": "2026-12-01", "end": "2026-12-15"},
+  "orders": [
+    {
+      "record_id": "OL-0001",
+      "order_id": "ORD-CLASSROOM",
+      "store_id": "store-A",
+      "sku_key": "store-A_T恤_白_M",
+      "warehouse_id": "US-FBA-01",
+      "business_date": "2026-12-03",
+      "occurred_at": "2026-12-03T10:15:00-08:00",
+      "currency": "USD",
+      "qty": 10,
+      "list_amount": "1000.00",
+      "list_amount_minor": 100000,
+      "discount_amount": "50.00",
+      "discount_amount_minor": 5000,
+      "collected_amount": "950.00",
+      "collected_amount_minor": 95000,
+      "cogs_amount": null,
+      "cogs_amount_minor": null,
+      "cogs_currency": "USD",
+      "platform_fee": "120.00",
+      "fulfillment_fee": "80.00",
+      "ad_fee": "150.00",
+      "fee_rate_version": "US-FEE-2026Q4",
+      "source": "mock_orders",
+      "is_mock": true
+    },
+    {
+      "record_id": "OL-0006",
+      "order_id": "ORD-CNY-COST",
+      "store_id": "store-A",
+      "sku_key": "SKU-CNY-DEMO",
+      "warehouse_id": "US-FBA-01",
+      "business_date": "2026-12-06",
+      "occurred_at": "2026-12-06T14:20:00-08:00",
+      "currency": "USD",
+      "qty": 4,
+      "list_amount": "400.00",
+      "list_amount_minor": 40000,
+      "discount_amount": "0.00",
+      "discount_amount_minor": 0,
+      "collected_amount": "400.00",
+      "collected_amount_minor": 40000,
+      "cogs_amount": "1400.00",
+      "cogs_amount_minor": 140000,
+      "cogs_currency": "CNY",
+      "platform_fee": "40.00",
+      "fulfillment_fee": "20.00",
+      "ad_fee": "20.00",
+      "fee_rate_version": "US-FEE-2026Q4",
+      "source": "mock_orders",
+      "is_mock": true
+    },
+    {
+      "record_id": "OL-0002",
+      "order_id": "ORD-SKUA",
+      "store_id": "store-A",
+      "sku_key": "SKU-A-DEMO",
+      "warehouse_id": "US-FBA-01",
+      "business_date": "2026-12-04",
+      "occurred_at": "2026-12-04T11:00:00-08:00",
+      "currency": "USD",
+      "qty": 2,
+      "list_amount": "100.00",
+      "list_amount_minor": 10000,
+      "discount_amount": "0.00",
+      "discount_amount_minor": 0,
+      "collected_amount": "100.00",
+      "collected_amount_minor": 10000,
+      "cogs_amount": "50.00",
+      "cogs_amount_minor": 5000,
+      "cogs_currency": "USD",
+      "platform_fee": "20.00",
+      "fulfillment_fee": "10.00",
+      "ad_fee": "10.00",
+      "fee_rate_version": "US-FEE-2026Q4",
+      "source": "mock_orders",
+      "is_mock": true
+    }
+  ],
+  "refunds": [
+    {
+      "record_id": "RF-0001",
+      "order_id": "ORD-CLASSROOM",
+      "store_id": "store-A",
+      "sku_key": "store-A_T恤_白_M",
+      "warehouse_id": "US-FBA-01",
+      "business_date": "2026-12-10",
+      "occurred_at": "2026-12-10T13:00:00-08:00",
+      "currency": "USD",
+      "refund_amount": "100.00",
+      "refund_amount_minor": 10000,
+      "qty": 1,
+      "disposition": "refund_only",
+      "inspection_evidence": null,
+      "inventory_disposition_evidence": null,
+      "source": "mock_refunds",
+      "is_mock": true
+    }
+  ],
+  "fx_quotes": [
+    {
+      "record_id": "FX-CNY-01",
+      "order_id": "ORD-CNY-COST",
+      "from_currency": "CNY",
+      "to_currency": "USD",
+      "fx_rate": "7",
+      "fx_direction": "1 USD = rate CNY",
+      "fx_source": null,
+      "fx_date": "2026-12-06",
+      "source": "mock_fx",
+      "is_mock": true
+    }
+  ],
+  "expected_settlements": [
+    {
+      "record_id": "EXP-FEE-DIFF",
+      "order_id": "ORD-FEE-DIFF",
+      "store_id": "store-A",
+      "sku_key": "SKU-B-DEMO",
+      "transaction_type": "platform_fee",
+      "currency": "USD",
+      "settlement_period": "2026-12-01~2026-12-15",
+      "amount": "-12.00",
+      "amount_minor": -1200,
+      "fee_rate_version": null,
+      "business_date": "2026-12-07",
+      "occurred_at": "2026-12-07T16:00:00-08:00",
+      "source": "mock_expected_settlement",
+      "is_mock": true
+    },
+    {
+      "record_id": "EXP-MATCH-SKUA",
+      "order_id": "ORD-SKUA",
+      "store_id": "store-A",
+      "sku_key": "SKU-A-DEMO",
+      "transaction_type": "sale",
+      "currency": "USD",
+      "settlement_period": "2026-12-01~2026-12-15",
+      "amount": "100.00",
+      "amount_minor": 10000,
+      "fee_rate_version": "US-FEE-2026Q4",
+      "business_date": "2026-12-04",
+      "occurred_at": "2026-12-04T11:00:00-08:00",
+      "source": "mock_expected_settlement",
+      "is_mock": true
+    }
+  ],
+  "actual_settlements": [
+    {
+      "record_id": "ACT-FEE-DIFF",
+      "order_id": "ORD-FEE-DIFF",
+      "store_id": "store-A",
+      "sku_key": "SKU-B-DEMO",
+      "transaction_type": "platform_fee",
+      "currency": "USD",
+      "settlement_period": "2026-12-01~2026-12-15",
+      "amount": "-15.00",
+      "amount_minor": -1500,
+      "fee_rate_version": null,
+      "business_date": "2026-12-14",
+      "occurred_at": "2026-12-14T02:05:00-08:00",
+      "source": "mock_actual_settlement",
+      "is_mock": true
+    },
+    {
+      "record_id": "ACT-MATCH-SKUA",
+      "order_id": "ORD-SKUA",
+      "store_id": "store-A",
+      "sku_key": "SKU-A-DEMO",
+      "transaction_type": "sale",
+      "currency": "USD",
+      "settlement_period": "2026-12-01~2026-12-15",
+      "amount": "100.00",
+      "amount_minor": 10000,
+      "fee_rate_version": "US-FEE-2026Q4",
+      "business_date": "2026-12-14",
+      "occurred_at": "2026-12-14T02:20:00-08:00",
+      "source": "mock_actual_settlement",
+      "is_mock": true
+    }
+  ],
+  "restore_patch": {
+    "orders": [
+      {
+        "record_id": "OL-0001",
+        "cogs_amount": "200.00",
+        "cogs_amount_minor": 20000,
+        "cogs_currency": "USD"
+      }
+    ],
+    "fx_quotes": [
+      {
+        "record_id": "FX-CNY-01",
+        "fx_source": "classroom_fixed_history",
+        "fx_direction": "1 USD = rate CNY",
+        "fx_rate": "7",
+        "fx_date": "2026-12-06",
+        "from_currency": "CNY",
+        "to_currency": "USD"
+      }
+    ]
+  }
+}

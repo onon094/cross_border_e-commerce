@@ -1,0 +1,16 @@
+{
+  "module": "profit_reconciliation",
+  "default_store_id": "store-A",
+  "default_sku_key": "store-A_T恤_白_M",
+  "default_warehouse_id": "US-FBA-01",
+  "default_currency": "USD",
+  "default_period_start": "2026-12-01",
+  "default_period_end": "2026-12-15",
+  "formula_version": "profit-bridge-v1",
+  "fx_direction": "1 USD = rate CNY",
+  "classroom_fx_rate": "7",
+  "page_port": 8503,
+  "session_prefix": "pf_",
+  "is_mock": true,
+  "notes": "离线脱敏模拟配置。不连接真实资金账户，不发起真实付款、退款或争议。"
+}
