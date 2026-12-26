@@ -36,7 +36,9 @@ from ecommerce_agent_platform.context.profit_reconciliation.domain.profit_bridge
     compute_profit_bridge,
 )
 from ecommerce_agent_platform.context.profit_reconciliation.domain.reconciliation import (
+    is_unattributed_sku,
     reconcile_settlements,
+    unique_settlement_records,
 )
 from ecommerce_agent_platform.context.profit_reconciliation.domain.sensitivity import (
     analyze_sensitivity,
@@ -130,6 +132,7 @@ class DashboardResult:
     original_currency_rows: tuple[dict[str, Any], ...]
     visible_order_lines: tuple[OrderLine, ...]
     visible_refunds: tuple[RefundRecord, ...]
+    unattributed_settlements: tuple[SettlementRecord, ...]
     explanation: str
     source: str
     is_mock: bool
@@ -217,8 +220,9 @@ def _filter_settlements(
     for record in records:
         if query.store_id and record.store_id != query.store_id:
             continue
-        if query.sku_key and record.sku_key and record.sku_key != query.sku_key:
-            continue
+        if query.sku_key:
+            if is_unattributed_sku(record.sku_key) or record.sku_key != query.sku_key:
+                continue
         if record.business_date is not None and not period.contains(record.business_date):
             continue
         rows.append(record)
@@ -232,6 +236,31 @@ def _sum_optional(values: list[Decimal | None]) -> Decimal | None:
             return None
         total += value
     return total
+
+
+def _dedupe_refunds(refunds: list[RefundRecord]) -> tuple[list[RefundRecord], bool]:
+    """按 refund record_id 去重。金额冲突时阻断，结果与输入顺序无关。"""
+    grouped: dict[str, list[RefundRecord]] = {}
+    for refund in refunds:
+        grouped.setdefault(refund.record_id, []).append(refund)
+    unique: list[RefundRecord] = []
+    conflict = False
+    for record_id in sorted(grouped):
+        items = grouped[record_id]
+        fingerprints = {
+            (
+                item.order_id,
+                item.sku_key,
+                None if item.refund_amount is None else str(item.refund_amount),
+                item.currency,
+            )
+            for item in items
+        }
+        if len(fingerprints) > 1:
+            conflict = True
+            continue
+        unique.append(sorted(items, key=lambda item: (item.order_id, item.sku_key, item.record_id))[0])
+    return unique, conflict
 
 
 def _refund_total(refunds: list[RefundRecord], order_id: str, sku_key: str) -> Decimal | None:
@@ -277,61 +306,73 @@ def _convert_cogs(
     return conversion.converted_amount, conversion, None
 
 
-def _line_bridge(
-    line: OrderLine,
+def _group_bridge(
+    lines: list[OrderLine],
     refunds: list[RefundRecord],
     bundle: DatasetBundle,
     target_currency: str,
-) -> tuple[ProfitBridgeResult, FxConversionResult | None, list[MissingItem], dict[str, Any]]:
+) -> tuple[ProfitBridgeResult, list[FxConversionResult], list[MissingItem], list[dict[str, Any]]]:
+    """同一订单同一 SKU 的多行销售先合计，退款只扣一次。"""
     missing: list[MissingItem] = []
-    original_row = {
-        "record_id": line.record_id,
-        "order_id": line.order_id,
-        "sku_key": line.sku_key,
-        "currency": line.currency,
-        "cogs_amount": None if line.cogs_amount is None else str(line.cogs_amount),
-        "cogs_currency": line.cogs_currency,
-        "source": line.source,
-        "is_mock": line.is_mock,
-    }
-    if line.currency != target_currency:
-        missing.append(
-            MissingItem(
-                field_name="currency",
-                reason_code="cross_currency_line",
-                message=f"订单行 {line.record_id} 原币 {line.currency} 与目标币 {target_currency} 不同，跨币合计需完整汇率。",
-                record_id=line.record_id,
-                order_id=line.order_id,
-            )
+    conversions: list[FxConversionResult] = []
+    original_rows: list[dict[str, Any]] = []
+    converted_cogs: list[Decimal | None] = []
+    first = lines[0]
+    for line in lines:
+        original_rows.append(
+            {
+                "record_id": line.record_id,
+                "order_id": line.order_id,
+                "sku_key": line.sku_key,
+                "currency": line.currency,
+                "cogs_amount": None if line.cogs_amount is None else str(line.cogs_amount),
+                "cogs_currency": line.cogs_currency,
+                "source": line.source,
+                "is_mock": line.is_mock,
+            }
         )
-    refund_amount = _refund_total(refunds, line.order_id, line.sku_key)
-    cogs, conversion, cogs_missing = _convert_cogs(line, target_currency, bundle)
-    if cogs_missing:
-        missing.append(cogs_missing)
+        if line.currency != target_currency:
+            missing.append(
+                MissingItem(
+                    field_name="currency",
+                    reason_code="cross_currency_line",
+                    message=f"订单行 {line.record_id} 原币 {line.currency} 与目标币 {target_currency} 不同，跨币合计需完整汇率。",
+                    record_id=line.record_id,
+                    order_id=line.order_id,
+                )
+            )
+        cogs, conversion, cogs_missing = _convert_cogs(line, target_currency, bundle)
+        converted_cogs.append(cogs)
+        if cogs_missing:
+            missing.append(cogs_missing)
+        if conversion is not None:
+            conversions.append(conversion)
+
+    refund_amount = _refund_total(refunds, first.order_id, first.sku_key)
     if refund_amount is None:
         missing.append(
             MissingItem(
                 field_name="refund",
                 reason_code="missing_refund",
-                message=f"订单 {line.order_id} 退款金额缺失，禁止补零。",
-                record_id=line.record_id,
-                order_id=line.order_id,
+                message=f"订单 {first.order_id} 退款金额缺失，禁止补零。",
+                record_id=first.record_id,
+                order_id=first.order_id,
             )
         )
     bridge = compute_profit_bridge(
-        list_sales=line.list_amount,
-        discount=line.discount_amount,
+        list_sales=_sum_optional([line.list_amount for line in lines]),
+        discount=_sum_optional([line.discount_amount for line in lines]),
         refund=refund_amount,
-        cogs=cogs,
-        platform_fee=line.platform_fee,
-        fulfillment_fee=line.fulfillment_fee,
-        ad_fee=line.ad_fee,
-        collected=line.collected_amount,
-        currency=target_currency if not missing else (line.currency or target_currency),
-        source=line.source,
-        is_mock=line.is_mock,
-        sku_key=line.sku_key,
-        store_id=line.store_id,
+        cogs=_sum_optional(converted_cogs),
+        platform_fee=_sum_optional([line.platform_fee for line in lines]),
+        fulfillment_fee=_sum_optional([line.fulfillment_fee for line in lines]),
+        ad_fee=_sum_optional([line.ad_fee for line in lines]),
+        collected=_sum_optional([line.collected_amount for line in lines]),
+        currency=target_currency if not missing else (first.currency or target_currency),
+        source=first.source,
+        is_mock=all(line.is_mock for line in lines),
+        sku_key=first.sku_key,
+        store_id=first.store_id,
     )
     if missing and bridge.status == ResultStatus.OK:
         bridge = replace(
@@ -343,7 +384,7 @@ def _line_bridge(
         )
     elif missing:
         bridge = replace(bridge, missing_items=bridge.missing_items + tuple(missing))
-    return bridge, conversion, missing, original_row
+    return bridge, conversions, missing, original_rows
 
 
 def _aggregate_bridges(
@@ -441,12 +482,14 @@ def _sku_rows(bridges_by_sku: dict[str, list[ProfitBridgeResult]], store_id: str
 
 
 def _settlement_total(records: list[SettlementRecord], currency: str) -> Decimal | None:
+    """无结算明细视为缺失，返回 None，禁止补零。冲突主键同样停止合计。"""
+    if not records:
+        return None
+    unique, blocked = unique_settlement_records(records)
+    if blocked:
+        return None
     total = Decimal("0")
-    seen: set[str] = set()
-    for record in records:
-        if record.record_id in seen:
-            continue
-        seen.add(record.record_id)
+    for record in unique:
         if record.currency != currency:
             return None
         if record.amount is None:
@@ -467,7 +510,7 @@ def _build_explanation(result_bridge: ProfitBridgeResult, diffs: list[Reconcilia
     rate_text = "待核实" if result_bridge.contribution_rate is None else str(result_bridge.contribution_rate)
     return (
         f"净销售 {result_bridge.net_sales}，贡献利润 {profit_text}，贡献率 {rate_text}。"
-        f"平台结算独立列示为 {result_bridge.settlement_amount}，不与利润直接相减判差。"
+        f"平台结算独立列示为 {'缺失 / 待核实' if result_bridge.settlement_amount is None else result_bridge.settlement_amount}，不与利润直接相减判差。"
         f"当前差异 {len(pending)} 条待核实。无证据原因不作为事实，财务确认后才形成结论。"
     )
 
@@ -483,14 +526,32 @@ class ProfitReconciliationService:
 
     def analyze(self, query: DashboardQuery) -> DashboardResult:
         bundle = self.load_bundle(query.dataset_id, restore_missing=query.restore_missing)
+        return self.analyze_bundle(bundle, query)
+
+    def analyze_bundle(self, bundle: DatasetBundle, query: DashboardQuery) -> DashboardResult:
         period = Period(
             start=query.period_start or bundle.default_period.start,
             end=query.period_end or bundle.default_period.end,
         )
         orders = _filter_orders(bundle, query, period)
-        refunds = _filter_refunds(bundle, query, period)
+        refunds, refund_conflict = _dedupe_refunds(_filter_refunds(bundle, query, period))
+        expected_all = _filter_settlements(
+            bundle.expected_settlements,
+            replace(query, sku_key=None) if query.sku_key else query,
+            period,
+        )
+        actual_all = _filter_settlements(
+            bundle.actual_settlements,
+            replace(query, sku_key=None) if query.sku_key else query,
+            period,
+        )
         expected = _filter_settlements(bundle.expected_settlements, query, period)
         actual = _filter_settlements(bundle.actual_settlements, query, period)
+        unattributed = tuple(
+            record
+            for record in actual_all + expected_all
+            if is_unattributed_sku(record.sku_key)
+        )
 
         bridges: list[ProfitBridgeResult] = []
         fx_results: list[FxConversionResult] = []
@@ -500,16 +561,28 @@ class ProfitReconciliationService:
         reversals: list[CostReversalResult] = []
         order_index = {(line.order_id, line.sku_key): line for line in orders}
 
+        grouped_lines: dict[tuple[str, str], list[OrderLine]] = {}
         for line in orders:
-            bridge, conversion, missing, original = _line_bridge(
-                line, refunds, bundle, query.currency
+            grouped_lines.setdefault((line.order_id, line.sku_key), []).append(line)
+        for key in sorted(grouped_lines):
+            group = sorted(grouped_lines[key], key=lambda item: item.record_id)
+            bridge, conversions, missing, originals = _group_bridge(
+                group, refunds, bundle, query.currency
             )
             bridges.append(bridge)
-            bridges_by_sku.setdefault(line.sku_key, []).append(bridge)
+            bridges_by_sku.setdefault(group[0].sku_key, []).append(bridge)
             missing_items.extend(missing)
-            original_rows.append(original)
-            if conversion is not None:
-                fx_results.append(conversion)
+            original_rows.extend(originals)
+            fx_results.extend(conversions)
+
+        if refund_conflict:
+            missing_items.append(
+                MissingItem(
+                    field_name="refund",
+                    reason_code="duplicate_refund_conflict",
+                    message="退款 record_id 重复且金额冲突，已阻断退款合计，不按输入顺序取第一条。",
+                )
+            )
 
         for refund in refunds:
             reversals.append(
@@ -517,6 +590,14 @@ class ProfitReconciliationService:
             )
 
         settlement_amount = _settlement_total(actual, query.currency)
+        if settlement_amount is None:
+            missing_items.append(
+                MissingItem(
+                    field_name="settlement",
+                    reason_code="missing_settlement",
+                    message="当前筛选下平台结算缺失或主键冲突，显示缺失 / 待核实，禁止补零。",
+                )
+            )
         bridge = _aggregate_bridges(
             bridges,
             settlement_amount=settlement_amount,
@@ -566,6 +647,7 @@ class ProfitReconciliationService:
             original_currency_rows=tuple(original_rows),
             visible_order_lines=tuple(orders),
             visible_refunds=tuple(refunds),
+            unattributed_settlements=unattributed,
             explanation=explanation,
             source=bundle.source,
             is_mock=bundle.is_mock,

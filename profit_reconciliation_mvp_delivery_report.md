@@ -64,6 +64,7 @@ tests/integration/test_profit_reconciliation_streamlit_page.py
 tests/unit/test_profit_reconciliation_cost_reversal.py
 tests/unit/test_profit_reconciliation_fx.py
 tests/unit/test_profit_reconciliation_money.py
+tests/unit/test_profit_reconciliation_pf_bugs.py
 tests/unit/test_profit_reconciliation_profit_bridge.py
 tests/unit/test_profit_reconciliation_reconciliation.py
 tests/unit/test_profit_reconciliation_sensitivity.py
@@ -86,10 +87,19 @@ tests/unit/test_profit_reconciliation_sensitivity.py
 ## 5. 测试统计
 
 - 基线回归：752 passed
-- 本模块新增：24 passed（单元 18 + 集成 6，含 Streamlit AppTest）
+- 本模块新增：29 passed（含 PF-01～PF-04 专项测试与 Streamlit AppTest）
 - 全量命令：`PYTHONPATH=src python -X utf8 -m pytest -q`
-- 全量结果：**776 passed**
+- 全量结果：**781 passed**
 - AppTest：正常看板渲染、缺数切换与补齐恢复均通过
+
+## 5.1 PF-01～PF-04 修复说明
+
+| 编号 | 根因 | 修复 |
+|---|---|---|
+| PF-01 | 同一订单同一 SKU 有多行销售时，退款按销售行重复扣减 | 先按订单+SKU 合计销售行，再按退款 `record_id` 去重后只扣一次。复现口径：折后销售 1900、退款 100 → 净销售 1800、贡献利润 700 |
+| PF-02 | 无 SKU 结算在按 SKU 筛选时被放行，计入具体商品结算 | 未归属 SKU 结算进入独立待核实桶；按 SKU 筛选时不计入该 SKU 结算 |
+| PF-03 | 无结算明细时合计从 0 起算，缺失被显示成 0 | 缺失结算保持 `None`，页面与 CSV 显示「缺失 / 待核实」；真实零结算仍显示 0.00 |
+| PF-04 | 重复 `record_id` 按输入顺序保留第一条，冲突金额会随排列变化 | 关键字段一致则幂等去重；金额冲突则 `status=stop` 并给出冲突证据。对账结果与输入排列无关 |
 
 ## 6. 正常与异常模拟数据
 

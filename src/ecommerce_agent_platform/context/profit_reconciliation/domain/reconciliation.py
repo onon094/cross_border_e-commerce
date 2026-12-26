@@ -23,6 +23,10 @@ ACTIONABILITY = {
 }
 
 
+def is_unattributed_sku(sku_key: str | None) -> bool:
+    return sku_key is None or str(sku_key).strip() == ""
+
+
 def _match_key(record: SettlementRecord) -> tuple[str, str, str, str, str] | None:
     if (
         record.order_id is None
@@ -44,20 +48,61 @@ def _match_key(record: SettlementRecord) -> tuple[str, str, str, str, str] | Non
     )
 
 
-def _dedupe_by_record_id(
+def settlement_fingerprint(record: SettlementRecord) -> tuple[object, ...]:
+    """用于判断同一 record_id 的关键字段是否一致。"""
+    return (
+        record.order_id,
+        record.store_id,
+        record.sku_key,
+        record.transaction_type,
+        record.currency,
+        record.settlement_period,
+        None if record.amount is None else str(record.amount),
+        record.amount_minor,
+        record.fee_rate_version,
+        record.side,
+    )
+
+
+def _canonical_record(records: list[SettlementRecord]) -> SettlementRecord:
+    return sorted(
+        records,
+        key=lambda item: (
+            settlement_fingerprint(item),
+            item.source,
+            "" if item.business_date is None else item.business_date.isoformat(),
+            "" if item.occurred_at is None else item.occurred_at.isoformat(),
+        ),
+    )[0]
+
+
+def classify_record_ids(
     records: list[SettlementRecord],
-) -> tuple[list[SettlementRecord], list[SettlementRecord]]:
-    """先按 record_id 防重。重复记录单独列出，不参与金额累计。"""
-    seen: dict[str, SettlementRecord] = {}
-    unique: list[SettlementRecord] = []
-    duplicates: list[SettlementRecord] = []
+) -> tuple[list[SettlementRecord], list[list[SettlementRecord]], list[list[SettlementRecord]]]:
+    """按 record_id 分组。
+
+    返回：(幂等去重后的唯一记录, 金额一致的重复组, 金额或关键字段冲突组)。
+    结果与输入顺序无关。
+    """
+    grouped: dict[str, list[SettlementRecord]] = defaultdict(list)
     for record in records:
-        if record.record_id in seen:
-            duplicates.append(record)
-            continue
-        seen[record.record_id] = record
-        unique.append(record)
-    return unique, duplicates
+        grouped[record.record_id].append(record)
+
+    unique: list[SettlementRecord] = []
+    identical_groups: list[list[SettlementRecord]] = []
+    conflict_groups: list[list[SettlementRecord]] = []
+    for record_id in sorted(grouped):
+        items = grouped[record_id]
+        fingerprints = {settlement_fingerprint(item) for item in items}
+        if len(fingerprints) == 1:
+            unique.append(_canonical_record(items))
+            if len(items) > 1:
+                identical_groups.append(sorted(items, key=settlement_fingerprint))
+        else:
+            conflict_groups.append(
+                sorted(items, key=lambda item: (settlement_fingerprint(item), item.source))
+            )
+    return unique, identical_groups, conflict_groups
 
 
 def _sum_amounts(records: list[SettlementRecord]) -> Decimal | None:
@@ -73,8 +118,15 @@ def _fee_rate_version(records: list[SettlementRecord]) -> str | None:
     versions = {record.fee_rate_version for record in records if record.fee_rate_version}
     if len(versions) == 1:
         return next(iter(versions))
-    if not versions:
-        return None
+    return None
+
+
+def _resolved_sku(records: list[SettlementRecord]) -> str | None:
+    attributed = sorted(
+        {record.sku_key for record in records if not is_unattributed_sku(record.sku_key)}
+    )
+    if len(attributed) == 1:
+        return attributed[0]
     return None
 
 
@@ -100,8 +152,8 @@ def _build_diff(
     is_mock: bool,
     sku_key: str | None,
 ) -> ReconciliationDiff:
-    expected_ids = tuple(record.record_id for record in expected_records)
-    actual_ids = tuple(record.record_id for record in actual_records)
+    expected_ids = tuple(sorted({record.record_id for record in expected_records}))
+    actual_ids = tuple(sorted({record.record_id for record in actual_records}))
     diff_id = "|".join(
         [
             store_id,
@@ -110,6 +162,7 @@ def _build_diff(
             currency or "NO_CCY",
             settlement_period or "NO_PERIOD",
             match_status.value,
+            reason_code,
             ",".join(expected_ids + actual_ids) or "NO_RECORD",
         ]
     )
@@ -142,6 +195,36 @@ def _build_diff(
     )
 
 
+def _conflict_diff(records: list[SettlementRecord], source: str, is_mock: bool) -> ReconciliationDiff:
+    canonical = records[0]
+    amounts = sorted({("null" if item.amount is None else str(item.amount)) for item in records})
+    fingerprints = sorted({str(settlement_fingerprint(item)) for item in records})
+    return _build_diff(
+        store_id=canonical.store_id,
+        order_id=canonical.order_id,
+        expected_records=[item for item in records if item.side == "expected"],
+        actual_records=[item for item in records if item.side == "actual"],
+        match_status=MatchStatus.DUPLICATE,
+        status=ResultStatus.STOP,
+        reason_code="duplicate_record_id_conflict",
+        pending_reason=(
+            f"记录 {canonical.record_id} 重复且关键字段冲突，金额集合 {amounts}。"
+            f"冲突证据：{' | '.join(fingerprints)}。已阻断该记录，不按输入顺序取第一条。"
+        ),
+        next_action="核对该 record_id 的原始导出，确认唯一金额与匹配键后再对账。",
+        expected_amount=None,
+        actual_amount=None,
+        difference=None,
+        fee_rate_version=None,
+        transaction_type=canonical.transaction_type,
+        currency=canonical.currency,
+        settlement_period=canonical.settlement_period,
+        source=canonical.source or source,
+        is_mock=canonical.is_mock if records else is_mock,
+        sku_key=None if is_unattributed_sku(canonical.sku_key) else canonical.sku_key,
+    )
+
+
 def reconcile_settlements(
     expected_records: list[SettlementRecord],
     actual_records: list[SettlementRecord],
@@ -150,32 +233,39 @@ def reconcile_settlements(
     is_mock: bool = True,
 ) -> list[ReconciliationDiff]:
     """店铺内按 order_id + 交易类型 + 原币 + 结算周期匹配。差额 = 实际 − 预期。"""
-    expected_unique, expected_dups = _dedupe_by_record_id(expected_records)
-    actual_unique, actual_dups = _dedupe_by_record_id(actual_records)
+    expected_unique, expected_identical, expected_conflicts = classify_record_ids(expected_records)
+    actual_unique, actual_identical, actual_conflicts = classify_record_ids(actual_records)
     diffs: list[ReconciliationDiff] = []
 
-    for dup in expected_dups + actual_dups:
+    for group in expected_conflicts + actual_conflicts:
+        diffs.append(_conflict_diff(group, source, is_mock))
+
+    for group in expected_identical + actual_identical:
+        canonical = _canonical_record(group)
         diffs.append(
             _build_diff(
-                store_id=dup.store_id,
-                order_id=dup.order_id,
-                expected_records=[dup] if dup.side == "expected" else [],
-                actual_records=[dup] if dup.side == "actual" else [],
+                store_id=canonical.store_id,
+                order_id=canonical.order_id,
+                expected_records=[canonical] if canonical.side == "expected" else [],
+                actual_records=[canonical] if canonical.side == "actual" else [],
                 match_status=MatchStatus.DUPLICATE,
                 status=ResultStatus.PENDING_VERIFICATION,
                 reason_code="duplicate_record_id",
-                pending_reason=f"记录 {dup.record_id} 重复出现，已排除重复累计，待核实原始导出。",
+                pending_reason=(
+                    f"记录 {canonical.record_id} 重复出现且金额与关键字段一致，"
+                    "已按幂等去重，不重复累计。"
+                ),
                 next_action="按 record_id 核对平台结算文件与订单侧导出，确认是否重复导入。",
-                expected_amount=dup.amount if dup.side == "expected" else None,
-                actual_amount=dup.amount if dup.side == "actual" else None,
+                expected_amount=canonical.amount if canonical.side == "expected" else None,
+                actual_amount=canonical.amount if canonical.side == "actual" else None,
                 difference=None,
-                fee_rate_version=dup.fee_rate_version,
-                transaction_type=dup.transaction_type,
-                currency=dup.currency,
-                settlement_period=dup.settlement_period,
-                source=dup.source or source,
-                is_mock=dup.is_mock,
-                sku_key=dup.sku_key,
+                fee_rate_version=canonical.fee_rate_version,
+                transaction_type=canonical.transaction_type,
+                currency=canonical.currency,
+                settlement_period=canonical.settlement_period,
+                source=canonical.source or source,
+                is_mock=canonical.is_mock,
+                sku_key=None if is_unattributed_sku(canonical.sku_key) else canonical.sku_key,
             )
         )
 
@@ -218,20 +308,16 @@ def reconcile_settlements(
                 settlement_period=record.settlement_period,
                 source=record.source or source,
                 is_mock=record.is_mock,
-                sku_key=record.sku_key,
+                sku_key=None if is_unattributed_sku(record.sku_key) else record.sku_key,
             )
         )
 
-    all_keys = set(expected_groups) | set(actual_groups)
+    all_keys = sorted(set(expected_groups) | set(actual_groups))
     for key in all_keys:
         store_id, order_id, txn_type, currency, period = key
-        expected_group = expected_groups.get(key, [])
-        actual_group = actual_groups.get(key, [])
-        sku_key = None
-        for record in expected_group + actual_group:
-            if record.sku_key:
-                sku_key = record.sku_key
-                break
+        expected_group = sorted(expected_groups.get(key, []), key=lambda item: item.record_id)
+        actual_group = sorted(actual_groups.get(key, []), key=lambda item: item.record_id)
+        sku_key = _resolved_sku(expected_group + actual_group)
         fee_version = _fee_rate_version(expected_group + actual_group)
         expected_amount = _sum_amounts(expected_group) if expected_group else None
         actual_amount = _sum_amounts(actual_group) if actual_group else None
@@ -423,3 +509,9 @@ def sort_differences(diffs: list[ReconciliationDiff]) -> list[ReconciliationDiff
 def seller_difference(actual: Decimal, expected: Decimal) -> Decimal:
     """统一卖家视角：入账为正、扣款为负，差额 = 实际 − 预期。"""
     return to_decimal(actual) - to_decimal(expected)
+
+
+def unique_settlement_records(records: list[SettlementRecord]) -> tuple[list[SettlementRecord], bool]:
+    """返回可累计的唯一结算记录。存在冲突时标记 blocked=True。"""
+    unique, _identical, conflicts = classify_record_ids(records)
+    return unique, bool(conflicts)

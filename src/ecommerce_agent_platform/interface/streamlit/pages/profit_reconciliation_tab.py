@@ -164,9 +164,9 @@ def _csv_bytes(diffs) -> bytes:
                 item.order_id or "",
                 record_ids,
                 item.transaction_type or "",
-                "" if item.expected_amount is None else format_amount(item.expected_amount),
-                "" if item.actual_amount is None else format_amount(item.actual_amount),
-                "" if item.difference is None else format_amount(item.difference),
+                format_amount(item.expected_amount, missing_label="缺失 / 待核实"),
+                format_amount(item.actual_amount, missing_label="缺失 / 待核实"),
+                format_amount(item.difference, missing_label="缺失 / 待核实"),
                 item.currency or "",
                 item.settlement_period or "",
                 item.fee_rate_version or "",
@@ -293,7 +293,7 @@ def render() -> None:
         ),
         (
             "平台结算",
-            format_amount(bridge.settlement_amount, missing_label="待核实"),
+            format_amount(bridge.settlement_amount, missing_label="缺失 / 待核实"),
             "实际入账明细独立核算",
             bridge.settlement_amount is None,
         ),
@@ -375,6 +375,31 @@ def render() -> None:
         f"贡献率 {format_rate_percent(two_sku.contribution_rate)}（先合计再相除，不是 50%）。"
     )
 
+    st.subheader("未归属 SKU 结算（待核实）")
+    if result.unattributed_settlements:
+        st.warning("以下结算明细缺少 SKU 归属，已隔离到待核实桶，不会计入任何具体 SKU。")
+        st.dataframe(
+            [
+                {
+                    "记录ID": item.record_id,
+                    "订单号": item.order_id or "",
+                    "方向": item.side,
+                    "金额": format_amount(item.amount, missing_label="缺失 / 待核实"),
+                    "币种": item.currency or "",
+                    "交易类型": item.transaction_type or "",
+                    "结算周期": item.settlement_period or "",
+                    "状态": "pending_verification",
+                    "source": item.source,
+                    "is_mock": item.is_mock,
+                }
+                for item in result.unattributed_settlements
+            ],
+            hide_index=True,
+            use_container_width=True,
+        )
+    else:
+        st.caption("当前没有未归属 SKU 的结算明细。")
+
     st.subheader("平台结算差异明细表")
     st.caption("匹配键：订单号 + 交易类型 + 原币 + 结算周期。先按 record_id 防重。差额 = 实际金额 − 预期金额。卖家视角入账为正、扣款为负。")
     diff_rows = []
@@ -385,9 +410,9 @@ def render() -> None:
                 "订单号": item.order_id or "",
                 "原记录ID": ",".join(item.expected_record_ids + item.actual_record_ids),
                 "交易类型": item.transaction_type or "",
-                "预期金额": format_amount(item.expected_amount, missing_label="—"),
-                "实际金额": format_amount(item.actual_amount, missing_label="—"),
-                "差额": format_amount(item.difference, missing_label="—"),
+                "预期金额": format_amount(item.expected_amount, missing_label="缺失 / 待核实"),
+                "实际金额": format_amount(item.actual_amount, missing_label="缺失 / 待核实"),
+                "差额": format_amount(item.difference, missing_label="缺失 / 待核实"),
                 "币种": item.currency or "",
                 "结算周期": item.settlement_period or "",
                 "费率版本": item.fee_rate_version or "缺失",
@@ -427,9 +452,9 @@ def render() -> None:
         st.write(f"原记录 ID：预期 {list(chosen.expected_record_ids)} ｜ 实际 {list(chosen.actual_record_ids)}")
         st.write(f"交易类型：{chosen.transaction_type} ｜ 币种：{chosen.currency} ｜ 结算周期：{chosen.settlement_period}")
         st.write(
-            f"预期金额：{format_amount(chosen.expected_amount, missing_label='—')} ｜ "
-            f"实际金额：{format_amount(chosen.actual_amount, missing_label='—')} ｜ "
-            f"差额：{format_amount(chosen.difference, missing_label='—')}"
+            f"预期金额：{format_amount(chosen.expected_amount, missing_label='缺失 / 待核实')} ｜ "
+            f"实际金额：{format_amount(chosen.actual_amount, missing_label='缺失 / 待核实')} ｜ "
+            f"差额：{format_amount(chosen.difference, missing_label='缺失 / 待核实')}"
         )
         st.write(f"费率版本：{chosen.fee_rate_version or '缺失'}")
         st.write(f"证据来源：{chosen.evidence_source} ｜ source={chosen.source} ｜ is_mock={chosen.is_mock}")
