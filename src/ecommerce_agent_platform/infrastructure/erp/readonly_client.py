@@ -42,6 +42,9 @@ from ecommerce_agent_platform.infrastructure.erp.auth_client import (
     _validate_base_url,
     _validate_timeout,
 )
+from ecommerce_agent_platform.infrastructure.erp.credential_store import (
+    compute_account_scope_id,
+)
 
 MAX_READ_RESPONSE_BYTES = 2 * 1024 * 1024
 DEFAULT_PAGE_SIZE = 100
@@ -377,8 +380,8 @@ class ErpReadOnlyClient:
         http_sender: HttpSender | None = None,
         min_request_interval_s: float = 0.0,
         clock: Callable[[], float] | None = None,
-        tenant_id: str = "default",
-        account_id: str = "default",
+        tenant_id: str | None = None,
+        account_id: str | None = None,
     ) -> None:
         if auth_config is not None and not isinstance(auth_config, ErpAuthConfig):
             raise ErpReadOnlyConfigError("auth_config 必须为 ErpAuthConfig 实例")
@@ -422,8 +425,26 @@ class ErpReadOnlyClient:
             else None
         )
         self._access_token: str | None = access_token
-        self.tenant_id = (tenant_id or "default").strip() or "default"
-        self.account_id = (account_id or "default").strip() or "default"
+        self._auth_config: ErpAuthConfig | None = auth_config
+        resolved_tenant = (tenant_id or "").strip() or "default"
+        explicit_account = (account_id or "").strip()
+        if explicit_account and explicit_account != "default":
+            resolved_account: str | None = explicit_account
+        elif auth_config is not None:
+            resolved_account = compute_account_scope_id(
+                resolved_tenant,
+                self._base_url,
+                auth_config.app_id,
+            )
+        else:
+            # 仅传入 access_token 且未显式指定 account_id 时视为未确认身份，禁止共享默认 ERP 缓存
+            resolved_account = None
+        self.tenant_id = resolved_tenant
+        self.account_id = resolved_account
+
+    @property
+    def has_confirmed_account_scope(self) -> bool:
+        return bool(self.account_id and self.account_id != "default" and self.tenant_id)
 
     @property
     def base_url(self) -> str:

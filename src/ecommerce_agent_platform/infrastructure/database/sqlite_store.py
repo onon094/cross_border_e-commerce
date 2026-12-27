@@ -398,8 +398,10 @@ class SqliteDataStore:
         norm_ds = normalize_dataset_name(dataset)
         valid_mode = validate_mode(mode)
         f_hash = compute_filter_hash(normalize_filters(filters))
-        tenant = (tenant_id or "default").strip() or "default"
-        account = (account_id or "default").strip() or "default"
+        tenant = (tenant_id or "").strip()
+        account = (account_id or "").strip()
+        if not tenant or not account:
+            return None
         with self._lock:
             row = self._conn.execute(
                 """

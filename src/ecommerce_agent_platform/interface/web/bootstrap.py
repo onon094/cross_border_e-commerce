@@ -239,7 +239,8 @@ def _try_erp_client() -> tuple[ErpReadOnlyClient | None, ErpProfile | None, str 
         }
     try:
         config = load_erp_auth_config()
-        return ErpReadOnlyClient(auth_config=config), None, "env", None
+        tenant_id = (os.environ.get("ERP_TENANT_ID") or "default").strip() or "default"
+        return ErpReadOnlyClient(auth_config=config, tenant_id=tenant_id), None, "env", None
     except Exception as exc:
         info = classify_erp_error(exc)
         info["missing_env_vars"] = []
@@ -276,12 +277,14 @@ def bootstrap_runtime(*, force: bool = False) -> DataService:
     erp_client, erp_profile, source_backend, init_error = _try_erp_client()
     _ERP_PROFILE = erp_profile
     sqlite_store = SqliteDataStore(_sqlite_path())
+    ttl_raw = (os.environ.get("ERP_CACHE_TTL_SECONDS") or "").strip()
+    env_ttl = int(ttl_raw) if (ttl_raw.isdigit() and 1 <= int(ttl_raw) <= 86400) else 300
     service = DataService(
         erp_client=erp_client,
         sqlite_store=sqlite_store,
-        tenant_id=erp_profile.tenant_id if erp_profile is not None else "default",
-        account_id=erp_profile.account_scope_id if erp_profile is not None else "default",
-        cache_ttl_seconds=erp_profile.cache_ttl_seconds if erp_profile is not None else 300,
+        tenant_id=erp_profile.tenant_id if erp_profile is not None else getattr(erp_client, "tenant_id", None),
+        account_id=erp_profile.account_scope_id if erp_profile is not None else getattr(erp_client, "account_id", None),
+        cache_ttl_seconds=erp_profile.cache_ttl_seconds if erp_profile is not None else env_ttl,
         erp_enabled=bool(erp_profile.enabled) if erp_profile is not None else True,
     )
     service.register_mode_handler("import", _import_handler)
@@ -353,13 +356,25 @@ def erp_bootstrap_status() -> dict[str, Any]:
     ca_configured = bool((_ERP_PROFILE and _ERP_PROFILE.ca_bundle) or (os.environ.get("ERP_CA_BUNDLE") or "").strip())
     snapshots = _DATA_SERVICE.sync_status_summary() if _DATA_SERVICE is not None and hasattr(_DATA_SERVICE, "sync_status_summary") else []
     profile_info = _ERP_PROFILE.sanitized_summary(storage_backend=_ERP_SOURCE_BACKEND or "windows_dpapi") if _ERP_PROFILE is not None else None
+    env_ttl_raw = (os.environ.get("ERP_CACHE_TTL_SECONDS") or "").strip()
+    env_ttl = int(env_ttl_raw) if (env_ttl_raw.isdigit() and 1 <= int(env_ttl_raw) <= 86400) else 300
+    resolved_tenant = (
+        _ERP_PROFILE.tenant_id
+        if _ERP_PROFILE is not None
+        else (_DATA_SERVICE.tenant_id if _DATA_SERVICE is not None else (getattr(_ERP_CLIENT, "tenant_id", None) or "default"))
+    )
+    resolved_account = (
+        _ERP_PROFILE.account_scope_id
+        if _ERP_PROFILE is not None
+        else (_DATA_SERVICE.account_id if _DATA_SERVICE is not None else getattr(_ERP_CLIENT, "account_id", None))
+    )
     base_extra: dict[str, Any] = {
         "storage_backend": _ERP_SOURCE_BACKEND,
         "enabled": bool(_ERP_PROFILE.enabled) if _ERP_PROFILE is not None else (_ERP_CLIENT is not None),
-        "tenant_id": _ERP_PROFILE.tenant_id if _ERP_PROFILE is not None else "default",
-        "account_id": _ERP_PROFILE.account_scope_id if _ERP_PROFILE is not None else "default",
+        "tenant_id": resolved_tenant,
+        "account_id": resolved_account,
         "trust_mode": _ERP_PROFILE.trust_mode if _ERP_PROFILE is not None else ("ca_bundle" if ca_configured else "system_ca"),
-        "cache_ttl_seconds": _ERP_PROFILE.cache_ttl_seconds if _ERP_PROFILE is not None else 300,
+        "cache_ttl_seconds": _ERP_PROFILE.cache_ttl_seconds if _ERP_PROFILE is not None else env_ttl,
         "sqlite_configured": _SQLITE is not None,
         "endpoint_count": len(ERP_READ_ENDPOINTS) + 1,
         "readonly_get_count": len(ERP_READ_ENDPOINTS),

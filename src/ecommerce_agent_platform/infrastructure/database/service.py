@@ -26,6 +26,7 @@ from ecommerce_agent_platform.infrastructure.database.contracts import (
 )
 from ecommerce_agent_platform.infrastructure.database.sqlite_store import SqliteDataStore
 from ecommerce_agent_platform.infrastructure.erp.auth_client import ErpAuthConfig
+from ecommerce_agent_platform.infrastructure.erp.credential_store import compute_account_scope_id
 from ecommerce_agent_platform.infrastructure.erp.readonly_client import (
     ErpReadOnlyClient,
     ErpReadOnlyError,
@@ -47,8 +48,8 @@ class DataService:
         sqlite_store: SqliteDataStore | None = None,
         adapters: Mapping[tuple[str, str], DatasetAdapter] | None = None,
         mode_handlers: Mapping[str, DatasetAdapter] | None = None,
-        tenant_id: str = "default",
-        account_id: str = "default",
+        tenant_id: str | None = None,
+        account_id: str | None = None,
         cache_ttl_seconds: int = 300,
         erp_enabled: bool = True,
     ) -> None:
@@ -56,8 +57,26 @@ class DataService:
         self._sqlite_store = sqlite_store
         self._adapters: dict[tuple[str, str], DatasetAdapter] = {}
         self._mode_handlers: dict[str, DatasetAdapter] = {}
-        self._tenant_id = (tenant_id or getattr(erp_client, "tenant_id", "default") or "default").strip() or "default"
-        self._account_id = (account_id or getattr(erp_client, "account_id", "default") or "default").strip() or "default"
+        client_tenant = (getattr(erp_client, "tenant_id", None) or "").strip() if erp_client is not None else ""
+        explicit_tenant = (tenant_id or "").strip()
+        self._tenant_id = explicit_tenant or client_tenant or "default"
+
+        explicit_account = (account_id or "").strip()
+        client_account = (getattr(erp_client, "account_id", None) or "").strip() if erp_client is not None else ""
+        client_auth_cfg = getattr(erp_client, "_auth_config", None) if erp_client is not None else None
+        if explicit_account and explicit_account != "default":
+            self._account_id: str | None = explicit_account
+        elif client_account and client_account != "default":
+            self._account_id = client_account
+        elif client_auth_cfg is not None and getattr(erp_client, "base_url", None):
+            self._account_id = compute_account_scope_id(
+                self._tenant_id,
+                str(erp_client.base_url),
+                str(client_auth_cfg.app_id),
+            )
+        else:
+            # 无可确认账号身份时置 None，严禁落入共享 "default" 作用域读取其他账号或旧缓存
+            self._account_id = None
         self._cache_ttl_seconds = max(1, int(cache_ttl_seconds))
         self._erp_enabled = bool(erp_enabled)
 
@@ -73,8 +92,12 @@ class DataService:
         return self._tenant_id
 
     @property
-    def account_id(self) -> str:
+    def account_id(self) -> str | None:
         return self._account_id
+
+    @property
+    def has_confirmed_erp_scope(self) -> bool:
+        return bool(self._tenant_id and self._account_id and self._account_id != "default")
 
     @property
     def erp_enabled(self) -> bool:
@@ -84,7 +107,7 @@ class DataService:
         self._erp_enabled = bool(enabled)
 
     def sync_status_summary(self) -> list[dict[str, Any]]:
-        if self._sqlite_store is None:
+        if self._sqlite_store is None or not self.has_confirmed_erp_scope:
             return []
         return self._sqlite_store.list_snapshots_summary(
             tenant_id=self._tenant_id,
@@ -137,14 +160,24 @@ class DataService:
                     reason_code="cache_unavailable",
                     message="未配置 SQLite 缓存存储，无法读取缓存",
                 )
-            is_default_scope = self._tenant_id == "default" and self._account_id == "default"
-            cached = self._sqlite_store.get_snapshot(
-                tenant_id=self._tenant_id,
-                account_id=self._account_id,
-                dataset=norm_ds,
-                mode=valid_mode,
-                filters=norm_filters,
-            ) or (self._sqlite_store.get_cached(norm_ds, valid_mode, norm_filters) if is_default_scope else None)
+            if valid_mode == "erp":
+                if not self.has_confirmed_erp_scope:
+                    return self._error_and_audit(
+                        dataset=norm_ds,
+                        mode="erp",
+                        source="erp:sqlite_cache",
+                        reason_code="cache_miss",
+                        message="ERP 账号作用域未确认，禁止读取无归属或其他账号缓存",
+                    )
+                cached = self._sqlite_store.get_snapshot(
+                    tenant_id=self._tenant_id,
+                    account_id=self._account_id or "",
+                    dataset=norm_ds,
+                    mode="erp",
+                    filters=norm_filters,
+                )
+            else:
+                cached = self._sqlite_store.get_cached(norm_ds, valid_mode, norm_filters)
             if cached is None:
                 return self._error_and_audit(
                     dataset=norm_ds,
@@ -161,10 +194,11 @@ class DataService:
             and use_cache
             and not force_refresh
             and self._sqlite_store is not None
+            and self.has_confirmed_erp_scope
         ):
             snap = self._sqlite_store.get_snapshot(
                 tenant_id=self._tenant_id,
-                account_id=self._account_id,
+                account_id=self._account_id or "",
                 dataset=norm_ds,
                 mode="erp",
                 filters=norm_filters,
@@ -238,10 +272,10 @@ class DataService:
             envelope = validate_envelope(raw_envelope, expected_mode=mode)
         except ErpReadOnlyError as exc:
             detail_code = filter_error_detail_code(getattr(exc, "error_detail_code", None))
-            if self._sqlite_store is not None and mode == "erp":
+            if self._sqlite_store is not None and mode == "erp" and self.has_confirmed_erp_scope:
                 self._sqlite_store.mark_snapshot_stale(
                     tenant_id=self._tenant_id,
-                    account_id=self._account_id,
+                    account_id=self._account_id or "",
                     dataset=dataset,
                     mode=mode,
                     filters=filters,
@@ -257,10 +291,10 @@ class DataService:
                 message=str(exc),
             )
         except Exception as exc:
-            if self._sqlite_store is not None and mode == "erp":
+            if self._sqlite_store is not None and mode == "erp" and self.has_confirmed_erp_scope:
                 self._sqlite_store.mark_snapshot_stale(
                     tenant_id=self._tenant_id,
-                    account_id=self._account_id,
+                    account_id=self._account_id or "",
                     dataset=dataset,
                     mode=mode,
                     filters=filters,
@@ -276,35 +310,38 @@ class DataService:
             )
 
         if use_cache and self._sqlite_store is not None:
-            if envelope["status"] in ("ok", "pending_verification"):
-                if self._tenant_id == "default" and self._account_id == "default":
-                    self._sqlite_store.put_cached(dataset, filters, envelope)
-                snap_info = self._sqlite_store.upsert_snapshot(
-                    tenant_id=self._tenant_id,
-                    account_id=self._account_id,
-                    dataset=dataset,
-                    filters=filters,
-                    envelope=envelope,
-                    ttl_seconds=self._cache_ttl_seconds,
-                )
-                envelope = dict(envelope)
-                meta = dict(envelope.get("meta") or {})
-                meta["from_cache"] = False
-                meta["freshness"] = "live" if snap_info["sync_state"] == "ok" else snap_info["sync_state"]
-                meta["sync_state"] = snap_info["sync_state"]
-                meta["dedup_removed"] = snap_info["dedup_removed"]
-                meta["preserved_previous_complete"] = snap_info["preserved_previous_complete"]
-                envelope["meta"] = meta
-            elif envelope["status"] == "error" and mode == "erp":
-                self._sqlite_store.mark_snapshot_stale(
-                    tenant_id=self._tenant_id,
-                    account_id=self._account_id,
-                    dataset=dataset,
-                    mode=mode,
-                    filters=filters,
-                    error_code=str(envelope.get("reason_code") or "erp_error"),
-                    error_message=str(envelope.get("message") or "读取失败"),
-                )
+            if mode == "erp":
+                # ERP 模式严禁写入无租户/账号归属的旧 dataset_cache；未确认身份时跳过写缓存
+                if self.has_confirmed_erp_scope:
+                    if envelope["status"] in ("ok", "pending_verification"):
+                        snap_info = self._sqlite_store.upsert_snapshot(
+                            tenant_id=self._tenant_id,
+                            account_id=self._account_id or "",
+                            dataset=dataset,
+                            filters=filters,
+                            envelope=envelope,
+                            ttl_seconds=self._cache_ttl_seconds,
+                        )
+                        envelope = dict(envelope)
+                        meta = dict(envelope.get("meta") or {})
+                        meta["from_cache"] = False
+                        meta["freshness"] = "live" if snap_info["sync_state"] == "ok" else snap_info["sync_state"]
+                        meta["sync_state"] = snap_info["sync_state"]
+                        meta["dedup_removed"] = snap_info["dedup_removed"]
+                        meta["preserved_previous_complete"] = snap_info["preserved_previous_complete"]
+                        envelope["meta"] = meta
+                    elif envelope["status"] == "error":
+                        self._sqlite_store.mark_snapshot_stale(
+                            tenant_id=self._tenant_id,
+                            account_id=self._account_id or "",
+                            dataset=dataset,
+                            mode=mode,
+                            filters=filters,
+                            error_code=str(envelope.get("reason_code") or "erp_error"),
+                            error_message=str(envelope.get("message") or "读取失败"),
+                        )
+            elif envelope["status"] in ("ok", "pending_verification"):
+                self._sqlite_store.put_cached(dataset, filters, envelope)
         self._audit_read(dataset, mode, envelope, action="read")
         return envelope
 
@@ -396,8 +433,15 @@ def build_erp_data_service_from_env(
         app_secret=app_secret,
         ca_bundle=ca_bundle,
     )
-    erp_client = ErpReadOnlyClient(auth_config=auth_config)
-    return DataService(erp_client=erp_client, sqlite_store=sqlite_store)
+    tenant_id = (env.get("ERP_TENANT_ID") or "default").strip() or "default"
+    ttl_raw = (env.get("ERP_CACHE_TTL_SECONDS") or "").strip()
+    ttl = int(ttl_raw) if (ttl_raw.isdigit() and 1 <= int(ttl_raw) <= 86400) else 300
+    erp_client = ErpReadOnlyClient(auth_config=auth_config, tenant_id=tenant_id)
+    return DataService(
+        erp_client=erp_client,
+        sqlite_store=sqlite_store,
+        cache_ttl_seconds=ttl,
+    )
 
 
 def build_erp_data_service_from_profile(

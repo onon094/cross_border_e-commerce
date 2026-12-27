@@ -2,10 +2,12 @@
     [ValidateSet("configure", "status", "clear", "disable", "enable", "start")]
     [string]$Action = "start",
     [string]$HostAddr = "127.0.0.1",
-    [int]$Port = 8518,
+    [int]$Port = 8519,
     [string]$PythonExe = "D:\Anaconda\Anaconda3\envs\ecommerce_agent\python.exe",
     [string]$ProfilePath = "",
     [string]$SqlitePath = "",
+    [string]$DeepSeekKeyPath = "",
+    [switch]$SkipDeepSeekKey,
     [string]$DemoSku = ""
 )
 
@@ -17,8 +19,11 @@ $env:NO_PROXY = "localhost,127.0.0.1,::1"
 if ($ProfilePath) { $env:ERP_CREDENTIAL_PROFILE_PATH = $ProfilePath }
 if ($SqlitePath) {
     $env:ERP_DATA_SQLITE_PATH = $SqlitePath
-} elseif (-not $env:ERP_DATA_SQLITE_PATH) {
+} elseif (-not $env:ERP_DATA_SQLITE_PATH -and $env:LOCALAPPDATA) {
     $env:ERP_DATA_SQLITE_PATH = Join-Path $env:LOCALAPPDATA "ecommerce_agent_platform\erp_cache.sqlite3"
+}
+if (-not $DeepSeekKeyPath -and $env:LOCALAPPDATA) {
+    $DeepSeekKeyPath = Join-Path $env:LOCALAPPDATA "EcommerceAgent\deepseek.dpapi"
 }
 
 function ConvertFrom-SecureStringPlain([Security.SecureString]$Sec) {
@@ -27,6 +32,39 @@ function ConvertFrom-SecureStringPlain([Security.SecureString]$Sec) {
         return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
     } finally {
         [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    }
+}
+
+function Get-DeepSeekKeySource {
+    if (-not [string]::IsNullOrWhiteSpace($env:DEEPSEEK_API_KEY)) {
+        return "env"
+    }
+    if (-not $SkipDeepSeekKey -and $DeepSeekKeyPath -and (Test-Path -LiteralPath $DeepSeekKeyPath)) {
+        return "dpapi_file"
+    }
+    return "missing"
+}
+
+function Test-PortInUse([string]$BindHost, [int]$BindPort) {
+    $parsedIp = $null
+    if (-not [System.Net.IPAddress]::TryParse($BindHost, [ref]$parsedIp)) {
+        if ($BindHost -eq "localhost") {
+            $parsedIp = [System.Net.IPAddress]::Loopback
+        } else {
+            return $false
+        }
+    }
+    $listener = $null
+    try {
+        $listener = [System.Net.Sockets.TcpListener]::new($parsedIp, $BindPort)
+        $listener.Start()
+        return $false
+    } catch [System.Net.Sockets.SocketException] {
+        return $true
+    } finally {
+        if ($null -ne $listener) {
+            try { $listener.Stop() } catch { }
+        }
     }
 }
 
@@ -97,8 +135,17 @@ print(json.dumps(report, ensure_ascii=False, indent=2))
 }
 
 if ($Action -eq "status") {
-    & $PythonExe -X utf8 -c "import json; from ecommerce_agent_platform.infrastructure.erp.credential_store import load_erp_profile; p=load_erp_profile(); print(json.dumps(p.sanitized_summary() if p else {'configured':False}, ensure_ascii=False, indent=2))"
-    exit $LASTEXITCODE
+    $dsSource = Get-DeepSeekKeySource
+    $portBusy = Test-PortInUse $HostAddr $Port
+    $env:ECOM_LAUNCHER_DS_SOURCE = $dsSource
+    $env:ECOM_LAUNCHER_PORT = [string]$Port
+    $env:ECOM_LAUNCHER_PORT_BUSY = if ($portBusy) { "1" } else { "0" }
+    try {
+        & $PythonExe -X utf8 -c "import json, os; from ecommerce_agent_platform.infrastructure.erp.credential_store import load_erp_profile; p=load_erp_profile(); d=(p.sanitized_summary() if p else {'configured':False}); d['default_port']=int(os.environ['ECOM_LAUNCHER_PORT']); d['port_in_use']=(os.environ['ECOM_LAUNCHER_PORT_BUSY']=='1'); d['deepseek_key_source']=os.environ['ECOM_LAUNCHER_DS_SOURCE']; d['deepseek_key_available']=(os.environ['ECOM_LAUNCHER_DS_SOURCE']!='missing'); print(json.dumps(d, ensure_ascii=False, indent=2))"
+        exit $LASTEXITCODE
+    } finally {
+        Remove-Item Env:ECOM_LAUNCHER_DS_SOURCE, Env:ECOM_LAUNCHER_PORT, Env:ECOM_LAUNCHER_PORT_BUSY -ErrorAction SilentlyContinue
+    }
 }
 
 if ($Action -eq "clear") {
@@ -112,7 +159,38 @@ if ($Action -eq "disable" -or $Action -eq "enable") {
     exit $LASTEXITCODE
 }
 
-# start：自动加载 DPAPI 保存的 ERP 配置；保留当前终端已有的 DEEPSEEK_API_KEY
-Write-Host "启动教学 ERP 自动接入 Web 服务：http://$HostAddr`:$Port/（独立端口，不停止既有服务；DeepSeek 密钥保持独立配置）"
-Set-Location $RepoRoot
-& $PythonExe -X utf8 (Join-Path $RepoRoot "run_web_demo.py") --host $HostAddr --port $Port
+# start：检查端口冲突，自动复用本机 DPAPI 保存的 ERP 配置与既有 DeepSeek 加密密钥（无需重复输入，不停止既有服务）
+if (Test-PortInUse $HostAddr $Port) {
+    Write-Error "端口 $HostAddr`:$Port 已被占用（不会终止已有服务）。请使用 -Port 指定其他空闲端口（例如 8519、8520）。"
+    exit 1
+}
+
+$dsSource = Get-DeepSeekKeySource
+$dsLoadedFromFile = $false
+$secDs = $null
+$rc = 1
+try {
+    if ($dsSource -eq "dpapi_file") {
+        $secDs = Get-Content -LiteralPath $DeepSeekKeyPath -Raw | ConvertTo-SecureString
+        $env:DEEPSEEK_API_KEY = [System.Net.NetworkCredential]::new("", $secDs).Password
+        $dsLoadedFromFile = $true
+        if ([string]::IsNullOrWhiteSpace($env:DEEPSEEK_BASE_URL)) {
+            $env:DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+        }
+    }
+    $dsLabel = switch ($dsSource) {
+        "env" { "当前终端环境变量" }
+        "dpapi_file" { "已复用本机 DPAPI 加密配置（无需重复输入）" }
+        default { "未配置（仅启用 ERP 只读与后台能力）" }
+    }
+    Write-Host "启动教学 ERP 自动接入 Web 服务：http://$HostAddr`:$Port/（独立端口，不停止既有服务；DeepSeek 密钥来源：$dsLabel）"
+    Set-Location $RepoRoot
+    & $PythonExe -X utf8 (Join-Path $RepoRoot "run_web_demo.py") --host $HostAddr --port $Port
+    $rc = $LASTEXITCODE
+} finally {
+    if ($null -ne $secDs) { $secDs.Dispose() }
+    if ($dsLoadedFromFile) {
+        Remove-Item Env:DEEPSEEK_API_KEY -ErrorAction SilentlyContinue
+    }
+}
+exit $rc

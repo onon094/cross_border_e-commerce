@@ -630,3 +630,210 @@ def test_windows_dpapi_restart_config_reuse_across_subprocesses(tmp_path):
     assert st["tenant_id"] == "tenant-restart"
     assert st["account_id"] == prof.account_scope_id
     assert st["storage_backend"] == "windows_dpapi"
+
+
+def test_env_direct_scope_isolation_and_unconfirmed_legacy_cache_guard(tmp_path, monkeypatch):
+    """04-B-3-1：统一 DPAPI/env/直连客户端作用域隔离；禁读旧无归属 ERP 缓存；覆盖重启/不同地址/不同租户/停用/清除/强刷。"""
+    import socket
+    from unittest.mock import patch
+
+    from ecommerce_agent_platform.infrastructure.database.contracts import make_envelope
+    from ecommerce_agent_platform.infrastructure.erp.credential_store import compute_account_scope_id
+
+    db_path = tmp_path / "env_scope.sqlite3"
+    # 预先写入旧无归属 ERP 缓存（dataset_cache 与 sync_snapshots default/default）
+    seed_store = SqliteDataStore(db_path)
+    legacy_env = make_envelope(
+        status="ok",
+        mode="erp",
+        source="erp:/api/v1/inventory",
+        data=[{"sku": "LEGACY-LEAK", "sku_key": "LEGACY-LEAK", "store_id": "1", "warehouse_id": "2", "quantity": 99}],
+    )
+    seed_store.put_cached("inventory", {"limit": 5}, legacy_env)
+    seed_store.upsert_snapshot(
+        tenant_id="default",
+        account_id="default",
+        dataset="inventory",
+        filters={"limit": 5},
+        envelope=legacy_env,
+        ttl_seconds=300,
+    )
+    seed_store.close()
+
+    monkeypatch.setenv("ERP_DATA_SQLITE_PATH", str(db_path))
+    monkeypatch.setenv("ERP_BASE_URL", "https://erp-one.example.invalid/lingxing-erp")
+    monkeypatch.setenv("ERP_APP_SECRET", "synth-secret-only")
+    monkeypatch.setenv("ERP_TENANT_ID", "t-main")
+    monkeypatch.delenv("ERP_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("ERP_CREDENTIAL_PROFILE_PATH", raising=False)
+
+    try:
+        with patch.object(bootstrap, "load_erp_profile", return_value=None):
+            # 1. A 首次拉取 -> A 重启命中自己有效缓存 -> B 不串读 A 缓存（均走 DataService 与 DataGateway）
+            for label, app_id, expected_calls in [("A", "test-A", ["A"]), ("A", "test-A", []), ("B", "test-B", ["B"])]:
+                monkeypatch.setenv("ERP_APP_ID", app_id)
+                svc = bootstrap.bootstrap_runtime(force=True)
+                expected_scope = compute_account_scope_id("t-main", "https://erp-one.example.invalid/lingxing-erp", app_id)
+                assert svc.account_id == expected_scope
+                assert bootstrap.erp_bootstrap_status()["account_id"] == expected_scope
+                calls: list[str] = []
+
+                def fake_read(ds, flt, _label=label, _calls=calls):
+                    _calls.append(_label)
+                    return make_envelope(
+                        status="ok",
+                        mode="erp",
+                        source="erp:/api/v1/inventory",
+                        data=[{"sku": f"item-{_label}", "sku_key": f"item-{_label}", "store_id": "1", "warehouse_id": "2", "quantity": 10}],
+                    )
+
+                with patch.object(bootstrap._ERP_CLIENT, "read_dataset", side_effect=fake_read):
+                    res = svc.read("inventory", {"limit": 5, "offset": 0}, mode="erp", use_cache=True)
+                    gw_res = get_gateway().read("inventory", {"limit": 5, "offset": 0}, mode="erp")
+                assert calls == expected_calls
+                assert res["data"][0]["sku_key"] == f"item-{label}"
+                assert gw_res["data"][0]["sku_key"] == f"item-{label}"
+                bootstrap._SQLITE.close()
+
+            # 2. 同 app_id 不同服务地址 -> 不同作用域，不串读
+            monkeypatch.setenv("ERP_APP_ID", "test-A")
+            monkeypatch.setenv("ERP_BASE_URL", "https://erp-two.example.invalid/lingxing-erp")
+            svc_url2 = bootstrap.bootstrap_runtime(force=True)
+            assert svc_url2.account_id != compute_account_scope_id("t-main", "https://erp-one.example.invalid/lingxing-erp", "test-A")
+            assert svc_url2.read("inventory", {"limit": 5, "offset": 0}, mode="erp", cache_only=True)["reason_code"] == "cache_miss"
+            bootstrap._SQLITE.close()
+
+            # 3. 同 app_id 同服务地址不同租户 -> 不同作用域，不串读
+            monkeypatch.setenv("ERP_BASE_URL", "https://erp-one.example.invalid/lingxing-erp")
+            monkeypatch.setenv("ERP_TENANT_ID", "t-other")
+            svc_t2 = bootstrap.bootstrap_runtime(force=True)
+            assert svc_t2.account_id != compute_account_scope_id("t-main", "https://erp-one.example.invalid/lingxing-erp", "test-A")
+            assert svc_t2.read("inventory", {"limit": 5, "offset": 0}, mode="erp", cache_only=True)["reason_code"] == "cache_miss"
+            bootstrap._SQLITE.close()
+
+            # 4. 强制刷新遇失败标记 stale 且不覆盖原有效数据；停用不发请求不回退 mock
+            monkeypatch.setenv("ERP_TENANT_ID", "t-main")
+            svc_a = bootstrap.bootstrap_runtime(force=True)
+            with patch.object(bootstrap._ERP_CLIENT, "read_dataset", return_value=make_envelope(status="error", mode="erp", source="erp:/api/v1/inventory", data=[], reason_code="erp_network_error", message="down")):
+                fr = svc_a.read("inventory", {"limit": 5, "offset": 0}, mode="erp", use_cache=True, force_refresh=True)
+            assert fr["status"] == "error"
+            snap_a = bootstrap._SQLITE.get_snapshot(tenant_id="t-main", account_id=svc_a.account_id or "", dataset="inventory", mode="erp", filters={"limit": 5, "offset": 0})
+            assert snap_a is not None and snap_a["meta"]["sync_state"] == "stale" and snap_a["data"][0]["sku_key"] == "item-A"
+
+            svc_a.set_erp_enabled(False)
+            dis = svc_a.read("inventory", {"limit": 5, "offset": 0}, mode="erp", use_cache=True)
+            assert dis["status"] == "error" and dis["reason_code"] == "erp_disabled" and dis["meta"]["is_mock"] is False
+            bootstrap._SQLITE.close()
+
+            # 5. 凭据缺失 / 清除后不可读取任何旧缓存或他号缓存
+            monkeypatch.delenv("ERP_APP_ID", raising=False)
+            monkeypatch.delenv("ERP_APP_SECRET", raising=False)
+            svc_miss = bootstrap.bootstrap_runtime(force=True)
+            assert svc_miss.account_id is None and svc_miss.sync_status_summary() == []
+            assert svc_miss.read("inventory", {"limit": 5}, mode="erp", cache_only=True)["reason_code"] == "cache_miss"
+            assert svc_miss.read("inventory", {"limit": 5}, mode="erp")["reason_code"] == "erp_client_unconfigured"
+            bootstrap._SQLITE.close()
+
+        # 6. 直连客户端（auth_config 自动派生；仅 access_token 视为未确认身份不读不写共享 ERP 缓存）
+        st = SqliteDataStore(db_path)
+        try:
+            c_dir_a = ErpReadOnlyClient(auth_config=ErpAuthConfig(base_url="https://erp-dir.example.invalid/lingxing-erp", app_id="dir-A", app_secret="sec"))
+            c_dir_b = ErpReadOnlyClient(auth_config=ErpAuthConfig(base_url="https://erp-dir.example.invalid/lingxing-erp", app_id="dir-B", app_secret="sec"))
+            assert c_dir_a.account_id != c_dir_b.account_id
+            ds_dir_a = DataService(erp_client=c_dir_a, sqlite_store=st)
+            ds_dir_b = DataService(erp_client=c_dir_b, sqlite_store=st)
+            assert ds_dir_a.account_id == c_dir_a.account_id
+            assert ds_dir_b.account_id == c_dir_b.account_id
+            with patch.object(c_dir_a, "read_dataset", return_value=make_envelope(status="ok", mode="erp", source="erp:/api/v1/inventory", data=[{"sku_key": "DIR-A"}])):
+                assert ds_dir_a.read("inventory", {"limit": 5}, mode="erp", use_cache=True)["data"][0]["sku_key"] == "DIR-A"
+            assert ds_dir_b.read("inventory", {"limit": 5}, mode="erp", cache_only=True)["reason_code"] == "cache_miss"
+
+            c_tok = ErpReadOnlyClient(base_url="https://erp-dir.example.invalid/lingxing-erp", access_token="synth-tok-only")
+            assert c_tok.account_id is None and c_tok.has_confirmed_account_scope is False
+            ds_tok = DataService(erp_client=c_tok, sqlite_store=st)
+            assert ds_tok.has_confirmed_erp_scope is False
+            assert ds_tok.sync_status_summary() == []
+            assert ds_tok.read("inventory", {"limit": 5}, mode="erp", cache_only=True)["reason_code"] == "cache_miss"
+            with patch.object(c_tok, "read_dataset", return_value=make_envelope(status="ok", mode="erp", source="erp:/api/v1/inventory", data=[{"sku_key": "TOK-LIVE"}])):
+                tok_res = ds_tok.read("inventory", {"limit": 5}, mode="erp", use_cache=True)
+            assert tok_res["data"][0]["sku_key"] == "TOK-LIVE"
+            # 未确认身份不得再次命中缓存或写入默认归属快照
+            assert ds_tok.read("inventory", {"limit": 5}, mode="erp", cache_only=True)["reason_code"] == "cache_miss"
+        finally:
+            st.close()
+
+        # 7. 清除凭据后禁止继续读原账号快照
+        prof_file = tmp_path / "clear_me.dpapi"
+        monkeypatch.setenv("ERP_CREDENTIAL_PROFILE_PATH", str(prof_file))
+        monkeypatch.delenv("ERP_APP_ID", raising=False)
+        monkeypatch.delenv("ERP_APP_SECRET", raising=False)
+        prof_c = ErpProfile(base_url="https://erp-clear.example.invalid/lingxing-erp", app_id="clear-id", app_secret="clear-sec", tenant_id="t-clr")
+        save_erp_profile(prof_c, path=prof_file)
+        svc_clr = bootstrap.bootstrap_runtime(force=True)
+        with patch.object(bootstrap._ERP_CLIENT, "read_dataset", return_value=make_envelope(status="ok", mode="erp", source="erp:/api/v1/inventory", data=[{"sku_key": "CLR-ITEM"}])):
+            assert svc_clr.read("inventory", {"limit": 5}, mode="erp", use_cache=True)["status"] == "ok"
+        bootstrap._SQLITE.close()
+        cleared = bootstrap.clear_erp_credentials()
+        assert cleared["configured"] is False and cleared["account_id"] is None and cleared["credentials_cleared"] is True
+        assert bootstrap.current_data_service().read("inventory", {"limit": 5}, mode="erp", cache_only=True)["reason_code"] == "cache_miss"
+        bootstrap._SQLITE.close()
+
+        # 8. Windows PowerShell 5.1 启动器 UTF-8 BOM 解析、默认端口 8519、端口冲突拦截与既有 DeepSeek 加密文件检测（全合成路径）
+        if sys.platform == "win32":
+            launcher = Path(__file__).resolve().parents[2] / "scripts" / "erp_auto_launcher.ps1"
+            assert launcher.read_bytes().startswith(b"\xef\xbb\xbf")
+            nonexist_prof = tmp_path / "no_erp.dpapi"
+            synth_ds = tmp_path / "synth_deepseek.dpapi"
+            fake_ds_key = "sk-synth-only-04b31-do-not-print"
+            enc_proc = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                    f"$s = ConvertTo-SecureString '{fake_ds_key}' -AsPlainText -Force; "
+                    f"$s | ConvertFrom-SecureString | Set-Content -LiteralPath '{synth_ds}' -Encoding ascii -NoNewline",
+                ],
+                capture_output=True, text=True, check=True, timeout=15,
+            )
+            assert enc_proc.returncode == 0
+            st_proc = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                    "-File", str(launcher), "-Action", "status",
+                    "-ProfilePath", str(nonexist_prof), "-DeepSeekKeyPath", str(synth_ds),
+                ],
+                capture_output=True, text=True, encoding="utf-8", check=True, timeout=20,
+            )
+            assert fake_ds_key not in (st_proc.stdout + st_proc.stderr)
+            st_json = json.loads(st_proc.stdout.strip())
+            assert st_json["configured"] is False
+            assert st_json["default_port"] == 8519
+            assert st_json["deepseek_key_source"] == "dpapi_file"
+            assert st_json["deepseek_key_available"] is True
+
+            # 占用一个临时空闲端口验证冲突提示，绝不终止现有服务
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.bind(("127.0.0.1", 0))
+            sock.listen(1)
+            busy_port = sock.getsockname()[1]
+            try:
+                cf_proc = subprocess.run(
+                    [
+                        "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", str(launcher), "-Action", "start", "-Port", str(busy_port),
+                        "-ProfilePath", str(nonexist_prof), "-DeepSeekKeyPath", str(synth_ds),
+                    ],
+                    capture_output=True, text=True, encoding="utf-8", timeout=20,
+                )
+                assert cf_proc.returncode != 0
+                assert "已被占用" in (cf_proc.stdout + cf_proc.stderr)
+                assert fake_ds_key not in (cf_proc.stdout + cf_proc.stderr)
+            finally:
+                sock.close()
+    finally:
+        if bootstrap._SQLITE is not None:
+            try:
+                bootstrap._SQLITE.close()
+            except Exception:
+                pass
+        bootstrap.reset_bootstrap()
+        reset_registry()
+        reset_gateway()
