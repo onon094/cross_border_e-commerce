@@ -86,3 +86,15 @@ D:\Anaconda\Anaconda3\envs\ecommerce_agent\python.exe -X utf8 -m pytest -q tests
 - 新增测试 tests/unit/test_04b8_MUSE_q6_q8_real_sample.py（6 项，结构与关键值提取自真实样例最小 fixture，样例原文件不提交）；既有历史金额断言按千分位格式化等价更新 1 处，未放宽。全部 04b8 测试 26 passed，node --check 通过。
 - 截图：q6/q7 真实样例回放 replay/fix2-desktop.png（1280）、replay/fix2-narrow.png（390），已核看首屏直接回答、总额与 ROAS/ACOS 正确、无横向溢出；回放页含真实样例数据不提交仓库。
 - 未跑项：组合全量、本机 8526、真实 ERP 联调云端无法运行，待 Codex 复跑；集成仍 cherry-pick 改动文件勿整分支 merge。
+
+## 整合前优化（2026-12-27，Codex 三次复验通过后）
+
+- 背景：前端 b17911c、后端 92eb13d 三次复验通过（独立前端相关测试 56 项通过），可进入整合；共同祖先 fddc340，**整合只取 chat.js、chat.css 和四份 Muse 测试**（test_04b8_MUSE_chat_ui.py、test_04b8_MUSE_redesign.py、test_04b8_MUSE_real_structure.py、test_04b8_MUSE_q6_q8_real_sample.py；本轮新增第五份 test_04b8_MUSE_preintegration_polish.py 一并取），勿整分支 merge。
+- 优化 1 首句与指标卡去重：首句保留金额直答（含待核验/否定/币种），指标卡过滤首句已含的同金额/数值；q6 主视图 101,081.93 只出现一次，指标卡只留广告销售额。既有 q6 断言等价更新 1 处（总额在首句且只出现一次），未放宽。
+- 优化 2 分页与下一步合并：分页范围与下一步合并为一条提示，nextStep 不再单独重复；目录缺项不再在缺项行重复。q2/q6/q7 主视图「下一步」只出现一次。
+- 优化 3 来源店铺与币种：来源行显示店铺（q6 MIMI Apparel US；聚合口径显示全店铺汇总）与实际币种集合（q8 显示币种：CNY/USD，不再只写 USD）；来源友好名补连字符路径映射（ad-traffic/ad-report/sales-report）。
+- 优化 4 接口路径：仓库/库存查询主视图与诊断来源行均不出现接口路径（友好名称替代，q10 首句中的 erp:/api/v1/inventory 已换为 ERP 库存数据）；原始路径仅保留在折叠诊断的脱敏 JSON 证据中。
+- 优化 5 明细分页标注：广告卡分页文案改为「广告明细已读 500 / 790 条（共 5 页），明细分页未读完，上方汇总金额不受明细分页影响；下一步：…」，与汇总完整性分开表述，不再误读为汇总未读完或非完整目录；库存目录仍为已读取范围（非完整目录）1000/1382。
+- 验证：真实完整 result_cards 样例 q1-q10 先复现（首句/指标同金额重复、下一步重复、来源缺店铺与币种集合、500/790 未标注、q10 首句露路径），新增 test_04b8_MUSE_preintegration_polish.py 5 项先 4 failed/1 passed，修复后全部 04b8 测试 31 passed，node --check 通过；q1-q10 主视图无接口路径、下一步至多一次。
+- 截图：q6/q7/q8 真实样例回放 replay/fix3-desktop.png（1280）、replay/fix3-narrow.png（390），人工核看金额不重复、来源含店铺与币种集合、广告明细标注清楚、无横向溢出（未提交仓库）。
+- 未跑项：组合全量、本机 8526、真实 ERP 联调云端未跑，待 Codex 整合复跑；未合并、未切换 8519。

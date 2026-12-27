@@ -149,18 +149,24 @@
     const partial = !emptyWindow && !singleComplete && (reason === "catalog_incomplete" || reason === "partial_pagination" || (range && range.complete === false) || meta.completeness === "partial");
     if (!partial) return null;
     if (returned === undefined && total === undefined) return null;
-    const parts = [];
-    if (returned !== undefined && returned !== null && total !== undefined && total !== null) {
-      parts.push(`已读取 ${returned} / ${total} 条`);
-    } else if (returned !== undefined && returned !== null) {
-      parts.push(`已读取 ${returned} 条`);
+    const countText = (returned !== undefined && returned !== null && total !== undefined && total !== null)
+      ? `${returned} / ${total} 条` : `${returned} 条`;
+    const pagesText = (pages !== undefined && pages !== null) ? `（共 ${pages} 页）` : "";
+    const isAdDetail = card.title === "agent_advertising_operations" ||
+      Boolean(result.ad_report_summary) || /ad[-_]traffic/.test(String(meta.source || ""));
+    if (isAdDetail && reason !== "catalog_incomplete") {
+      // 明细分页与汇总完整性分开：500/790 是广告明细已读范围，不是汇总未读完。
+      const summaryComplete = result.ad_report_summary &&
+        result.ad_report_summary.completeness === "complete";
+      return `广告明细已读 ${countText}${pagesText}，明细分页未读完` +
+        (summaryComplete ? "，上方汇总金额不受明细分页影响" : "，汇总完整性见上方说明") +
+        "；下一步：如需逐条核对明细，请缩小日期范围或限定店铺后重试。";
     }
-    if (pages !== undefined && pages !== null) parts.push(`共 ${pages} 页`);
-    parts.push("分页未读完，请限定店仓或收窄范围（店铺/类目/日期）后重试");
+    const parts = [`已读取 ${countText}${pagesText}`];
     if (reason === "catalog_incomplete" || card.catalog_empty === false || fields.catalog_empty === false) {
       parts.push("并非没有商品，已停止补货建议");
     }
-    return `已读取范围（非完整目录）：${parts.join(" · ")}`;
+    return `已读取范围（非完整目录）：${parts.join(" · ")}；下一步：限定店仓或收窄范围（店铺/类目/日期）后重试。`;
   }
 
   function statusLabel(status) {
@@ -513,7 +519,8 @@
     if (!text) return null;
     if (SOURCE_LABELS[text]) return SOURCE_LABELS[text];
     if (/inventory/.test(text)) return "ERP 库存数据";
-    if (/ad_traffic|ad_report/.test(text)) return "ERP 广告数据";
+    if (/ad[-_]traffic|ad[-_]report/.test(text)) return "ERP 广告数据";
+    if (/sales[-_]report/.test(text)) return "ERP 销售数据";
     if (/profit|sales/.test(text)) return "ERP 利润数据";
     if (/^erp:/.test(text) || text.includes("/api/")) return "教学 ERP 数据";
     return text;
@@ -561,6 +568,11 @@
     if (TOOL_NAMES.includes(conclusion.trim())) {
       conclusion = firstReplySentence(reply) || resultMessage || "已收到查询结果，关键数字见下方。";
     }
+    // 仓库查询等主视图不露接口路径：来源路径换友好名称（原始证据保留折叠诊断 JSON）。
+    conclusion = conclusion
+      .replace(/来源\s*erp:\/api\/v1\/inventory/g, "来源：ERP 库存数据")
+      .replace(/erp:\/api\/v1\/[a-z-]+/g, (m) => friendlySource(m) || "教学 ERP 数据")
+      .replace(/\/api\/v1\/[a-z-]+/g, "教学 ERP 接口");
     if (conclusion.length > 160) conclusion = `${conclusion.slice(0, 160)}…`;
     const metrics = [];
     const seenMetric = new Set();
@@ -617,25 +629,65 @@
         });
       });
     });
+    // 整合前优化：首句已直答的金额/数值不在指标卡重复展示。
+    for (let i = metrics.length - 1; i >= 0; i -= 1) {
+      const bare = String(metrics[i].value).replace(/（待核验）$/, "").trim();
+      const numeric = (bare.match(/[0-9][0-9,]*\.[0-9]{2}/g) || []);
+      if (bare && conclusion.includes(bare)) metrics.splice(i, 1);
+      else if (numeric.length && numeric.every((n) => conclusion.includes(n))) metrics.splice(i, 1);
+    }
     const missingRaw = [];
     collectMissingFields(p).concat(cards.flatMap((c) => collectMissingFields(c)))
       .forEach((m) => { if (!missingRaw.includes(m)) missingRaw.push(m); });
-    const missingLabels = [...new Set(missingRaw.map(missingFieldLabel))];
+    const rangeLineEarly = cards.map((c) => formatFetchedRange(c)).find(Boolean) || null;
+    const missingLabels = [...new Set(missingRaw
+      .filter((m) => !(rangeLineEarly && m === "catalog_incomplete"))
+      .map(missingFieldLabel))];
     const missingNote = missingLabels.length
       ? `还缺：${missingLabels.join("、")}，补齐后才能确认。` : null;
-    const rangeLine = cards.map((c) => formatFetchedRange(c)).find(Boolean) || null;
+    const rangeLine = rangeLineEarly;
     let nextStep = null;
-    if (missingRaw.includes("store_id")) nextStep = "下一步：先绑定店铺，再判断是否补货。";
-    else if (rangeLine) nextStep = "下一步：限定店仓或缩小范围后重试。";
+    // 分页范围与下一步已合并进 rangeLine 一条提示，不再单独重复。
+    if (rangeLine) nextStep = null;
+    else if (missingRaw.includes("store_id")) nextStep = "下一步：先绑定店铺，再判断是否补货。";
     else if (missingRaw.some((m) => /settlement|ad_allocation|ad_fee/.test(m))) {
       nextStep = "下一步：补齐结算与广告分摊依据后，再看利润对比。";
     } else if (headline.emptyWindow) nextStep = "下一步：确认查询日期范围后重试近期数据。";
     const meta = (card.meta && typeof card.meta === "object") ? card.meta : {};
     const updated = scalarText(card.updated_at || meta.updated_at || p.updated_at);
+    // 来源注明店铺与实际币种集合（混币按集合显示，不只写请求币种）。
+    const storeNames = [];
+    const currencies = [];
+    const addStore = (v) => { const t = scalarText(v); if (t && !storeNames.includes(t)) storeNames.push(t); };
+    const addCurrency = (v) => {
+      (Array.isArray(v) ? v : [v]).forEach((x) => {
+        const t = scalarText(x);
+        if (t && /^[A-Z]{3}$/.test(t) && !currencies.includes(t)) currencies.push(t);
+      });
+    };
+    cards.forEach((c) => {
+      const r = cardResult(c);
+      const periodObj = (r.period && typeof r.period === "object") ? r.period : {};
+      addStore(periodObj.store_name); addStore(r.store_name);
+      if (r.scope === "aggregate_overview" || (c.meta && c.meta.scope === "aggregate_overview")) addStore("全店铺汇总");
+      addCurrency(periodObj.currency);
+      ["sales_report_summary", "ad_report_summary"].forEach((k) => {
+        if (r[k] && typeof r[k] === "object") addCurrency(r[k].currencies);
+      });
+      const detail = r.comparison_detail || {};
+      addCurrency(detail.sales_currencies); addCurrency(detail.ad_currencies);
+    });
+    ((p.tool_calls || p.tools) || []).forEach((t) => {
+      const a = (t && t.arguments) || {};
+      if (a.store_id && !/^[0-9]+$/.test(String(a.store_id))) addStore(a.store_id);
+    });
+    if (!currencies.length && headline.currency !== "币种未确认") addCurrency(headline.currency);
+    currencies.sort();
     const sourceParts = [
       friendlySource(meta.source || headline.source) ? `来源：${friendlySource(meta.source || headline.source)}` : null,
+      storeNames.length ? `店铺：${storeNames.join("、")}` : null,
       cards.length ? `查询期间：${headline.period}` : null,
-      headline.currency !== "币种未确认" ? `币种：${headline.currency}` : null,
+      currencies.length ? `币种：${currencies.join("/")}` : null,
       updated ? `更新时间：${updated}` : null,
     ].filter(Boolean);
     const history = cards.flatMap((c) => historyFromCard(c, cardHeadline(c, p).emptyWindow));
@@ -1137,7 +1189,7 @@
       const missingRaw = collectMissingFields(payload)
         .concat(cardList.flatMap((c) => collectMissingFields(c)));
       const rows = [
-        ["来源", srcList.length ? srcList.map((x) => (x && (x.source || x.name || x.label)) || "").filter(Boolean).join("；") : "来源未提供"],
+        ["来源", srcList.length ? [...new Set(srcList.map((x) => friendlySource(x && (x.source || x.name || x.label)) || "").filter(Boolean))].join("；") : "来源未提供"],
         ["数据源更新时间", srcUpdated ? String(srcUpdated.updated_at) : "数据源更新时间未提供"],
         ["工具调用时间", toolUpdated ? String(toolUpdated.updated_at) : "工具调用时间未提供"],
         ["对话响应时间", payload.updated_at ? String(payload.updated_at) : "对话响应时间未提供"],

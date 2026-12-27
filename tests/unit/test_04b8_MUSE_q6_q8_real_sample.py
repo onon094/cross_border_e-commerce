@@ -117,7 +117,10 @@ console.log(JSON.stringify(out));
 def test_q6_ad_total_from_summary_not_group():
     out = run_node()["q6"]
     values = [m["value"] for m in out["metrics"]]
-    assert "USD 101,081.93（待核验）" in values
+    # 整合前优化等价更新：首句已含汇总金额（待核验），指标卡不再重复同金额，
+    # 总额仍只认汇总 101,081.93 且全主视图只出现一次。
+    assert "USD 101,081.93（待核验）" in out["conclusion"]
+    assert not any("101,081.93" in v for v in values)
     assert not any("36,516" in v or "36516" in v for v in values)
     assert "101,081.93" in out["conclusion"] and "待核验" in out["conclusion"]
     assert "ROAS 4.17" in out["conclusion"] and "ACOS 24.00%" in out["conclusion"]
