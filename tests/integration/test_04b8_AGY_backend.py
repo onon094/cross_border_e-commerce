@@ -806,3 +806,88 @@ def test_orchestrator_negated_all_stores_and_truncated_prefix_blocked() -> None:
         dispatcher=spy7, external_modes=True,
     ).handle_turn("查询全店铺广告费用", mode="erp")
     assert len(spy7.calls) == 1 and r7.error_code is None
+
+
+def test_orchestrator_case_insensitive_directive_strip_and_multi_store_ambiguity() -> None:
+    from ecommerce_agent_platform.context.agent_orchestrator.orchestrator import (
+        AgentOrchestrator,
+        _extract_explicit_stores,
+    )
+
+    assert _extract_explicit_stores("只查 mimi apparel us 的广告费，不要全店铺") == ("mimi apparel us",)
+    assert _extract_explicit_stores("只查店铺 MIMI Apparel US 的广告费，不要全店铺") == ("MIMI Apparel US",)
+    assert _extract_explicit_stores("对比 MIMI Apparel US 和 MIMI Apparel Online 的广告费") == ("MIMI Apparel US", "MIMI Apparel Online")
+    assert _extract_explicit_stores("查询店铺：上海旗舰店的广告费") == ("上海旗舰店",)
+
+    class _Model:
+        def __init__(self, calls: list[dict[str, Any]]) -> None:
+            self._calls = calls
+            self.step = 0
+
+        def complete(self, messages, tools=None, tool_choice="auto"):
+            self.step += 1
+            if self.step == 1:
+                return {"role": "assistant", "content": None, "tool_calls": self._calls}
+            return {"role": "assistant", "content": "ok"}
+
+    class _Spy:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        def dispatch(self, name, args, **kwargs):
+            from ecommerce_agent_platform.context.agent_orchestrator.tools import ToolOutcome
+            self.calls.append((name, dict(args)))
+            return ToolOutcome("pending_verification", {"status": "pending_verification"}, (), "not_requested")
+
+    # 1. 小写店名 + 错误店铺 / 漏传 -> 均阻断（0 次）
+    for bad_args in ('{"operation":"diagnose","store_id":"Other Shop"}', '{"operation":"diagnose"}'):
+        spy = _Spy()
+        resp = AgentOrchestrator(
+            client=_Model([{"id": "c1", "type": "function", "function": {"name": "agent_advertising_operations", "arguments": bad_args}}]),
+            dispatcher=spy, external_modes=True,
+        ).handle_turn("只查 mimi apparel us 的广告费，不要全店铺", mode="erp")
+        assert len(spy.calls) == 0
+        assert resp.status == "clarification_needed"
+        assert resp.error_code == "explicit_store_filter_omitted"
+
+    # 2. 中文指令“只查店铺”不得作为店名放行
+    spy_dir = _Spy()
+    resp_dir = AgentOrchestrator(
+        client=_Model([{"id": "c1", "type": "function", "function": {"name": "agent_advertising_operations", "arguments": '{"operation":"diagnose","store_id":"只查店铺"}'}}]),
+        dispatcher=spy_dir, external_modes=True,
+    ).handle_turn("只查店铺 MIMI Apparel US 的广告费，不要全店铺", mode="erp")
+    assert len(spy_dir.calls) == 0
+    assert resp_dir.error_code == "explicit_store_filter_omitted"
+
+    # 3. 否定全店但无法确定具体店名 -> 先追问，不得无条件查询
+    spy_unk = _Spy()
+    resp_unk = AgentOrchestrator(
+        client=_Model([{"id": "c1", "type": "function", "function": {"name": "agent_advertising_operations", "arguments": '{"operation":"diagnose"}'}}]),
+        dispatcher=spy_unk, external_modes=True,
+    ).handle_turn("帮我查一下某未知店的数据，不要全店铺", mode="erp")
+    assert len(spy_unk.calls) == 0
+    assert resp_unk.status == "clarification_needed"
+    assert resp_unk.error_code == "explicit_store_filter_omitted"
+
+    # 4. 多店歧义：只查其中一家 -> 阻断追问，不得误作完整回答
+    spy_m1 = _Spy()
+    resp_m1 = AgentOrchestrator(
+        client=_Model([{"id": "c1", "type": "function", "function": {"name": "agent_advertising_operations", "arguments": '{"operation":"diagnose","store_id":"MIMI Apparel US"}'}}]),
+        dispatcher=spy_m1, external_modes=True,
+    ).handle_turn("对比 MIMI Apparel US 和 MIMI Apparel Online 的广告费", mode="erp")
+    assert len(spy_m1.calls) == 0
+    assert resp_m1.status == "clarification_needed"
+    assert resp_m1.error_code == "multi_store_scope_ambiguous"
+    assert "MIMI Apparel Online" in resp_m1.tool_calls[0].result["message"]
+
+    # 5. 多店歧义：分别完整覆盖两家 -> 放行
+    spy_m2 = _Spy()
+    resp_m2 = AgentOrchestrator(
+        client=_Model([
+            {"id": "c1", "type": "function", "function": {"name": "agent_advertising_operations", "arguments": '{"operation":"diagnose","store_id":"MIMI Apparel US"}'}},
+            {"id": "c2", "type": "function", "function": {"name": "agent_advertising_operations", "arguments": '{"operation":"diagnose","store_id":"MIMI Apparel Online"}'}},
+        ]),
+        dispatcher=spy_m2, external_modes=True,
+    ).handle_turn("对比 MIMI Apparel US 和 MIMI Apparel Online 的广告费", mode="erp")
+    assert resp_m2.error_code is None
+    assert len(spy_m2.calls) == 2

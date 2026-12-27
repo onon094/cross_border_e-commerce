@@ -135,10 +135,17 @@ _GENERIC_STORE_TOKENS = frozenset({
     "对应店铺", "未指定店铺", "哪个店铺", "当前店铺", "没有店铺", "缺少店铺",
     "分店铺", "各店铺", "按店铺", "各个店铺", "某店铺", "某个店铺", "不同店铺",
     "原店铺", "默认店铺", "单个店铺", "单店铺", "限定店铺", "绑定店铺", "匹配店铺",
+    "只查店铺", "仅查店铺", "只看店铺", "仅看店铺", "单查店铺", "查询店铺",
     "店铺", "all", "amazon us", "google trends", "deepseek api",
 })
+_EN_STORE_STOPWORDS = frozenset({
+    "for", "to", "in", "on", "at", "by", "of", "and", "or", "the", "this", "that",
+    "from", "with", "all", "no", "not", "is", "are", "was", "were", "only",
+    "amazon", "google", "deepseek",
+})
 _EN_STORE_RE = re.compile(
-    r"(?<![A-Za-z0-9_])([A-Z][A-Za-z0-9\-]{1,}(?:\s+[A-Z][A-Za-z0-9\-]*){0,3}\s+(?:US|UK|DE|FR|JP|CA|AU|EU|Online|Store|Shop))(?![A-Za-z0-9_])"
+    r"(?<![A-Za-z0-9_])([A-Za-z][A-Za-z0-9\-]{1,}(?:\s+[A-Za-z][A-Za-z0-9\-]*){0,3}\s+(?:US|UK|DE|FR|JP|CA|AU|EU|Online|Store|Shop))(?![A-Za-z0-9_])",
+    re.IGNORECASE,
 )
 _CN_STORE_RE = re.compile(
     r"([A-Za-z0-9\u4e00-\u9fff\-]{2,32}(?:店铺|验收店|直营店|旗舰店|专卖店|大中华区一店|美国站)(?:-[A-Za-z0-9\-]{1,24})?)"
@@ -154,7 +161,14 @@ _NEGATED_ALL_STORES_RE = re.compile(
     r"(?:不要|别|不是|非|禁止|请勿|勿|切勿|不能|不用|不包含|不含|排除|不查|勿查|并非|不可|严禁|不看|别查|别看)"
     r"\s*(?:查|看|统计|汇总|用|走|按|要|包括|含)?\s*(?:全店铺|全部店铺|所有店铺|不分店铺|不限店铺)"
 )
-_LEADING_CN_VERB_RE = re.compile(r"^(?:查一下|查询|对比|看一下|帮我看下|帮我查|查看|统计|分析|限定|指定|关于|在|对)+")
+_LEADING_CN_VERB_RE = re.compile(
+    r"^(?:只查|仅查|单独查|只看|仅看|单查|请查|请看|查一下|查询|对比|比较|看一下|帮我看下|帮我查|查看|统计|分析|限定|指定|仅限|只限|关于|不要|别|帮我|帮忙|查|看|选|拉取|获取|读取|在|对)+"
+)
+_GENERIC_CN_SUFFIXES = ("店铺", "验收店", "直营店", "旗舰店", "专卖店")
+
+
+def _has_negated_all_stores(user_message: str) -> bool:
+    return bool(_NEGATED_ALL_STORES_RE.search(user_message or ""))
 
 
 def _extract_explicit_stores(user_message: str) -> tuple[str, ...]:
@@ -172,17 +186,27 @@ def _extract_explicit_stores(user_message: str) -> tuple[str, ...]:
             return
         if candidate.lower() in _GENERIC_STORE_TOKENS:
             return
-        if candidate not in found:
-            found.append(candidate)
+        if any(existing.casefold() == candidate.casefold() for existing in found):
+            return
+        found.append(candidate)
 
     for m in _LABELED_STORE_RE.finditer(scan_text):
         raw_val = _LABELED_TAIL_SPLIT_RE.split(m.group(1), maxsplit=1)[0].strip()
         _add(raw_val)
     for m in _EN_STORE_RE.finditer(scan_text):
-        _add(m.group(1))
+        cand = m.group(1).strip()
+        first_word = cand.split()[0].lower()
+        if first_word in _EN_STORE_STOPWORDS:
+            continue
+        _add(cand)
     for m in _CN_STORE_RE.finditer(scan_text):
         cleaned = _LEADING_CN_VERB_RE.sub("", m.group(1)).strip()
-        if cleaned and cleaned.lower() not in _GENERIC_STORE_TOKENS and cleaned not in {"店铺", "验收店", "直营店", "旗舰店", "专卖店"}:
+        if (
+            cleaned
+            and cleaned.lower() not in _GENERIC_STORE_TOKENS
+            and cleaned not in _GENERIC_CN_SUFFIXES
+            and not (cleaned.endswith("店铺") and len(cleaned) <= 2)
+        ):
             _add(cleaned)
 
     # 仅在未提取到明确具体店名且存在非否定的“全店铺”声明时放行全店
@@ -578,15 +602,79 @@ class AgentOrchestrator:
 
             if mode == "erp" and self.external_modes:
                 explicit_stores = list(_extract_explicit_stores(user_message))
+                negated_all = _has_negated_all_stores(user_message)
                 # 同一轮若某一工具带了明确店铺，其他同轮受保护工具亦不得遗漏或扩大到全店铺
-                for _, name, args in normalized:
-                    if not _store_filter_is_guarded(name, args):
-                        continue
-                    s_val = str(args.get("store_id") or "").strip()
-                    if s_val and s_val.lower() not in {"all", "全部店铺", "全店铺"} and s_val not in explicit_stores:
-                        if not explicit_stores:
+                if not explicit_stores:
+                    for _, name, args in normalized:
+                        if not _store_filter_is_guarded(name, args):
+                            continue
+                        s_val = str(args.get("store_id") or "").strip()
+                        if s_val and s_val.lower() not in {"all", "全部店铺", "全店铺"}:
                             explicit_stores.append(s_val)
-                if explicit_stores:
+                            break
+                if negated_all and not explicit_stores:
+                    for call_id, name, args in normalized:
+                        if not _store_filter_is_guarded(name, args):
+                            continue
+                        traces.append(self._make_trace(
+                            call_id,
+                            name,
+                            args,
+                            "missing_store_filter",
+                            {"status": "error", "reason_code": "explicit_store_filter_omitted", "message": "用户已声明不要全店铺，但未能确定目标店铺；已阻断查询。", "executed": False},
+                            (),
+                            "not_requested",
+                            mode,
+                            sku_alias_session=sku_alias_session,
+                        ))
+                    return self._response(
+                        "clarification_needed",
+                        "检测到你要求不要查全店铺，但未能唯一确定目标店铺名称。请提供精确店铺名称（store_id）后再查询。",
+                        traces=traces,
+                        missing_fields=("store_id",),
+                        error_code="explicit_store_filter_omitted",
+                        mode=mode,
+                        sku_alias_session=sku_alias_session,
+                    )
+                if len(explicit_stores) >= 2:
+                    expected_norm = {s.strip().casefold(): s for s in explicit_stores}
+                    guarded_calls = [(cid, name, args) for cid, name, args in normalized if _store_filter_is_guarded(name, args)]
+                    by_tool: dict[str, set[str]] = {}
+                    invalid_calls: list[tuple[str, str, dict[str, Any], str]] = []
+                    for cid, name, args in guarded_calls:
+                        actual_store = str(args.get("store_id") or "").strip()
+                        if not actual_store or actual_store.lower() in {"all", "全部店铺", "全店铺"}:
+                            invalid_calls.append((cid, name, args, f"用户同时指定多家店铺（{'、'.join(explicit_stores)}），{name} 缺少 store_id，已阻断。"))
+                        elif actual_store.casefold() not in expected_norm:
+                            invalid_calls.append((cid, name, args, f"用户同时指定多家店铺（{'、'.join(explicit_stores)}），{name} 传入 store_id={actual_store!r} 不匹配，已阻断。"))
+                        else:
+                            by_tool.setdefault(name, set()).add(actual_store.casefold())
+                    incomplete_tools = [t_name for t_name, seen in by_tool.items() if seen != set(expected_norm)]
+                    if invalid_calls or incomplete_tools:
+                        for cid, name, args, msg in invalid_calls:
+                            traces.append(self._make_trace(
+                                cid, name, args, "missing_store_filter",
+                                {"status": "error", "reason_code": "multi_store_scope_ambiguous", "message": msg, "executed": False},
+                                (), "not_requested", mode, sku_alias_session=sku_alias_session,
+                            ))
+                        for t_name in incomplete_tools:
+                            missing_names = [v for k, v in expected_norm.items() if k not in by_tool[t_name]]
+                            traces.append(self._make_trace(
+                                f"multi-store-{t_name}", t_name, {"missing_stores": missing_names}, "missing_store_filter",
+                                {"status": "error", "reason_code": "multi_store_scope_ambiguous", "message": f"{t_name} 仅覆盖部分指定店铺，缺少：{'、'.join(missing_names)}；禁止只查一家并当成完整回答。", "executed": False},
+                                (), "not_requested", mode, sku_alias_session=sku_alias_session,
+                            ))
+                        expected_text = "、".join(explicit_stores)
+                        return self._response(
+                            "clarification_needed",
+                            f"检测到你同时指定了多家店铺（{expected_text}），当前工具调用未能完整覆盖全部指定店铺；为避免只查其中一家并误作完整结论，本轮已阻断。请确认先查哪一家，或按店铺分别查询。",
+                            traces=traces,
+                            missing_fields=("store_id",),
+                            error_code="multi_store_scope_ambiguous",
+                            mode=mode,
+                            sku_alias_session=sku_alias_session,
+                        )
+                elif explicit_stores:
                     expected_norm = {s.strip().casefold(): s for s in explicit_stores}
                     store_violations: list[tuple[str, str, dict[str, Any], str]] = []
                     for call_id, name, args in normalized:
