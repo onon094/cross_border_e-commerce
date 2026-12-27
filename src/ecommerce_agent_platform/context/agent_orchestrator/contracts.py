@@ -80,7 +80,9 @@ class AgentResponse:
     conversation_id: str | None = None
     real_model_succeeded: bool = False
     answer_verified: bool | None = None
+    answer_source: str | None = None
     verified_comparison: dict[str, Any] | None = None
+    verification_error_categories: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         calls = [call.to_dict() for call in self.tool_calls]
@@ -127,6 +129,10 @@ class AgentResponse:
             payload["error"] = self.error_code
         if self.answer_verified is not None:
             payload["answer_verified"] = self.answer_verified
+        if self.answer_source is not None:
+            payload["answer_source"] = self.answer_source
         if self.verified_comparison is not None:
             payload["verified_comparison"] = json_safe(self.verified_comparison)
+        if self.verification_error_categories:
+            payload["verification_error_categories"] = list(self.verification_error_categories)
         return payload

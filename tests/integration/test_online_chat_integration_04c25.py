@@ -180,7 +180,10 @@ def test_tool_descriptions_follow_mode_and_chat_online_two_turns_plus_isolation(
                     }
                 return {"role": "assistant", "content": "我不能执行在线调研，请设置 simulation_selected=true。"}
             if self.step == 2:
-                # 故意返回含自由数字与不良建议的文案，验证被丢弃但仍独立显示前两款真实数据
+                # 第 2 轮纯比价追问不重调工具；故意给错句，但程序直接核算并忽略自由文本
+                return {"role": "assistant", "content": "ASIN:B0FPFZ7XFJ 比 ASIN:B08NCDBT7Q 更便宜，差 10.00 USD。"}
+            if self.step == 3:
+                # 第 3 轮定性分析：故意返回含自由数字与不良建议的文案，验证被丢弃且仅留脱敏分类
                 return {"role": "assistant", "content": json.dumps({
                     "summary_points": [{
                         "statement": "第1名 108oz 很热销，建议立即备货500件",
@@ -188,9 +191,6 @@ def test_tool_descriptions_follow_mode_and_chat_online_two_turns_plus_isolation(
                         "claims": [{"ref": "ASIN:B0FPFZ7XFJ", "field": "price", "value": "27.99", "unit": "USD"}],
                     }]
                 }, ensure_ascii=False)}
-            if self.step == 3:
-                # 第 2 轮不重调工具，且故意说反比较方向，验证复用首轮结果 + 丢弃错句 + 程序算准 8.00 USD
-                return {"role": "assistant", "content": "ASIN:B0FPFZ7XFJ 比 ASIN:B08NCDBT7Q 更便宜，差 10.00 USD。"}
             # 新会话：重新查一次
             if self.step == 4:
                 return {
@@ -220,7 +220,7 @@ def test_tool_descriptions_follow_mode_and_chat_online_two_turns_plus_isolation(
                 conn.close()
                 return resp.status, data
 
-            # 首问
+            # 首问：纯排名/价格/来源查询 -> DeepSeek 负责意图识别与调工具，程序直接作答（无额外模型提取，不标为模型原文通过）
             st1, j1 = post_chat({
                 "mode": "online",
                 "message": "请在线调研美国站 pet water fountain，列出 Amazon 搜索前两款的 ASIN 和美元价格，标明来源，趋势缺失就说明。",
@@ -229,16 +229,19 @@ def test_tool_descriptions_follow_mode_and_chat_online_two_turns_plus_isolation(
             assert j1["status"] == "pending_verification"
             assert j1["error_code"] is None
             assert j1["answer_verified"] is False
+            assert j1["answer_source"] == "program_facts"
+            assert llm.step == 1
             assert j1["tool_calls"] and j1["result_cards"] and j1["sources"]
+            assert j1["reply"].startswith("按 Amazon 搜索排名")
             assert "B0FPFZ7XFJ" in j1["reply"] and "27.99 USD" in j1["reply"]
             assert "B08NCDBT7Q" in j1["reply"] and "19.99 USD" in j1["reply"]
             assert "2026-12-27T10:12:12+08:00" in j1["reply"]
             assert "趋势" in j1["reply"] and "不做综合推荐" in j1["reply"]
-            assert "建议立即备货500件" not in j1["reply"]
+            assert "项校验问题" not in j1["reply"]
             assert "simulation_selected" not in j1["reply"]
             assert j1["tool_calls"][0]["result"]["data"]["recommendation"] == "待核实"
 
-            # 追问：同会话不重采，错误比价被拦截，程序算出第二名 19.99 比第一名 27.99 便宜 8.00 USD
+            # 追问：同会话不重采，程序直接答案优先给出第二名 19.99 比第一名 27.99 便宜 8.00 USD
             st2, j2 = post_chat({
                 "mode": "online",
                 "conversation_id": j1["conversation_id"],
@@ -247,13 +250,31 @@ def test_tool_descriptions_follow_mode_and_chat_online_two_turns_plus_isolation(
             assert st2 == 200
             assert j2["status"] == "pending_verification"
             assert j2["answer_verified"] is False
+            assert j2["answer_source"] == "program_facts"
             assert calls == ["US:pet water fountain"]  # 全程零重采
+            assert j2["reply"].splitlines()[0].startswith("程序核实比价")
             assert "便宜 8.00 USD" in j2["reply"]
             assert "B08NCDBT7Q" in j2["reply"] and "B0FPFZ7XFJ" in j2["reply"]
             assert "18.98" in j2["reply"] and "非全样本最低价" in j2["reply"]
+            assert "复用本会话结果" in j2["reply"]
             assert "差 10.00 USD" not in j2["reply"]
             assert j2["tool_calls"][0]["sources"][0]["reused_session_result"] is True
-            # 不可靠模型文案未进入服务端会话历史
+
+            # 第 3 轮：非纯比价定性分析 -> 触发模型校验，坏文案丢弃、仅留脱敏分类、不入历史
+            st2b, j2b = post_chat({
+                "mode": "online",
+                "conversation_id": j1["conversation_id"],
+                "message": "请分析前两款的区别和选品风险。",
+            })
+            assert st2b == 200
+            assert j2b["status"] == "pending_verification"
+            assert j2b["answer_verified"] is False
+            assert j2b["answer_source"] == "program_facts_model_rejected"
+            assert j2b["verification_error_categories"]
+            assert "建议立即备货500件" not in j2b["reply"]
+            assert "建议立即备货500件" not in json.dumps(j2b["verification_error_categories"], ensure_ascii=False)
+            assert "项校验问题" not in j2b["reply"]
+            assert "便宜 8.00 USD" not in j2b["reply"].splitlines()[0] or "B0FPFZ7XFJ" in j2b["reply"]
             hist_dump = json.dumps(chat_api.get_chat_orchestrator()._conversations, ensure_ascii=False)
             assert "建议立即备货500件" not in hist_dump
             assert "差 10.00 USD" not in hist_dump

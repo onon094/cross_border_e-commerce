@@ -479,10 +479,12 @@
         responseTags.push({ text: `审批状态：${statusLabel(payload.approval_status)}`, variant: pendingApproval ? "is-warn" : "is-ok" });
       }
       if (payload.is_mock === true || responseMode === "mock") responseTags.push({ text: "模拟数据", variant: "is-mock" });
-      if (payload.answer_verified === false) {
-        responseTags.push({ text: "原答案未通过证据校验 · 仅展示程序核实结果", variant: "is-warn" });
+      if (payload.answer_source === "program_facts") {
+        responseTags.push({ text: "程序直接核算", variant: "is-ok" });
+      } else if (payload.answer_verified === false) {
+        responseTags.push({ text: "模型补充文字未通过校验 · 已展示程序核实结果", variant: "is-warn" });
       } else if (payload.answer_verified === true) {
-        responseTags.push({ text: "已通过证据校验", variant: "is-ok" });
+        responseTags.push({ text: "AI 分析已通过证据校验", variant: "is-ok" });
       }
       if (
         payload.real_model_succeeded === true &&

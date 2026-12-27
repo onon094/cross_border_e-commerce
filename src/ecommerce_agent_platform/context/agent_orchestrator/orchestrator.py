@@ -47,9 +47,11 @@ def _system_prompt(mode: str, external_modes: bool) -> str:
         mode_rule = (
             "\n- 当前为已授权的 online 在线采集模式：当用户请求在线选品调研（如 Amazon 搜索、价格比较、趋势查询）时，"
             "直接调用 agent_product_research，不要要求 simulation_selected=true，也绝不要建议改用模拟数据代替真实数据。"
-            "若部分数据源失败（如 Google Trends HTTP 429），必须保留已采集的 Amazon 商品、价格、来源与采集时间，"
-            "明确告知趋势缺失且不做综合推荐；连续追问复用本会话已有结果，不重复采集。"
-            "价格比较及排名差价以程序核算结果为准，勿自行编造数字或省略主语。"
+            "若部分数据源失败（如趋势限流），保留已采集商品、来源与采集时间，不做综合推荐；连续追问复用本会话已有结果，不重复采集。"
+            "\n- 输出契约（非纯比价的定性分析时）：排名、价格、差价、来源、缓存状态、采集时间与 HTTP 状态码均由程序直接渲染置顶；"
+            "你仅返回单个 JSON 对象（不要加代码块）："
+            '{"summary_points":[{"statement":"简洁定性结论（不含自由数字、排名数字、差价数字、HTTP码或省略主语的比价词如更便宜/差价）","evidence_refs":["ASIN:..."],"claims":[]}],"notes":"可选定性补充（不含自由数字）"}。'
+            "允许引用仅限工具结果中的 ASIN:...、DETAIL:... 及趋势有效时的 TREND:google_trends；严禁编造利润、销量或未抓到的评论。"
         )
     elif mode == "mock":
         mode_rule = (
@@ -499,6 +501,15 @@ class AgentOrchestrator:
             blocked = self._blocked_recommendation_response(traces, mode)
             if blocked is not None:
                 return blocked
+            if mode == "online":
+                direct = self._direct_online_factual_reply(
+                    user_message=user_message,
+                    traces=traces,
+                    conversation_scope=conversation_scope,
+                    real_model_succeeded=(model_called_ok and is_real_deepseek),
+                )
+                if direct is not None:
+                    return direct
 
         return self._response(
             "max_tool_rounds",
@@ -680,6 +691,74 @@ class AgentOrchestrator:
             mode=mode,
         )
 
+    def _direct_online_factual_reply(
+        self,
+        *,
+        user_message: str,
+        traces: list[ToolTrace],
+        conversation_scope: str | None,
+        real_model_succeeded: bool,
+    ) -> AgentResponse | None:
+        """纯排名/价格/差价/来源查询在已有有效记录后直接由程序作答，无需额外模型提取。"""
+        from ecommerce_agent_platform.context.product_research.evidence_analysis import (
+            build_direct_program_reply,
+            is_pure_factual_research_query,
+        )
+
+        if not is_pure_factual_research_query(user_message):
+            return None
+        active_payload: dict[str, Any] | None = None
+        reused = False
+        for trace in reversed(traces):
+            if trace.tool_name == "agent_product_research" and isinstance(trace.result, dict):
+                r_data = trace.result.get("data") if isinstance(trace.result.get("data"), dict) else {}
+                if r_data.get("candidates"):
+                    active_payload = trace.result
+                    reused = bool((trace.result.get("meta") or {}).get("reused_session_result"))
+                    break
+        if active_payload is None:
+            return None
+
+        direct = build_direct_program_reply(
+            active_payload,
+            user_message,
+            reused_session_result=reused,
+        )
+        data = active_payload.get("data") if isinstance(active_payload.get("data"), dict) else {}
+        sources_raw = [s for s in (data.get("sources") or []) if isinstance(s, dict)]
+        failed_sources = [s for s in sources_raw if s.get("status") == "error"]
+        missing_fields = tuple(
+            dict.fromkeys(
+                f"{s.get('source')}:{s.get('error_code') or 'error'}"
+                for s in failed_sources
+                if s.get("source")
+            )
+        )
+        if isinstance(self.dispatcher, AgentToolDispatcher):
+            self.dispatcher.record_online_research_analysis(
+                conversation_scope,
+                user_message,
+                direct["answer"],
+                status="program_facts",
+                model_called=False,
+                answer_verified=False,
+                updated_at=direct["updated_at"],
+            )
+        resp_status = "pending_verification" if failed_sources else "completed"
+        return self._response(
+            resp_status,
+            direct["answer"],
+            traces=traces,
+            missing_fields=missing_fields,
+            error_code=None,
+            mode="online",
+            real_model_succeeded=real_model_succeeded,
+            answer_verified=False,
+            answer_source="program_facts",
+            verified_comparison=direct.get("verified_comparison"),
+            verification_error_categories=(),
+        )
+
     def _finalize_online_research_reply(
         self,
         safe_content: str,
@@ -692,33 +771,49 @@ class AgentOrchestrator:
         """与 /api/product-research/analyze 复用同一核验与 Decimal 程序比价逻辑。"""
         active_payload: dict[str, Any] | None = None
         reused_from_session = False
+        reused_flag = False
         for trace in reversed(traces):
             if trace.tool_name == "agent_product_research" and isinstance(trace.result, dict):
                 r_data = trace.result.get("data") if isinstance(trace.result.get("data"), dict) else {}
                 if r_data.get("candidates"):
                     active_payload = trace.result
+                    reused_flag = bool((trace.result.get("meta") or {}).get("reused_session_result"))
                     break
         if active_payload is None and isinstance(self.dispatcher, AgentToolDispatcher):
             cached = self.dispatcher.latest_online_research(conversation_scope)
             if isinstance(cached, dict) and isinstance((cached.get("data") or {}).get("candidates"), list) and cached["data"]["candidates"]:
                 active_payload = cached
                 reused_from_session = True
+                reused_flag = True
         if active_payload is None:
             return None
 
         from ecommerce_agent_platform.context.product_research.evidence_analysis import (
+            build_direct_program_reply,
+            is_pure_factual_research_query,
             verify_online_chat_reply,
         )
 
-        model_name = getattr(self.client, "model", None) or "deepseek-chat"
-        verified = verify_online_chat_reply(
-            active_payload,
-            user_message,
-            safe_content,
-            model_called=True,
-            model_name=model_name,
-            forbid_mock_suggestion=True,
-        )
+        # 纯比价/排名/来源追问：不采信模型自由文本，直接由程序返回答案优先结果（不标为模型原文通过）
+        if is_pure_factual_research_query(user_message) and reused_from_session:
+            verified = build_direct_program_reply(
+                active_payload,
+                user_message,
+                reused_session_result=True,
+            )
+            model_used_for_text = False
+        else:
+            model_name = getattr(self.client, "model", None) or "deepseek-chat"
+            verified = verify_online_chat_reply(
+                active_payload,
+                user_message,
+                safe_content,
+                model_called=True,
+                model_name=model_name,
+                forbid_mock_suggestion=True,
+                reused_session_result=reused_flag,
+            )
+            model_used_for_text = True
         data = active_payload.get("data") if isinstance(active_payload.get("data"), dict) else {}
         sources_raw = [s for s in (data.get("sources") or []) if isinstance(s, dict)]
         failed_sources = [s for s in sources_raw if s.get("status") == "error"]
@@ -772,13 +867,16 @@ class AgentOrchestrator:
                 conversation_scope,
                 user_message,
                 verified["answer"],
-                status=verified["status"],
-                model_called=True,
+                status=verified["status"] if model_used_for_text else "program_facts",
+                model_called=model_used_for_text,
                 answer_verified=bool(verified["answer_verified"]),
                 updated_at=verified["updated_at"],
             )
 
-        resp_status = "pending_verification" if (failed_sources or not verified["answer_verified"]) else "completed"
+        if model_used_for_text:
+            resp_status = "pending_verification" if (failed_sources or not verified["answer_verified"]) else "completed"
+        else:
+            resp_status = "pending_verification" if failed_sources else "completed"
         return self._response(
             resp_status,
             verified["answer"],
@@ -788,7 +886,9 @@ class AgentOrchestrator:
             mode="online",
             real_model_succeeded=real_model_succeeded,
             answer_verified=bool(verified["answer_verified"]),
+            answer_source=verified.get("answer_source"),
             verified_comparison=verified.get("verified_comparison"),
+            verification_error_categories=tuple(verified.get("verification_error_categories") or ()),
         )
 
     @staticmethod
@@ -802,7 +902,9 @@ class AgentOrchestrator:
         mode: str = "live",
         real_model_succeeded: bool = False,
         answer_verified: bool | None = None,
+        answer_source: str | None = None,
         verified_comparison: dict[str, Any] | None = None,
+        verification_error_categories: Sequence[str] = (),
     ) -> AgentResponse:
         approval = "not_requested"
         approvals = [trace.approval_status for trace in traces]
@@ -828,7 +930,9 @@ class AgentOrchestrator:
                 and status in {"completed", "suggestion_only", "clarification_needed", "pending_verification"}
             ),
             answer_verified=answer_verified,
+            answer_source=answer_source,
             verified_comparison=verified_comparison,
+            verification_error_categories=tuple(verification_error_categories),
         )
 
 
