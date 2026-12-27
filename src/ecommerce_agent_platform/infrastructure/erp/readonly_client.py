@@ -12,10 +12,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import socket
 import ssl
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -27,6 +30,7 @@ from typing import Any, Callable
 
 from ecommerce_agent_platform.infrastructure.erp.auth_client import (
     DEFAULT_TIMEOUT_SECONDS,
+    ErpAccessToken,
     ErpAuthClient,
     ErpAuthConfig,
     ErpAuthConfigError,
@@ -225,6 +229,11 @@ def _default_send(
                 "ERP 只读请求权限不足：HTTP 403",
                 detail_code="erp_permission_denied",
             ) from None
+        if code == 429:
+            raise ErpReadOnlyResponseError(
+                "ERP 只读请求触发限流：HTTP 429（已停止拉取，不自动重试）",
+                detail_code="erp_rate_limited",
+            ) from None
         raise ErpReadOnlyResponseError(f"ERP 只读请求失败：HTTP {code}") from None
     except (ssl.SSLCertVerificationError, ssl.SSLError) as exc:
         detail_code, msg = _classify_tls_error(exc)
@@ -366,6 +375,10 @@ class ErpReadOnlyClient:
         ca_bundle: str | None = None,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         http_sender: HttpSender | None = None,
+        min_request_interval_s: float = 0.0,
+        clock: Callable[[], float] | None = None,
+        tenant_id: str = "default",
+        account_id: str = "default",
     ) -> None:
         if auth_config is not None and not isinstance(auth_config, ErpAuthConfig):
             raise ErpReadOnlyConfigError("auth_config 必须为 ErpAuthConfig 实例")
@@ -397,11 +410,29 @@ class ErpReadOnlyClient:
             if auth_client is not None
             else (ErpAuthClient(auth_config, http_sender=self._http_sender) if auth_config is not None else None)
         )
+        self._clock: Callable[[], float] = time.monotonic if clock is None else clock
+        self._min_request_interval_s = max(0.0, float(min_request_interval_s))
+        self._rate_lock = threading.Lock()
+        self._last_request_at = 0.0
+        self._token_lock = threading.Lock()
+        self._token_generation = 0
+        self._token_bundle: ErpAccessToken | None = (
+            ErpAccessToken(access_token=access_token, expires_in=None, fetched_at_monotonic=self._clock())
+            if access_token is not None
+            else None
+        )
         self._access_token: str | None = access_token
+        self.tenant_id = (tenant_id or "default").strip() or "default"
+        self.account_id = (account_id or "default").strip() or "default"
 
     @property
     def base_url(self) -> str:
         return self._base_url
+
+    @property
+    def token_generation(self) -> int:
+        with self._token_lock:
+            return self._token_generation
 
     def __repr__(self) -> str:
         return (
@@ -411,13 +442,25 @@ class ErpReadOnlyClient:
             "access_token='<redacted>')"
         )
 
-    def _get_bearer_token(self) -> str:
-        if self._access_token is not None:
-            return self._access_token
+    def _throttle(self) -> None:
+        if self._min_request_interval_s <= 0:
+            return
+        with self._rate_lock:
+            now = self._clock()
+            wait = self._min_request_interval_s - (now - self._last_request_at)
+            if self._last_request_at > 0 and wait > 0:
+                time.sleep(wait)
+            self._last_request_at = self._clock()
+
+    def _fetch_token_locked(self) -> tuple[str, int]:
         if self._auth_client is None:
             raise ErpReadOnlyConfigError("未提供 access_token 或 ERP 认证配置，无法发起受保护请求")
         try:
-            token = self._auth_client.fetch_access_token()
+            if hasattr(self._auth_client, "fetch_token_bundle"):
+                bundle = self._auth_client.fetch_token_bundle(now_monotonic=self._clock())
+            else:
+                tok = self._auth_client.fetch_access_token()
+                bundle = ErpAccessToken(access_token=tok, expires_in=None, fetched_at_monotonic=self._clock())
         except ErpAuthNetworkError as exc:
             detail = getattr(exc, "error_detail_code", "erp_network_error")
             raise ErpReadOnlyNetworkError(
@@ -437,8 +480,28 @@ class ErpReadOnlyClient:
                 f"ERP 认证失败：{exc}",
                 detail_code="erp_auth_failed",
             ) from None
-        self._access_token = token
-        return token
+        self._token_bundle = bundle
+        self._access_token = bundle.access_token
+        self._token_generation += 1
+        return bundle.access_token, self._token_generation
+
+    def _get_bearer_token_with_gen(self, *, force_after_gen: int | None = None) -> tuple[str, int]:
+        with self._token_lock:
+            now = self._clock()
+            # 并发合并续期：若其他线程已在 force_after_gen 之后完成重新认证，直接复用新令牌
+            if force_after_gen is not None:
+                if self._token_bundle is not None and self._token_generation > force_after_gen and not self._token_bundle.is_expiring(now_monotonic=now):
+                    return self._token_bundle.access_token, self._token_generation
+                return self._fetch_token_locked()
+            if self._token_bundle is not None and not self._token_bundle.is_expiring(now_monotonic=now):
+                return self._token_bundle.access_token, self._token_generation
+            if self._access_token is not None and self._token_bundle is None:
+                return self._access_token, self._token_generation
+            return self._fetch_token_locked()
+
+    def _get_bearer_token(self) -> str:
+        tok, _gen = self._get_bearer_token_with_gen()
+        return tok
 
     def _request_json(
         self,
@@ -450,10 +513,6 @@ class ErpReadOnlyClient:
         except ErpAuthConfigError as exc:
             raise ErpReadOnlyConfigError(str(exc)) from None
 
-        headers = {"Accept": "application/json"}
-        if spec.requires_auth:
-            headers["Authorization"] = f"Bearer {self._get_bearer_token()}"
-
         url = f"{self._base_url}{spec.path}"
         if params:
             query_string = urllib.parse.urlencode(
@@ -462,43 +521,141 @@ class ErpReadOnlyClient:
             )
             url = f"{url}?{query_string}"
 
-        request = urllib.request.Request(url, headers=headers, method="GET")
-        status_code, raw_body = self._http_sender(
-            request,
-            timeout=self._timeout_seconds,
-            ssl_context=ssl_context,
-        )
-        if 300 <= status_code < 400:
-            raise ErpReadOnlyNetworkError(f"ERP 只读请求收到重定向（HTTP {status_code}），已禁止跟随")
-        if status_code == 401:
-            raise ErpReadOnlyAuthError(
-                "ERP 只读请求认证失败：HTTP 401",
-                detail_code="erp_auth_failed",
-            )
-        if status_code == 403:
-            raise ErpReadOnlyAuthError(
-                "ERP 只读请求权限不足：HTTP 403",
-                detail_code="erp_permission_denied",
-            )
-        if status_code != 200:
-            raise ErpReadOnlyResponseError(f"ERP 只读请求失败：HTTP {status_code}")
-        if len(raw_body) > MAX_READ_RESPONSE_BYTES:
-            raise ErpReadOnlyResponseError("ERP 只读响应体超过允许大小上限")
+        max_attempts = 2 if (spec.requires_auth and self._auth_client is not None) else 1
+        force_after_gen: int | None = None
+        for attempt in range(max_attempts):
+            headers = {"Accept": "application/json"}
+            used_gen: int | None = None
+            if spec.requires_auth:
+                tok, used_gen = self._get_bearer_token_with_gen(force_after_gen=force_after_gen)
+                headers["Authorization"] = f"Bearer {tok}"
+
+            self._throttle()
+            request = urllib.request.Request(url, headers=headers, method="GET")
+            try:
+                status_code, raw_body = self._http_sender(
+                    request,
+                    timeout=self._timeout_seconds,
+                    ssl_context=ssl_context,
+                )
+            except ErpAuthNetworkError as exc:
+                detail = getattr(exc, "error_detail_code", "erp_network_error")
+                raise ErpReadOnlyNetworkError(str(exc), detail_code=detail) from None
+            except ErpReadOnlyAuthError as exc:
+                # 401 且尚未重放过且有 auth_client：合并重新认证并最多重放一次；403 绝不重试
+                if (
+                    exc.error_detail_code == "erp_auth_failed"
+                    and attempt == 0
+                    and max_attempts == 2
+                    and used_gen is not None
+                ):
+                    force_after_gen = used_gen
+                    continue
+                raise
+
+            if 300 <= status_code < 400:
+                raise ErpReadOnlyNetworkError(f"ERP 只读请求收到重定向（HTTP {status_code}），已禁止跟随")
+            if status_code == 401:
+                if attempt == 0 and max_attempts == 2 and used_gen is not None:
+                    force_after_gen = used_gen
+                    continue
+                raise ErpReadOnlyAuthError(
+                    "ERP 只读请求认证失败：HTTP 401",
+                    detail_code="erp_auth_failed",
+                )
+            if status_code == 403:
+                raise ErpReadOnlyAuthError(
+                    "ERP 只读请求权限不足：HTTP 403",
+                    detail_code="erp_permission_denied",
+                )
+            if status_code == 429:
+                raise ErpReadOnlyResponseError(
+                    "ERP 只读请求触发限流：HTTP 429（已停止拉取，不自动重试）",
+                    detail_code="erp_rate_limited",
+                )
+            if status_code != 200:
+                raise ErpReadOnlyResponseError(f"ERP 只读请求失败：HTTP {status_code}")
+            if len(raw_body) > MAX_READ_RESPONSE_BYTES:
+                raise ErpReadOnlyResponseError("ERP 只读响应体超过允许大小上限")
+
+            try:
+                payload = json.loads(
+                    raw_body.decode("utf-8"),
+                    parse_float=Decimal,
+                    parse_constant=_reject_json_constant,
+                )
+            except ErpReadOnlyResponseError:
+                raise
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise ErpReadOnlyResponseError("ERP 只读响应不是合法 JSON") from None
+
+            if not isinstance(payload, dict):
+                raise ErpReadOnlyResponseError("ERP 只读响应根节点必须为 JSON 对象")
+            return payload
+
+        raise ErpReadOnlyAuthError("ERP 只读请求认证失败：HTTP 401", detail_code="erp_auth_failed")
+
+    def run_connection_probe(self, *, single_sku: str | None = None) -> dict[str, Any]:
+        """按严格顺序只读验证：health -> auth -> /me ->（可选）单 SKU 商品与库存；TLS 失败绝不发凭据。"""
+        steps: list[dict[str, Any]] = []
+
+        def _err_step(name: str, exc: ErpReadOnlyError) -> dict[str, Any]:
+            return {
+                "step": name,
+                "status": "error",
+                "reason_code": exc.reason_code,
+                "detail_code": exc.error_detail_code,
+                "message": str(exc),
+            }
 
         try:
-            payload = json.loads(
-                raw_body.decode("utf-8"),
-                parse_float=Decimal,
-                parse_constant=_reject_json_constant,
-            )
-        except ErpReadOnlyResponseError:
-            raise
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise ErpReadOnlyResponseError("ERP 只读响应不是合法 JSON") from None
+            health = self.check_health()
+            steps.append({"step": "health", "status": "ok", "http_status": 200, "keys": sorted(health.keys())[:10]})
+        except (ErpReadOnlyError, ErpAuthError) as exc:
+            if isinstance(exc, ErpReadOnlyError):
+                steps.append(_err_step("health", exc))
+            else:
+                steps.append({
+                    "step": "health",
+                    "status": "error",
+                    "reason_code": "erp_network_error" if isinstance(exc, ErpAuthNetworkError) else "erp_auth_error",
+                    "detail_code": getattr(exc, "error_detail_code", "erp_network_error"),
+                    "message": str(exc),
+                })
+            return {"status": "error", "credentials_sent": False, "steps": steps}
 
-        if not isinstance(payload, dict):
-            raise ErpReadOnlyResponseError("ERP 只读响应根节点必须为 JSON 对象")
-        return payload
+        try:
+            self._get_bearer_token_with_gen(force_after_gen=self.token_generation)
+            steps.append({"step": "auth", "status": "ok", "has_expiry": bool(self._token_bundle and self._token_bundle.expires_in)})
+        except ErpReadOnlyError as exc:
+            steps.append(_err_step("auth", exc))
+            return {"status": "error", "credentials_sent": True, "steps": steps}
+
+        try:
+            me = self.get_me()
+            steps.append({"step": "me", "status": "ok", "keys": sorted(me.keys())[:10]})
+        except ErpReadOnlyError as exc:
+            steps.append(_err_step("me", exc))
+            return {"status": "error", "credentials_sent": True, "steps": steps}
+
+        if single_sku and single_sku.strip():
+            sku = single_sku.strip()
+            for ds in ("products", "inventory"):
+                try:
+                    env = self.read_dataset(ds, {"sku_key": sku, "limit": 5, "offset": 0}, max_pages=1, max_records=5)
+                    steps.append({
+                        "step": ds,
+                        "status": env["status"],
+                        "path": env["meta"]["source"],
+                        "returned_count": env["meta"].get("returned_count"),
+                        "total": env["meta"].get("total"),
+                        "completeness": env["meta"].get("completeness"),
+                    })
+                except ErpReadOnlyError as exc:
+                    steps.append(_err_step(ds, exc))
+                    return {"status": "error", "credentials_sent": True, "steps": steps}
+
+        return {"status": "ok", "credentials_sent": True, "steps": steps}
 
     def get_json(
         self,
@@ -569,6 +726,7 @@ class ErpReadOnlyClient:
                 )
 
         collected: list[dict[str, Any]] = []
+        seen_page_hashes: set[str] = set()
         total: int | None = None
         pages_fetched = 0
         current_offset = offset
@@ -617,7 +775,19 @@ class ErpReadOnlyClient:
                 partial_reason = "响应 page 大于 pages，分页元数据矛盾"
                 break
 
+            if raw_items:
+                page_fp = hashlib.sha256(
+                    json.dumps(_serialize_json_safe(raw_items), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                ).hexdigest()
+                if page_fp in seen_page_hashes:
+                    partial_reason = "检测到重复分页数据（可能服务端忽略 offset），已停止拉取"
+                    break
+                seen_page_hashes.add(page_fp)
+
             collected.extend(raw_items)
+            if total is not None and len(collected) > total:
+                partial_reason = "返回条数超过声明 total，分页总数矛盾"
+                break
             if not raw_items:
                 break
             current_offset += len(raw_items)

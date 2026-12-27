@@ -1,0 +1,24 @@
+{
+  "description": "04-B-3 教学 ERP 加密接入无密钥模板（严禁写入真实服务器地址、AppId、AppSecret、Token 或证书私钥）",
+  "storage": {
+    "credential_backend": "windows_dpapi_current_user",
+    "default_dpapi_path": "%LOCALAPPDATA%\\ecommerce_agent_platform\\erp_credentials.dpapi",
+    "default_sqlite_cache_path": "%LOCALAPPDATA%\\ecommerce_agent_platform\\erp_cache.sqlite3",
+    "git_commit_allowed": false
+  },
+  "profile_template": {
+    "base_url": "https://erp.example.invalid/lingxing-erp",
+    "tenant_id": "default",
+    "trust_mode": "system_ca",
+    "ca_bundle": null,
+    "confirmed_cert_sha256": null,
+    "cache_ttl_seconds": 300,
+    "enabled": true
+  },
+  "notes": [
+    "使用 scripts/erp_auto_launcher.ps1 -Action configure 在本机终端隐藏输入 AppId/AppSecret，DPAPI 加密保存。",
+    "trust_mode 支持 system_ca（正式受信任 HTTPS 域名）、ca_bundle（老师提供的可信 CA 文件）或 pinned_cert（老师独立确认的证书文件+SHA256 指纹）。",
+    "严禁把 04-B-2 中观测到的自签名指纹直接作为自动信任依据。",
+    "DeepSeek API Key 仍保留独立环境变量 DEEPSEEK_API_KEY 配置，互不影响。"
+  ]
+}

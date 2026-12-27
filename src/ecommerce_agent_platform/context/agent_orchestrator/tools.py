@@ -50,7 +50,7 @@ _TOOLS: tuple[dict[str, Any], ...] = (
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "operation": {"type": "string", "enum": ["list_snapshots", "replenishment_preview"]},
+                    "operation": {"type": "string", "enum": ["list_snapshots", "replenishment_preview", "list_replenishment_candidates", "inventory_preview"]},
                     "snapshot_id": {"type": "string"},
                     "sku_key": {"type": "string"},
                     "store_id": {"type": "string"},
@@ -174,6 +174,28 @@ def tool_definitions(mode: str | None = None, *, external_modes: bool = False) -
                 "运行指定关键词的选品分析。在 mode=online 下可执行在线采集，或在用户显式选择模拟数据时执行离线分析；"
                 "不下单，供应商仅为线索。"
             )
+        if mode == "erp" and external_modes:
+            for other in defs:
+                ofn = other.get("function") or {}
+                if ofn.get("name") == "agent_supply_chain":
+                    ofn["description"] = (
+                        "查询教学 ERP 只读供应链数据（支持 list_replenishment_candidates 发现待补货候选店仓、"
+                        "inventory_preview 按店仓查库存、replenishment_preview 单 SKU 补货计算依据）。"
+                        "无需 simulation_selected；失败或字段缺失时如实返回缺项，绝不回退模拟、不生成订单、不提交审批。"
+                    )
+                elif ofn.get("name") == "agent_profit_reconciliation":
+                    ofn["description"] = (
+                        "读取教学 ERP 汇率、商业发票、应收应付、销售与广告数据进行只读利润/对账分析；"
+                        "缺结算明细时不得宣称已对账，失败不回退模拟。"
+                    )
+                elif ofn.get("name") == "agent_advertising_operations":
+                    ofn["description"] = (
+                        "读取教学 ERP 广告流量与日报并按币种与归因窗口独立分析；不改广告账户或投放，失败不回退模拟。"
+                    )
+                elif ofn.get("name") == "agent_customer_service":
+                    ofn["description"] = (
+                        "读取教学 ERP 脱敏订单、退货及物流状态字段；无客户消息接口时绝不虚构消息，不退款、不发消息。"
+                    )
     return defs
 
 
@@ -461,26 +483,57 @@ class AgentToolDispatcher:
         return ToolOutcome(status, json_safe(payload), tuple(sources), "not_requested")
 
     def _supply_chain_external(self, arguments: Mapping[str, Any], mode: str) -> ToolOutcome:
+        from ecommerce_agent_platform.infrastructure.database.sqlite_store import sanitize_records_for_storage
         from ecommerce_agent_platform.interface.web.services import SUPPLY
 
-        body = {
-            "mode": mode,
-            "sku_key": arguments.get("sku_key") or arguments.get("snapshot_id"),
-            "store_id": arguments.get("store_id"),
-            "warehouse_id": arguments.get("warehouse_id"),
-            "budget_cny": arguments.get("budget_cny") or "10000",
-        }
-        result = SUPPLY.replenishment(body)
-        source = ((result.get("meta") or {}).get("source")) or f"{mode}:supply_chain"
-        status = "success" if result.get("status") in {"ok", "pending_verification"} else "error"
+        op = str(arguments.get("operation") or "replenishment_preview")
+        if op == "list_replenishment_candidates":
+            result = SUPPLY.replenishment_candidates({
+                "mode": mode,
+                "store_id": arguments.get("store_id"),
+                "warehouse_id": arguments.get("warehouse_id"),
+                "sku_key": arguments.get("sku_key"),
+            })
+        elif op == "inventory_preview":
+            result = SUPPLY.inventory_preview({
+                "mode": mode,
+                "store_id": arguments.get("store_id"),
+                "warehouse_id": arguments.get("warehouse_id"),
+                "sku_key": arguments.get("sku_key"),
+            })
+        else:
+            body = {
+                "mode": mode,
+                "sku_key": arguments.get("sku_key") or arguments.get("snapshot_id"),
+                "store_id": arguments.get("store_id"),
+                "warehouse_id": arguments.get("warehouse_id"),
+                "budget_cny": arguments.get("budget_cny"),
+            }
+            result = SUPPLY.replenishment(body)
+        result = sanitize_records_for_storage(result)
+        meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
+        source = meta.get("source") or f"{mode}:supply_chain"
+        raw_status = result.get("status")
+        status = "success" if raw_status == "ok" else ("pending_verification" if raw_status == "pending_verification" else "error")
         return ToolOutcome(
             status,
             json_safe(result),
-            ({"label": source, "source": source, "is_mock": False, "mode": mode, "updated_at": (result.get("meta") or {}).get("updated_at")},),
+            ({
+                "label": source,
+                "source": source,
+                "is_mock": False,
+                "mode": mode,
+                "status": raw_status,
+                "updated_at": meta.get("updated_at"),
+                "from_cache": bool(meta.get("from_cache")),
+                "freshness": meta.get("freshness"),
+                "completeness": meta.get("completeness"),
+            },),
             "not_requested",
         )
 
     def _profit_external(self, arguments: Mapping[str, Any], mode: str) -> ToolOutcome:
+        from ecommerce_agent_platform.infrastructure.database.sqlite_store import sanitize_records_for_storage
         from ecommerce_agent_platform.interface.web.module_data import profit_from_mode
 
         params = {
@@ -489,30 +542,38 @@ class AgentToolDispatcher:
             "store_id": arguments.get("store_id") or "",
             "sku_key": arguments.get("sku_key") or "",
         }
-        result = profit_from_mode(params, lambda _params: {"status": "error", "message": "利润模块拒绝回退模拟"})
-        source = ((result.get("meta") or {}).get("source")) or f"{mode}:profit"
-        status = "success" if result.get("status") in {"ok", "pending_verification"} else "error"
+        result = sanitize_records_for_storage(
+            profit_from_mode(params, lambda _params: {"status": "error", "message": "利润模块拒绝回退模拟"})
+        )
+        meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
+        source = meta.get("source") or f"{mode}:profit"
+        raw_status = result.get("status")
+        status = "success" if raw_status == "ok" else ("pending_verification" if raw_status == "pending_verification" else "error")
         return ToolOutcome(
             status,
             json_safe(result),
-            ({"label": source, "source": source, "is_mock": False, "mode": mode},),
+            ({"label": source, "source": source, "is_mock": False, "mode": mode, "freshness": meta.get("freshness"), "updated_at": meta.get("updated_at")},),
             "not_requested",
         )
 
     def _advertising_external(self, arguments: Mapping[str, Any], mode: str) -> ToolOutcome:
+        from ecommerce_agent_platform.infrastructure.database.sqlite_store import sanitize_records_for_storage
         from ecommerce_agent_platform.interface.web.module_data import advertising_operations
 
-        result = advertising_operations({"mode": mode, "currency": "USD", "window": "7"})
-        source = ((result.get("meta") or {}).get("source")) or f"{mode}:advertising"
-        status = "success" if result.get("status") in {"ok", "pending_verification"} else "error"
+        result = sanitize_records_for_storage(advertising_operations({"mode": mode, "currency": "USD", "window": "7"}))
+        meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
+        source = meta.get("source") or f"{mode}:advertising"
+        raw_status = result.get("status")
+        status = "success" if raw_status == "ok" else ("pending_verification" if raw_status == "pending_verification" else "error")
         return ToolOutcome(
             status,
             json_safe(result),
-            ({"label": source, "source": source, "is_mock": bool(result.get("is_mock")), "mode": mode},),
+            ({"label": source, "source": source, "is_mock": bool(result.get("is_mock")), "mode": mode, "freshness": meta.get("freshness"), "updated_at": meta.get("updated_at")},),
             "not_requested",
         )
 
     def _customer_external(self, arguments: Mapping[str, Any], mode: str) -> ToolOutcome:
+        from ecommerce_agent_platform.infrastructure.database.sqlite_store import sanitize_records_for_storage
         from ecommerce_agent_platform.interface.web.module_data import customer_service_workbench
 
         params = {
@@ -522,13 +583,15 @@ class AgentToolDispatcher:
             "start_date": arguments.get("period_start") or "",
             "end_date": arguments.get("period_end") or "",
         }
-        result = customer_service_workbench(params)
-        source = ((result.get("meta") or {}).get("source")) or f"{mode}:customer_service"
-        status = "success" if result.get("status") in {"ok", "pending_verification"} else "error"
+        result = sanitize_records_for_storage(customer_service_workbench(params))
+        meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
+        source = meta.get("source") or f"{mode}:customer_service"
+        raw_status = result.get("status")
+        status = "success" if raw_status == "ok" else ("pending_verification" if raw_status == "pending_verification" else "error")
         return ToolOutcome(
             status,
             json_safe(result),
-            ({"label": source, "source": source, "is_mock": bool(result.get("is_mock")), "mode": mode},),
+            ({"label": source, "source": source, "is_mock": bool(result.get("is_mock")), "mode": mode, "freshness": meta.get("freshness"), "updated_at": meta.get("updated_at")},),
             "not_requested",
         )
 

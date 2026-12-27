@@ -25,6 +25,14 @@ from ecommerce_agent_platform.infrastructure.erp.auth_client import (
     ErpAuthError,
     load_erp_auth_config,
 )
+from ecommerce_agent_platform.infrastructure.erp.credential_store import (
+    ErpCredentialStoreError,
+    ErpProfile,
+    clear_erp_profile,
+    default_sqlite_cache_path,
+    load_erp_profile,
+    update_erp_profile_enabled,
+)
 from ecommerce_agent_platform.infrastructure.erp.readonly_client import (
     ERP_READ_ENDPOINTS,
     ErpReadOnlyAuthError,
@@ -45,7 +53,10 @@ _BOOTSTRAPPED = False
 _DATA_SERVICE: DataService | None = None
 _SQLITE: SqliteDataStore | None = None
 _ERP_CLIENT: ErpReadOnlyClient | None = None
+_ERP_PROFILE: ErpProfile | None = None
+_ERP_SOURCE_BACKEND: str | None = None
 _ERP_INIT_ERROR: dict[str, Any] | None = None
+_LAST_PROBE: dict[str, Any] | None = None
 
 
 def classify_erp_error(exc: BaseException | None) -> dict[str, str]:
@@ -177,6 +188,8 @@ def _sqlite_path() -> Path:
     raw = (os.environ.get("ERP_DATA_SQLITE_PATH") or "").strip()
     if raw:
         return Path(raw)
+    if _ERP_PROFILE is not None:
+        return default_sqlite_cache_path()
     return Path(tempfile.gettempdir()) / "ecommerce_agent_erp_data" / "local_cache.sqlite3"
 
 
@@ -184,23 +197,53 @@ def _missing_erp_env_vars() -> list[str]:
     return [name for name in _REQUIRED_ERP_ENV_VARS if not (os.environ.get(name) or "").strip()]
 
 
-def _try_erp_client() -> tuple[ErpReadOnlyClient | None, dict[str, Any] | None]:
-    """仅在三项必要环境变量齐全时构造只读客户端；失败时返回精确分类诊断，不关闭证书校验。"""
+def _try_erp_client() -> tuple[ErpReadOnlyClient | None, ErpProfile | None, str | None, dict[str, Any] | None]:
+    """优先加载本机 DPAPI 加密配置，其次回退当前进程环境变量；失败不降级不关 TLS。"""
+    try:
+        profile = load_erp_profile()
+    except ErpCredentialStoreError as exc:
+        return None, None, "windows_dpapi", {
+            "category": "配置无效",
+            "reason_code": "erp_config_invalid",
+            "message": str(exc),
+            "missing_env_vars": [],
+        }
+
+    if profile is not None:
+        if not profile.enabled:
+            return None, profile, "windows_dpapi", {
+                "category": "已停用",
+                "reason_code": "erp_disabled",
+                "message": "教学 ERP 数据源已在配置中停用，未发起连接且未回退模拟数据。",
+                "missing_env_vars": [],
+            }
+        try:
+            client = ErpReadOnlyClient(
+                auth_config=profile.to_auth_config(),
+                tenant_id=profile.tenant_id,
+                account_id=profile.account_scope_id,
+            )
+            return client, profile, "windows_dpapi", None
+        except Exception as exc:
+            info = classify_erp_error(exc)
+            info["missing_env_vars"] = []
+            return None, profile, "windows_dpapi", info
+
     missing = _missing_erp_env_vars()
     if missing:
-        return None, {
+        return None, None, None, {
             "category": "配置缺失",
             "reason_code": ERP_CLIENT_UNCONFIGURED_CODE,
-            "message": f"教学 ERP 客户端未配置，缺少环境变量：{', '.join(missing)}",
+            "message": f"教学 ERP 客户端未配置，缺少本机 DPAPI 配置或环境变量：{', '.join(missing)}",
             "missing_env_vars": missing,
         }
     try:
         config = load_erp_auth_config()
-        return ErpReadOnlyClient(auth_config=config), None
+        return ErpReadOnlyClient(auth_config=config), None, "env", None
     except Exception as exc:
         info = classify_erp_error(exc)
         info["missing_env_vars"] = []
-        return None, info
+        return None, None, "env", info
 
 
 def _import_handler(dataset: str, filters: dict[str, Any]) -> dict[str, Any]:
@@ -225,16 +268,24 @@ def _make_config_error_handler(init_error: dict[str, Any]):
 
 
 def bootstrap_runtime(*, force: bool = False) -> DataService:
-    """装配并注册统一数据层。可重复调用；force=True 时重建。"""
-    global _BOOTSTRAPPED, _DATA_SERVICE, _SQLITE, _ERP_CLIENT, _ERP_INIT_ERROR
+    """装配并注册统一数据层。可重复调用；force=True 时重建（不主动发送凭据联网）。"""
+    global _BOOTSTRAPPED, _DATA_SERVICE, _SQLITE, _ERP_CLIENT, _ERP_PROFILE, _ERP_SOURCE_BACKEND, _ERP_INIT_ERROR
     if _BOOTSTRAPPED and not force and get_data_service() is not None:
         return get_data_service()
 
+    erp_client, erp_profile, source_backend, init_error = _try_erp_client()
+    _ERP_PROFILE = erp_profile
     sqlite_store = SqliteDataStore(_sqlite_path())
-    erp_client, init_error = _try_erp_client()
-    service = DataService(erp_client=erp_client, sqlite_store=sqlite_store)
+    service = DataService(
+        erp_client=erp_client,
+        sqlite_store=sqlite_store,
+        tenant_id=erp_profile.tenant_id if erp_profile is not None else "default",
+        account_id=erp_profile.account_scope_id if erp_profile is not None else "default",
+        cache_ttl_seconds=erp_profile.cache_ttl_seconds if erp_profile is not None else 300,
+        erp_enabled=bool(erp_profile.enabled) if erp_profile is not None else True,
+    )
     service.register_mode_handler("import", _import_handler)
-    # 环境变量已填写但地址或 CA 证书文件非法时，显式暴露配置无效原因，不再静默掩盖为未配置
+    # 配置非法或显式停用时，显式暴露精确原因，不静默掩盖为未配置
     if erp_client is None and init_error is not None and init_error["reason_code"] != ERP_CLIENT_UNCONFIGURED_CODE:
         error_handler = _make_config_error_handler(init_error)
         for dataset in ERP_READ_ENDPOINTS:
@@ -244,6 +295,7 @@ def bootstrap_runtime(*, force: bool = False) -> DataService:
     _DATA_SERVICE = service
     _SQLITE = sqlite_store
     _ERP_CLIENT = erp_client
+    _ERP_SOURCE_BACKEND = source_backend
     _ERP_INIT_ERROR = init_error
     _BOOTSTRAPPED = True
     return service
@@ -261,18 +313,69 @@ def erp_client_configured() -> bool:
     return getattr(service, "_erp_client", None) is not None
 
 
+def probe_erp_connection(*, single_sku: str | None = None) -> dict[str, Any]:
+    """按严格顺序执行只读探针（health -> auth -> /me -> 可选单 SKU 商品与库存）。"""
+    global _LAST_PROBE
+    bootstrap_runtime()
+    if _ERP_CLIENT is None:
+        status = erp_bootstrap_status()
+        _LAST_PROBE = {
+            "status": "error",
+            "credentials_sent": False,
+            "steps": [{"step": "config", "status": "error", "reason_code": status["reason_code"], "message": status["message"]}],
+        }
+        return dict(_LAST_PROBE)
+    _LAST_PROBE = _ERP_CLIENT.run_connection_probe(single_sku=single_sku)
+    return dict(_LAST_PROBE)
+
+
+def set_erp_enabled(enabled: bool) -> dict[str, Any]:
+    update_erp_profile_enabled(enabled)
+    bootstrap_runtime(force=True)
+    if _DATA_SERVICE is not None:
+        _DATA_SERVICE.set_erp_enabled(bool(enabled))
+    return erp_bootstrap_status()
+
+
+def clear_erp_credentials() -> dict[str, Any]:
+    global _LAST_PROBE
+    removed = clear_erp_profile()
+    _LAST_PROBE = None
+    bootstrap_runtime(force=True)
+    status = erp_bootstrap_status()
+    status["credentials_cleared"] = removed
+    return status
+
+
 def erp_bootstrap_status() -> dict[str, Any]:
-    """返回脱敏后的 ERP 启动装配诊断（仅包含变量名与布尔状态，绝不含密钥值）。"""
+    """返回脱敏后的 ERP 启动装配诊断（绝不含 app_id / app_secret / Token / 原始响应）。"""
     missing = _missing_erp_env_vars()
-    ca_configured = bool((os.environ.get("ERP_CA_BUNDLE") or "").strip())
+    ca_configured = bool((_ERP_PROFILE and _ERP_PROFILE.ca_bundle) or (os.environ.get("ERP_CA_BUNDLE") or "").strip())
+    snapshots = _DATA_SERVICE.sync_status_summary() if _DATA_SERVICE is not None and hasattr(_DATA_SERVICE, "sync_status_summary") else []
+    profile_info = _ERP_PROFILE.sanitized_summary(storage_backend=_ERP_SOURCE_BACKEND or "windows_dpapi") if _ERP_PROFILE is not None else None
+    base_extra: dict[str, Any] = {
+        "storage_backend": _ERP_SOURCE_BACKEND,
+        "enabled": bool(_ERP_PROFILE.enabled) if _ERP_PROFILE is not None else (_ERP_CLIENT is not None),
+        "tenant_id": _ERP_PROFILE.tenant_id if _ERP_PROFILE is not None else "default",
+        "account_id": _ERP_PROFILE.account_scope_id if _ERP_PROFILE is not None else "default",
+        "trust_mode": _ERP_PROFILE.trust_mode if _ERP_PROFILE is not None else ("ca_bundle" if ca_configured else "system_ca"),
+        "cache_ttl_seconds": _ERP_PROFILE.cache_ttl_seconds if _ERP_PROFILE is not None else 300,
+        "sqlite_configured": _SQLITE is not None,
+        "endpoint_count": len(ERP_READ_ENDPOINTS) + 1,
+        "readonly_get_count": len(ERP_READ_ENDPOINTS),
+        "last_probe": _LAST_PROBE,
+        "datasets_summary": snapshots,
+        "profile": profile_info,
+    }
     if _ERP_CLIENT is not None:
         return {
             "configured": True,
             "category": "已就绪（未代表已联网）",
             "reason_code": None,
-            "message": "ERP 只读客户端已按环境变量装配，HTTPS 证书校验保持开启。",
+            "message": "ERP 只读客户端已装配，HTTPS 证书校验保持开启。",
             "missing_env_vars": [],
             "ca_bundle_configured": ca_configured,
+            **base_extra,
         }
     if _ERP_INIT_ERROR is not None:
         return {
@@ -282,6 +385,7 @@ def erp_bootstrap_status() -> dict[str, Any]:
             "message": _ERP_INIT_ERROR["message"],
             "missing_env_vars": list(_ERP_INIT_ERROR.get("missing_env_vars", [])),
             "ca_bundle_configured": ca_configured,
+            **base_extra,
         }
     return {
         "configured": False,
@@ -294,13 +398,17 @@ def erp_bootstrap_status() -> dict[str, Any]:
         ),
         "missing_env_vars": missing,
         "ca_bundle_configured": ca_configured,
+        **base_extra,
     }
 
 
 def reset_bootstrap() -> None:
-    global _BOOTSTRAPPED, _DATA_SERVICE, _SQLITE, _ERP_CLIENT, _ERP_INIT_ERROR
+    global _BOOTSTRAPPED, _DATA_SERVICE, _SQLITE, _ERP_CLIENT, _ERP_PROFILE, _ERP_SOURCE_BACKEND, _ERP_INIT_ERROR, _LAST_PROBE
     _BOOTSTRAPPED = False
     _DATA_SERVICE = None
     _SQLITE = None
     _ERP_CLIENT = None
+    _ERP_PROFILE = None
+    _ERP_SOURCE_BACKEND = None
     _ERP_INIT_ERROR = None
+    _LAST_PROBE = None

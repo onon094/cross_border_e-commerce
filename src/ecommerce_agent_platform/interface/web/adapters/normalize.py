@@ -14,6 +14,59 @@ def _get(row: dict[str, Any], *names: str) -> Any:
     return None
 
 
+def normalize_inventory_rows(items: list[dict[str, Any]], *, source: str, is_mock: bool) -> tuple[list[dict[str, Any]], list[str]]:
+    """标准化教学 ERP 库存字段：wid->warehouse_id、sku->sku_key，保留批次/总量/可用量；store_id=0 且无店名标待匹配。"""
+    rows: list[dict[str, Any]] = []
+    missing: list[str] = []
+    for raw in items:
+        raw_sku = raw.get("sku_key") if raw.get("sku_key") not in (None, "") else raw.get("sku")
+        sku_key = optional_id(raw_sku)
+        raw_wh = raw.get("warehouse_id") if raw.get("warehouse_id") not in (None, "") else raw.get("wid")
+        if raw_wh in (None, ""):
+            raw_wh = raw.get("warehouse_name")
+        warehouse_id = optional_id(raw_wh)
+        raw_store_id = raw.get("store_id")
+        raw_store_name = raw.get("store_name")
+        store_name = raw_store_name.strip() if isinstance(raw_store_name, str) and raw_store_name.strip() else None
+        store_id_is_zero = str(raw_store_id).strip() in ("", "0", "None") if raw_store_id is not None else True
+        if store_id_is_zero and store_name is None:
+            store_id = None
+            store_match_status = "pending_store_match"
+            missing.append("store_id")
+        else:
+            store_id = optional_id(raw_store_id) if not store_id_is_zero else None
+            store_match_status = "matched"
+        quantity = _optional_int(raw.get("quantity"))
+        available = _optional_int(raw.get("available"))
+        reserved = _optional_int(raw.get("reserved"))
+        if reserved is None and quantity is not None and available is not None:
+            reserved = quantity - available
+        batch_no = optional_id(_get(raw, "batch_no", "batch_id", "lot_no"))
+        if sku_key is None:
+            missing.append("sku_key")
+        if warehouse_id is None:
+            missing.append("warehouse_id")
+        rows.append({
+            **raw,
+            "sku_key": sku_key,
+            "sku": optional_id(raw.get("sku")) or sku_key,
+            "warehouse_id": warehouse_id,
+            "wid": optional_id(raw.get("wid")) if raw.get("wid") not in (None, "") else None,
+            "warehouse_name": optional_id(raw.get("warehouse_name")),
+            "store_id": store_id if store_id is not None else (store_name if store_match_status == "matched" else None),
+            "raw_store_id": raw_store_id,
+            "store_name": store_name,
+            "store_match_status": store_match_status,
+            "batch_no": batch_no,
+            "quantity": quantity,
+            "available": available,
+            "reserved": reserved,
+            "source": source,
+            "is_mock": is_mock,
+        })
+    return rows, sorted(set(missing))
+
+
 def normalize_sales_order_lines(items: list[dict[str, Any]], *, source: str, is_mock: bool) -> tuple[list[dict[str, Any]], list[str]]:
     """按来源行展开订单，不按订单号去重。"""
     lines: list[dict[str, Any]] = []

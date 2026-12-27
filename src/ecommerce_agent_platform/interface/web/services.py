@@ -939,6 +939,7 @@ class SupplyChainRuntime:
                 safety_days=safety_days_int,
                 budget_cny=str(budget),
                 mode="erp",
+                use_cache=True,
             )
         except Exception as exc:
             base["reason_code"] = "erp_read_failed"
@@ -1049,14 +1050,26 @@ class SupplyChainRuntime:
                 "meta": inventory.get("meta") or {"mode": mode, "is_mock": False, "completeness": completeness, "missing_fields": [], "source": f"{mode}:inventory", "updated_at": None},
             }
         rows = []
+        pending_match_rows = []
         stores: list[str] = []
         warehouses: list[str] = []
         for row in list(inventory.get("data") or []):
             if not isinstance(row, dict):
                 continue
             store_id = str(row.get("store_id") or "").strip()
-            warehouse_id = str(row.get("warehouse_id") or row.get("wid") or "").strip()
+            warehouse_id = str(row.get("warehouse_id") or row.get("wid") or row.get("warehouse_name") or "").strip()
             sku_key = str(row.get("sku_key") or row.get("sku") or "").strip()
+            if row.get("store_match_status") == "pending_store_match" or not store_id:
+                if warehouse_id and sku_key:
+                    pending_match_rows.append({
+                        "warehouse_id": warehouse_id,
+                        "sku_key": sku_key,
+                        "batch_no": row.get("batch_no"),
+                        "quantity": row.get("quantity"),
+                        "available": row.get("available"),
+                        "store_match_status": "pending_store_match",
+                    })
+                continue
             if not (store_id and warehouse_id and sku_key):
                 continue
             if store_id not in stores:
@@ -1068,14 +1081,19 @@ class SupplyChainRuntime:
                 rows.append(item)
         if not rows:
             return {
-                "status": "error",
+                "status": "pending_verification" if pending_match_rows else "error",
                 "mode": mode,
                 "is_mock": False,
                 "stores": stores,
                 "warehouses": warehouses,
                 "skus": [],
-                "reason_code": "catalog_empty",
-                "message": "当前模式没有可选的店铺、仓库或 SKU。请先导入或接入有效数据，系统不会改用演示 SKU。",
+                "pending_match_rows": pending_match_rows,
+                "reason_code": "pending_store_match" if pending_match_rows else "catalog_empty",
+                "message": (
+                    "已读取到库存记录，但 store_id 为 0/空且店名为空，均待匹配店铺后才能补货试算。"
+                    if pending_match_rows
+                    else "当前模式没有可选的店铺、仓库或 SKU。请先导入或接入有效数据，系统不会改用演示 SKU。"
+                ),
                 "meta": inventory.get("meta") or {"mode": mode, "is_mock": False, "completeness": "missing", "missing_fields": ["sku_key"], "source": f"{mode}:inventory", "updated_at": None},
             }
         return {
@@ -1085,7 +1103,81 @@ class SupplyChainRuntime:
             "stores": stores,
             "warehouses": warehouses,
             "skus": rows,
+            "pending_match_rows": pending_match_rows,
             "meta": inventory.get("meta"),
+        }
+
+    def inventory_preview(self, params: dict[str, Any]) -> dict[str, Any]:
+        """按店铺、仓库、SKU 读取标准化库存事实（支持新鲜度与手动刷新，不回退 mock）。"""
+        mode = str(params.get("mode") or params.get("data_mode") or "erp").strip().lower()
+        if mode == "mock":
+            snap = self._snapshot(str(params.get("sku") or "white"), str(params.get("dataset") or "normal"))
+            inv = snap.inventory
+            return {
+                "status": "ok",
+                "mode": "mock",
+                "is_mock": True,
+                "items": [{
+                    "store_id": snap.store_id,
+                    "warehouse_id": snap.warehouse_id,
+                    "sku_key": snap.sku_key,
+                    "quantity": inv.on_hand_available + inv.fba_available + (inv.reserved or 0),
+                    "available": inv.on_hand_available + inv.fba_available,
+                    "reserved": inv.reserved,
+                    "store_match_status": "matched",
+                }],
+                "meta": {"mode": "mock", "source": "mock:demo_replenishment_snapshots", "is_mock": True, "completeness": "complete", "updated_at": to_jsonable(snap.as_of), "missing_fields": []},
+            }
+        from ecommerce_agent_platform.interface.web.adapters.gateway import get_gateway
+        flt: dict[str, Any] = {"limit": int(params.get("limit") or 100), "offset": int(params.get("offset") or 0)}
+        for k in ("store_id", "warehouse_id", "sku_key", "force_refresh"):
+            if params.get(k) not in (None, ""):
+                flt[k] = params[k]
+        env = get_gateway().read("inventory", flt, mode)
+        if env.get("status") == "error":
+            return env
+        return {
+            "status": env.get("status"),
+            "mode": mode,
+            "is_mock": False,
+            "items": list(env.get("data") or []),
+            "meta": env.get("meta"),
+            "reason_code": env.get("reason_code"),
+            "message": env.get("message"),
+        }
+
+    def replenishment_candidates(self, params: dict[str, Any]) -> dict[str, Any]:
+        """自然语言入口：回答「有哪些商品需要补货」，列出已有库存范围与待补充参数，绝不猜值。"""
+        mode = str(params.get("mode") or params.get("data_mode") or "erp").strip().lower()
+        cat = self.catalog({"mode": mode})
+        if cat.get("status") == "error":
+            return cat
+        store_f = str(params.get("store_id") or "").strip()
+        wh_f = str(params.get("warehouse_id") or "").strip()
+        sku_f = str(params.get("sku_key") or "").strip()
+        skus = [
+            row for row in (cat.get("skus") or [])
+            if (not store_f or row.get("store_id") == store_f)
+            and (not wh_f or row.get("warehouse_id") == wh_f)
+            and (not sku_f or row.get("sku_key") == sku_f)
+        ]
+        pending_rows = [
+            row for row in (cat.get("pending_match_rows") or [])
+            if (not wh_f or row.get("warehouse_id") == wh_f)
+            and (not sku_f or row.get("sku_key") == sku_f)
+        ]
+        return {
+            "status": "pending_verification",
+            "mode": mode,
+            "is_mock": mode == "mock",
+            "stores": cat.get("stores") or [],
+            "warehouses": cat.get("warehouses") or [],
+            "candidates": skus[:50],
+            "pending_match_rows": pending_rows[:20],
+            "missing_fields": ["safety_days", "budget_cny", "sales_orders", "shipments", "supplier_quotes"],
+            "next_step": "请先限定 store_id、warehouse_id 与单 SKU（并提供 budget_cny / safety_days），再按需读取销量、在途与报价执行补货计算。",
+            "meta": cat.get("meta"),
+            "message": f"已读取 {len(skus)} 条可选店仓 SKU 组合（另有 {len(pending_rows)} 条待匹配店铺记录）。需指定店仓与预算后按单 SKU 核算补货。",
         }
 
     def _combination_allowed(self, mode: str, store_id: str, warehouse_id: str, sku_key: str) -> dict[str, Any] | None:

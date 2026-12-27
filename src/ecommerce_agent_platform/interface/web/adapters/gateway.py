@@ -14,6 +14,7 @@ from .normalize import (
     extract_items,
     normalize_ad_traffic,
     normalize_fx_history,
+    normalize_inventory_rows,
     normalize_returns,
     normalize_sales_order_lines,
 )
@@ -21,7 +22,23 @@ from .pagination import page_completeness, parse_limit, parse_offset, require_sa
 from .registry import get_data_service, get_erp_read_client
 
 DATASET_PATHS = {
+    "health": "/api/health",
+    "me": "/api/v1/me",
+    "products": "/api/v1/products",
+    "inventory": "/api/v1/inventory",
+    "stock_balances": "/api/v1/stock/balances",
+    "stock_transfers": "/api/v1/stock/transfers",
+    "shipments": "/api/v1/shipments",
+    "suppliers": "/api/v1/suppliers",
+    "supplier_quotes": "/api/v1/supplier-quotes",
+    "replenishment": "/api/v1/replenishment",
+    "sales_orders": "/api/v1/sales-orders",
     "sales_report": "/api/v1/sales-report",
+    "dashboard": "/api/v1/dashboard",
+    "purchase_orders": "/api/v1/purchase-orders",
+    "approvals": "/api/v1/approvals",
+    "audit_logs": "/api/v1/audit-logs",
+    "inventory_aging": "/api/v1/inventory-aging",
     "exchange_rates": "/api/v1/exchange-rates",
     "exchange_rates_history": "/api/v1/exchange-rates/history",
     "commercial_invoices": "/api/v1/commercial-invoices",
@@ -30,8 +47,6 @@ DATASET_PATHS = {
     "ad_traffic": "/api/v1/ad-traffic",
     "ad_report": "/api/v1/ad-report",
     "sales_returns": "/api/v1/sales-returns",
-    "sales_orders": "/api/v1/sales-orders",
-    "inventory": "/api/v1/inventory",
 }
 
 UNVERIFIED_DATASETS = frozenset({
@@ -153,9 +168,14 @@ class DataGateway:
         service = self._data_service if self._data_service is not None else get_data_service()
         client = self._erp_client if self._erp_client is not None else get_erp_read_client()
         raw: Any
+        force_refresh = bool(filters.pop("force_refresh", False))
         try:
             if service is not None:
-                result = service.read(dataset, filters, "erp")
+                try:
+                    result = service.read(dataset, filters, "erp", use_cache=True, force_refresh=force_refresh)
+                except TypeError:
+                    # 兼容仅实现 read(dataset, filters, mode) 的测试替身
+                    result = service.read(dataset, filters, "erp")
                 if isinstance(result, dict) and result.get("status") in {"error", "stop"}:
                     result = dict(result)
                     result.setdefault("meta", {})
@@ -185,6 +205,24 @@ class DataGateway:
                     status = result.get("status") or "ok"
                     if dataset in UNVERIFIED_DATASETS and status == "ok":
                         status = "pending_verification"
+                    extra_meta = {
+                        k: meta[k]
+                        for k in (
+                            "total",
+                            "pages_fetched",
+                            "returned_count",
+                            "dedup_removed",
+                            "from_cache",
+                            "cached_at",
+                            "expires_at",
+                            "freshness",
+                            "sync_state",
+                            "preserved_previous_complete",
+                            "last_error_code",
+                        )
+                        if k in meta
+                    }
+                    extra_meta["erp_label"] = "教学 ERP"
                     return envelope(
                         status=status,
                         data=normalized,
@@ -199,6 +237,7 @@ class DataGateway:
                             "接口 18–26 无原始实测记录，字段按文档假设解析，待联调核实。"
                             if dataset in UNVERIFIED_DATASETS else None
                         ),
+                        extra_meta=extra_meta,
                     )
                 raw = result
             elif client is not None:
@@ -272,6 +311,8 @@ class DataGateway:
             return normalize_ad_traffic(rows, source=source, is_mock=is_mock)
         if dataset == "sales_returns":
             return normalize_returns(rows, source=source, is_mock=is_mock)
+        if dataset == "inventory":
+            return normalize_inventory_rows(rows, source=source, is_mock=is_mock)
         if dataset == "exchange_rates_history":
             return normalize_fx_history(rows, source=source, is_mock=is_mock)
         return rows, []

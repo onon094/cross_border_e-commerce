@@ -136,6 +136,13 @@ class Handler(BaseHTTPRequestHandler):
                            {"Content-Disposition": f'attachment; filename="product_research_{ds}.md"'})
             elif path == "/api/supply-chain/catalog":
                 self._json(svc.SUPPLY.catalog(params))
+            elif path == "/api/supply-chain/inventory":
+                self._json(svc.SUPPLY.inventory_preview(params))
+            elif path == "/api/supply-chain/candidates":
+                self._json(svc.SUPPLY.replenishment_candidates(params))
+            elif path == "/api/erp/status":
+                from .bootstrap import erp_bootstrap_status
+                self._json(erp_bootstrap_status())
             elif path == "/api/supply-chain/state":
                 self._json(svc.SUPPLY.state())
             elif path == "/api/supply-chain/audit":
@@ -262,6 +269,24 @@ class Handler(BaseHTTPRequestHandler):
                 from .chat_api import handle_chat
                 payload, status = handle_chat(body)
                 self._json(payload, status)
+            elif path == "/api/erp/probe":
+                from .bootstrap import probe_erp_connection
+                sku = str(body.get("sku_key") or "").strip() or None
+                self._json(probe_erp_connection(single_sku=sku))
+            elif path == "/api/erp/refresh":
+                from .adapters.gateway import get_gateway
+                ds = str(body.get("dataset") or "inventory").strip()
+                flt = dict(body.get("filters") or {}) if isinstance(body.get("filters"), dict) else {}
+                flt["force_refresh"] = True
+                self._json(get_gateway().read(ds, flt, "erp"))
+            elif path == "/api/erp/toggle":
+                from .bootstrap import set_erp_enabled
+                if not isinstance(body.get("enabled"), bool):
+                    raise svc.ApiError("enabled 必须为布尔值")
+                self._json(set_erp_enabled(body["enabled"]))
+            elif path == "/api/erp/clear":
+                from .bootstrap import clear_erp_credentials
+                self._json(clear_erp_credentials())
             elif path == "/api/supply-chain/replenishment":
                 self._json(svc.SUPPLY.replenishment(body))
             elif path == "/api/supply-chain/suppliers":

@@ -182,15 +182,25 @@ def _sum_inventory_scope(
     """统计指定库存口径（local / fba）的可售量与预留量（reserved = quantity - available）。"""
     matched: list[dict[str, Any]] = []
     for row in rows:
-        if row.get("sku") != sku_key:
+        row_sku = row.get("sku_key") if row.get("sku_key") not in (None, "") else row.get("sku")
+        if row_sku != sku_key:
             continue
-        row_wh = row.get("warehouse_name")
-        if row_wh is not None and row_wh != warehouse_id:
-            continue
+        explicit_wh_id = row.get("warehouse_id")
+        row_wid = row.get("wid")
+        row_wh_name = row.get("warehouse_name")
+        wh_present = any(v not in (None, "") for v in (explicit_wh_id, row_wid, row_wh_name))
+        if wh_present:
+            wh_match = (
+                (explicit_wh_id not in (None, "") and str(explicit_wh_id) == warehouse_id)
+                or (row_wid not in (None, "") and str(row_wid) == warehouse_id)
+                or (row_wh_name not in (None, "") and str(row_wh_name) == warehouse_id)
+            )
+            if not wh_match:
+                continue
         row_store_id = row.get("store_id")
         row_store_name = row.get("store_name")
         if row_store_id is not None or row_store_name is not None:
-            id_match = row_store_id is not None and str(row_store_id) == store_id
+            id_match = row_store_id is not None and str(row_store_id) not in ("", "0") and str(row_store_id) == store_id
             name_match = row_store_name is not None and str(row_store_name) == store_id
             if not (id_match or name_match):
                 continue

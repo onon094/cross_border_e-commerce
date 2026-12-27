@@ -360,7 +360,11 @@ def profit_from_mode(params: dict[str, Any], fallback) -> dict[str, Any]:
         filters.setdefault("end_date", "2026-12-15")
     orders = get_gateway().read("sales_orders", filters, mode)
     report = get_gateway().read("sales_report", filters, mode)
+    fx_latest = get_gateway().read("exchange_rates", filters, mode)
     fx = get_gateway().read("exchange_rates_history", filters, mode)
+    invoices = get_gateway().read("commercial_invoices", filters, mode)
+    receivables = get_gateway().read("accounts_receivable", filters, mode)
+    payables = get_gateway().read("accounts_payable", filters, mode)
     returns = get_gateway().read("sales_returns", filters, mode)
     ads = get_gateway().read("ad_traffic", filters, mode)
     settlements = get_gateway().read("settlements", filters, mode) if mode == "import" else {
@@ -368,12 +372,16 @@ def profit_from_mode(params: dict[str, Any], fallback) -> dict[str, Any]:
         "data": [],
         "meta": {"mode": mode, "source": "erp:unverified-settlements", "updated_at": None, "completeness": "missing", "is_mock": False, "missing_fields": ["settlements"]},
         "reason_code": "settlements_unverified",
-        "message": "平台结算与费用明细完整性未验证，对账结果待核实。",
+        "message": "缺少平台结算与费用明细，严禁宣称已对账，结果待核实。",
     }
     reads = {
         "sales_orders": orders,
         "sales_report": report,
+        "exchange_rates": fx_latest,
         "exchange_rates_history": fx,
+        "commercial_invoices": invoices,
+        "accounts_receivable": receivables,
+        "accounts_payable": payables,
         "sales_returns": returns,
         "ad_traffic": ads,
         "settlements": settlements,
@@ -389,6 +397,7 @@ def profit_from_mode(params: dict[str, Any], fallback) -> dict[str, Any]:
                 error_detail_code=detail_code,
             )
             err["recommendations_blocked"] = True
+            err["reconciled"] = False
             err["sources"] = {k: {"status": v.get("status"), "meta": v.get("meta"), "message": v.get("message")} for k, v in reads.items()}
             return err
 
@@ -406,6 +415,13 @@ def profit_from_mode(params: dict[str, Any], fallback) -> dict[str, Any]:
     payload["bridge"]["status"] = analyzed.bridge.status.value
     payload["engine"] = "ProfitReconciliationService.analyze_bundle"
     payload["data_mode"] = mode
+    payload["finance_records"] = {
+        "exchange_rates_count": len(fx_latest.get("data") or []) if isinstance(fx_latest.get("data"), list) else 0,
+        "commercial_invoices_count": len(invoices.get("data") or []) if isinstance(invoices.get("data"), list) else 0,
+        "accounts_receivable_count": len(receivables.get("data") or []) if isinstance(receivables.get("data"), list) else 0,
+        "accounts_payable_count": len(payables.get("data") or []) if isinstance(payables.get("data"), list) else 0,
+    }
+    payload["reconciled"] = bool(settlements.get("status") == "ok" and analyzed.status.value == "ok")
     completeness = "complete"
     missing_fields: list[str] = []
     for result in reads.values():
@@ -422,7 +438,7 @@ def profit_from_mode(params: dict[str, Any], fallback) -> dict[str, Any]:
             payload["status"] = "pending_verification"
     payload["meta"] = {
         "mode": mode,
-        "source": f"{mode}:sales_orders+sales_report+exchange_rates_history+sales_returns+ad_traffic",
+        "source": f"{mode}:sales_orders+sales_report+exchange_rates+invoices+ar+ap+sales_returns+ad_traffic",
         "updated_at": (orders.get("meta") or {}).get("updated_at"),
         "completeness": completeness,
         "is_mock": False,

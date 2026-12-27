@@ -47,11 +47,19 @@ class DataService:
         sqlite_store: SqliteDataStore | None = None,
         adapters: Mapping[tuple[str, str], DatasetAdapter] | None = None,
         mode_handlers: Mapping[str, DatasetAdapter] | None = None,
+        tenant_id: str = "default",
+        account_id: str = "default",
+        cache_ttl_seconds: int = 300,
+        erp_enabled: bool = True,
     ) -> None:
         self._erp_client = erp_client
         self._sqlite_store = sqlite_store
         self._adapters: dict[tuple[str, str], DatasetAdapter] = {}
         self._mode_handlers: dict[str, DatasetAdapter] = {}
+        self._tenant_id = (tenant_id or getattr(erp_client, "tenant_id", "default") or "default").strip() or "default"
+        self._account_id = (account_id or getattr(erp_client, "account_id", "default") or "default").strip() or "default"
+        self._cache_ttl_seconds = max(1, int(cache_ttl_seconds))
+        self._erp_enabled = bool(erp_enabled)
 
         if adapters:
             for (ds, mode), handler in adapters.items():
@@ -59,6 +67,29 @@ class DataService:
         if mode_handlers:
             for mode, handler in mode_handlers.items():
                 self.register_mode_handler(mode, handler)
+
+    @property
+    def tenant_id(self) -> str:
+        return self._tenant_id
+
+    @property
+    def account_id(self) -> str:
+        return self._account_id
+
+    @property
+    def erp_enabled(self) -> bool:
+        return self._erp_enabled
+
+    def set_erp_enabled(self, enabled: bool) -> None:
+        self._erp_enabled = bool(enabled)
+
+    def sync_status_summary(self) -> list[dict[str, Any]]:
+        if self._sqlite_store is None:
+            return []
+        return self._sqlite_store.list_snapshots_summary(
+            tenant_id=self._tenant_id,
+            account_id=self._account_id,
+        )
 
     def register_adapter(self, dataset: str, mode: str, handler: DatasetAdapter) -> None:
         """注册指定 (dataset, mode) 的读取适配器（供 SWE 财务/广告/退货/导入模块接入）。"""
@@ -80,11 +111,22 @@ class DataService:
         *,
         use_cache: bool = False,
         cache_only: bool = False,
+        force_refresh: bool = False,
     ) -> dict[str, Any]:
         """按统一信封读取指定 dataset 与 mode 的数据（绝不自动降级到 mock）。"""
         norm_ds = normalize_dataset_name(dataset)
         valid_mode = validate_mode(mode)
         norm_filters = normalize_filters(filters)
+
+        if valid_mode == "erp" and not self._erp_enabled and not cache_only:
+            return self._error_and_audit(
+                dataset=norm_ds,
+                mode="erp",
+                source=f"erp:{norm_ds}",
+                reason_code="erp_disabled",
+                error_detail_code="erp_disabled",
+                message="教学 ERP 数据源已停用，未发起请求且未回退模拟数据。",
+            )
 
         if cache_only:
             if self._sqlite_store is None:
@@ -95,7 +137,14 @@ class DataService:
                     reason_code="cache_unavailable",
                     message="未配置 SQLite 缓存存储，无法读取缓存",
                 )
-            cached = self._sqlite_store.get_cached(norm_ds, valid_mode, norm_filters)
+            is_default_scope = self._tenant_id == "default" and self._account_id == "default"
+            cached = self._sqlite_store.get_snapshot(
+                tenant_id=self._tenant_id,
+                account_id=self._account_id,
+                dataset=norm_ds,
+                mode=valid_mode,
+                filters=norm_filters,
+            ) or (self._sqlite_store.get_cached(norm_ds, valid_mode, norm_filters) if is_default_scope else None)
             if cached is None:
                 return self._error_and_audit(
                     dataset=norm_ds,
@@ -106,6 +155,23 @@ class DataService:
                 )
             self._audit_read(norm_ds, valid_mode, cached, action="read_cache")
             return cached
+
+        if (
+            valid_mode == "erp"
+            and use_cache
+            and not force_refresh
+            and self._sqlite_store is not None
+        ):
+            snap = self._sqlite_store.get_snapshot(
+                tenant_id=self._tenant_id,
+                account_id=self._account_id,
+                dataset=norm_ds,
+                mode="erp",
+                filters=norm_filters,
+            )
+            if snap is not None and (snap.get("meta") or {}).get("freshness") == "fresh":
+                self._audit_read(norm_ds, "erp", snap, action="read_cache_fresh")
+                return snap
 
         # 1. 优先命中 SWE 或外部模块显式注册的 (dataset, mode) 适配器
         adapter = self._adapters.get((norm_ds, valid_mode))
@@ -172,6 +238,16 @@ class DataService:
             envelope = validate_envelope(raw_envelope, expected_mode=mode)
         except ErpReadOnlyError as exc:
             detail_code = filter_error_detail_code(getattr(exc, "error_detail_code", None))
+            if self._sqlite_store is not None and mode == "erp":
+                self._sqlite_store.mark_snapshot_stale(
+                    tenant_id=self._tenant_id,
+                    account_id=self._account_id,
+                    dataset=dataset,
+                    mode=mode,
+                    filters=filters,
+                    error_code=detail_code or exc.reason_code,
+                    error_message=str(exc),
+                )
             return self._error_and_audit(
                 dataset=dataset,
                 mode=mode,
@@ -181,6 +257,16 @@ class DataService:
                 message=str(exc),
             )
         except Exception as exc:
+            if self._sqlite_store is not None and mode == "erp":
+                self._sqlite_store.mark_snapshot_stale(
+                    tenant_id=self._tenant_id,
+                    account_id=self._account_id,
+                    dataset=dataset,
+                    mode=mode,
+                    filters=filters,
+                    error_code="adapter_error",
+                    error_message=type(exc).__name__,
+                )
             return self._error_and_audit(
                 dataset=dataset,
                 mode=mode,
@@ -189,8 +275,36 @@ class DataService:
                 message=f"数据读取失败：{type(exc).__name__}：{exc}",
             )
 
-        if use_cache and self._sqlite_store is not None and envelope["status"] in ("ok", "pending_verification"):
-            self._sqlite_store.put_cached(dataset, filters, envelope)
+        if use_cache and self._sqlite_store is not None:
+            if envelope["status"] in ("ok", "pending_verification"):
+                if self._tenant_id == "default" and self._account_id == "default":
+                    self._sqlite_store.put_cached(dataset, filters, envelope)
+                snap_info = self._sqlite_store.upsert_snapshot(
+                    tenant_id=self._tenant_id,
+                    account_id=self._account_id,
+                    dataset=dataset,
+                    filters=filters,
+                    envelope=envelope,
+                    ttl_seconds=self._cache_ttl_seconds,
+                )
+                envelope = dict(envelope)
+                meta = dict(envelope.get("meta") or {})
+                meta["from_cache"] = False
+                meta["freshness"] = "live" if snap_info["sync_state"] == "ok" else snap_info["sync_state"]
+                meta["sync_state"] = snap_info["sync_state"]
+                meta["dedup_removed"] = snap_info["dedup_removed"]
+                meta["preserved_previous_complete"] = snap_info["preserved_previous_complete"]
+                envelope["meta"] = meta
+            elif envelope["status"] == "error" and mode == "erp":
+                self._sqlite_store.mark_snapshot_stale(
+                    tenant_id=self._tenant_id,
+                    account_id=self._account_id,
+                    dataset=dataset,
+                    mode=mode,
+                    filters=filters,
+                    error_code=str(envelope.get("reason_code") or "erp_error"),
+                    error_message=str(envelope.get("message") or "读取失败"),
+                )
         self._audit_read(dataset, mode, envelope, action="read")
         return envelope
 
@@ -284,3 +398,27 @@ def build_erp_data_service_from_env(
     )
     erp_client = ErpReadOnlyClient(auth_config=auth_config)
     return DataService(erp_client=erp_client, sqlite_store=sqlite_store)
+
+
+def build_erp_data_service_from_profile(
+    profile: Any,
+    *,
+    sqlite_store: SqliteDataStore | None = None,
+    http_sender: Any | None = None,
+) -> DataService:
+    """按 DPAPI 解密后的 ErpProfile 装配隔离租户/账号的 DataService（不主动联网）。"""
+    auth_config = profile.to_auth_config()
+    erp_client = ErpReadOnlyClient(
+        auth_config=auth_config,
+        http_sender=http_sender,
+        tenant_id=profile.tenant_id,
+        account_id=profile.account_scope_id,
+    )
+    return DataService(
+        erp_client=erp_client,
+        sqlite_store=sqlite_store,
+        tenant_id=profile.tenant_id,
+        account_id=profile.account_scope_id,
+        cache_ttl_seconds=profile.cache_ttl_seconds,
+        erp_enabled=bool(profile.enabled),
+    )

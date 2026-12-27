@@ -1447,9 +1447,14 @@ async function loadResearch(){
   try { LIVE.research[S.ds] = await apiPost("/api/product-research", body); LIVE.researchErr = null; }
   catch (e){ LIVE.researchErr = e.message; if (e.status !== 400) LIVE.research[S.ds] = null; }
 }
+async function loadErpStatus(){
+  try { LIVE.erpStatus = await api("/api/erp/status"); }
+  catch (e){ LIVE.erpStatus = { configured:false, enabled:false, category:"状态读取失败", message:e.message }; }
+}
 async function loadSupplyCatalog(){
   const mode = S.dataMode || "mock";
   if (mode === "mock"){ LIVE.supplyCatalog = null; return; }
+  if (mode === "erp" && typeof loadErpStatus === "function") await loadErpStatus();
   try { LIVE.supplyCatalog = await api("/api/supply-chain/catalog?mode=" + encodeURIComponent(mode)); }
   catch (e){ LIVE.supplyCatalog = { status:"error", message: e.message, stores:[], warehouses:[], skus:[] }; }
 }
@@ -1551,9 +1556,11 @@ function metaBanner(meta, message){
   if (!meta) return "";
   const mock = meta.is_mock ? " · 模拟数据" : "";
   const erp = meta.mode === "erp" ? " · 教学 ERP（非商家正式领星账号）" : "";
+  const fresh = meta.freshness ? ' · 新鲜度 <code>' + esc(meta.freshness === "fresh" ? "缓存有效" : (meta.freshness === "stale" ? "缓存已过期" : (meta.freshness === "live" ? "实时" : meta.freshness))) + '</code>' : "";
+  const cnt = (meta.returned_count !== undefined && meta.returned_count !== null) ? ' · 条数 <code>' + esc(meta.returned_count) + '</code>' : "";
   return '<div class="callout info mb" id="dataMetaBanner"><b>数据来源</b> · 模式 <code>' + esc(meta.mode || S.dataMode) + '</code>' + erp + mock +
     ' · source <code>' + esc(meta.source || "—") + '</code> · 更新时间 ' + esc(meta.updated_at || "未知") +
-    ' · 完整性 <code>' + esc(meta.completeness || "未知") + '</code>' +
+    ' · 完整性 <code>' + esc(meta.completeness || "未知") + '</code>' + fresh + cnt +
     (message ? '<div class="small mt">' + esc(message) + '</div>' : "") + '</div>';
 }
 async function loadProfit(){
@@ -2252,6 +2259,24 @@ renderTop = function(){
     const bn = $("#banners .banner");
     const modeLabel = ({ mock:"模拟（用户选择）", erp:"教学 ERP", import:"导入报表", online:"在线采集" })[S.dataMode] || S.dataMode;
     if (bn && !isMissing()) bn.innerHTML = '<span class="dot"></span><b>实时接通 Python 业务层 · ' + modeLabel + '</b><span>· 选品 / 供应链 / 利润 / 广告 / 客服由本机服务计算。模拟模式结果标注 is_mock=true；ERP 或导入失败会在页面显示错误，不会自动改用模拟。不下真实订单、不付款、不写真实 ERP、不修改真实广告。</span>';
+    if (S.dataMode === "erp"){
+      const st = LIVE.erpStatus || {};
+      const snapCnt = Array.isArray(st.datasets_summary) ? st.datasets_summary.length : 0;
+      const bar = document.createElement("div");
+      bar.id = "erpStatusBar";
+      bar.className = "banner " + (st.configured && st.enabled ? "live" : "ds");
+      bar.innerHTML = '<span class="dot"></span><b>ERP 状态：' + esc(st.category || "待检测") + '</b>' +
+        '<span>· 授权 <code>' + esc(st.configured ? (st.enabled ? "已加密配置并启用" : "已停用") : "未配置") + '</code>' +
+        ' · 存储 <code>' + esc(st.storage_backend || "无") + '</code>' +
+        ' · 缓存快照 <code>' + esc(snapCnt) + '</code>' +
+        ' · ' + esc(st.message || "") + '（页面不接收任何密钥）</span>' +
+        '<span style="margin-left:auto;display:flex;gap:6px">' +
+        '<button class="btn sm" id="erpProbeBtn">检测连接</button>' +
+        '<button class="btn sm" id="erpRefreshBtn">手动刷新</button>' +
+        '<button class="btn sm" id="erpToggleBtn">' + (st.enabled ? "停用 ERP" : "启用 ERP") + '</button>' +
+        '<button class="btn sm" id="erpClearBtn">清除本机凭据</button></span>';
+      $("#banners").appendChild(bar);
+    }
     const sel = $("#dataModeSel"); if (sel) sel.value = S.dataMode || "mock";
   } else if (LIVE.checked){
     $("#modeText").textContent = "静态回退 · 未连接 Python 后端";
@@ -2267,6 +2292,10 @@ document.addEventListener("click", async (e) => {
   const stop = () => { e.stopImmediatePropagation(); e.preventDefault(); };
   if (t.dataset.page){ stop(); if (t.dataset.page === "chat"){ location.href = "/chat/"; return; } S.page = t.dataset.page; await loadPage(); render(); window.scrollTo(0,0); return; }
   if (t.dataset.ds){ stop(); S.ds = t.dataset.ds; S.pfSel = null; await loadPage(); if (S.page !== "supply") await loadScState(); render(); toast(S.ds === "missing" ? "已切换到缺数异常阻断集（后端重新计算）" : "已切换到正常演示集（后端重新计算）"); return; }
+  if (t.id === "erpProbeBtn"){ stop(); try { const r = await apiPost("/api/erp/probe", {}); await loadErpStatus(); render(); toast("ERP 只读探针完成：" + (r.status || "error")); } catch (err){ toast("探针失败：" + err.message); } return; }
+  if (t.id === "erpRefreshBtn"){ stop(); try { const r = await apiPost("/api/erp/refresh", { dataset:"inventory", filters:{ limit:100, offset:0 } }); await loadErpStatus(); await loadPage(); render(); toast("ERP 库存手动刷新：" + (r.status || "error")); } catch (err){ toast("刷新失败：" + err.message); } return; }
+  if (t.id === "erpToggleBtn"){ stop(); const next = !(LIVE.erpStatus && LIVE.erpStatus.enabled); try { LIVE.erpStatus = await apiPost("/api/erp/toggle", { enabled: next }); await loadPage(); render(); toast(next ? "已启用教学 ERP" : "已停用教学 ERP（不会回退模拟）"); } catch (err){ toast("切换失败：" + err.message); } return; }
+  if (t.id === "erpClearBtn"){ stop(); try { LIVE.erpStatus = await apiPost("/api/erp/clear", {}); await loadPage(); render(); toast("已清除本机 ERP 加密凭据（DeepSeek 配置保留）"); } catch (err){ toast("清除失败：" + err.message); } return; }
   if (t.id === "importSubmit"){
     stop();
     const fileEl = $("#importFile");
@@ -2404,7 +2433,7 @@ document.addEventListener("change", async (e) => {
   if (el.id === "aprUnauth"){ S.aprUnauth = el.checked; return; }
   if (el.id === "siteSel"){ e.stopImmediatePropagation(); S.site = el.value; await loadPage(); render(); return; }
   if (el.id === "storeSel"){ e.stopImmediatePropagation(); S.store = el.value; await loadPage(); render(); return; }
-  if (el.id === "dataModeSel"){ e.stopImmediatePropagation(); S.dataMode = el.value; S.scSkuKey = ""; S.scWarehouse = ""; S.scSafetyDays = ""; S.store = (el.value === "mock") ? "store-A" : ""; LIVE.research = {}; LIVE.supply = null; LIVE.supplyCatalog = null; LIVE.profit = null; LIVE.ads = null; LIVE.cs = null; LIVE.researchErr = null; LIVE.supplyErr = null; LIVE.profitErr = null; LIVE.adsErr = null; LIVE.csErr = null; await loadPage(); render(); toast(S.dataMode === "mock" ? "已切换到模拟模式（结果标注为模拟）" : "已切换数据模式：" + S.dataMode); return; }
+  if (el.id === "dataModeSel"){ e.stopImmediatePropagation(); S.dataMode = el.value; S.scSkuKey = ""; S.scWarehouse = ""; S.scSafetyDays = ""; S.store = (el.value === "mock") ? "store-A" : ""; LIVE.research = {}; LIVE.supply = null; LIVE.supplyCatalog = null; LIVE.profit = null; LIVE.ads = null; LIVE.cs = null; LIVE.researchErr = null; LIVE.supplyErr = null; LIVE.profitErr = null; LIVE.adsErr = null; LIVE.csErr = null; if (el.value === "erp") await loadErpStatus(); await loadPage(); render(); toast(S.dataMode === "mock" ? "已切换到模拟模式（结果标注为模拟）" : "已切换数据模式：" + S.dataMode); return; }
   if (el.id === "scStoreSel"){ e.stopImmediatePropagation(); S.store = el.value; S.scWarehouse = ""; S.scSkuKey = ""; await loadSupply(); render(); return; }
   if (el.id === "scWarehouseSel"){ e.stopImmediatePropagation(); S.scWarehouse = el.value; S.scSkuKey = ""; await loadSupply(); render(); return; }
   if (el.id === "scSkuKeySel"){ e.stopImmediatePropagation(); S.scSkuKey = el.value; await loadSupply(); render(); return; }

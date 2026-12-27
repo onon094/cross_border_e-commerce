@@ -334,7 +334,11 @@
             const parts = [String(name)];
             const srcMode = source.source_mode || "";
             if (srcMode) parts.push(srcMode);
+            else if (source.freshness === "stale") parts.push("缓存（已过期）");
+            else if (source.freshness === "fresh" && source.cached === true) parts.push("缓存（有效）");
             else if (source.cached === true) parts.push("缓存");
+            else if (source.from_cache === true) parts.push("缓存");
+            else if (source.freshness === "live") parts.push("实时");
             if (source.status) parts.push(statusLabel(source.status));
             if (source.error_code && source.error_code !== "ok") parts.push(`错误码：${source.error_code}`);
             if (source.updated_at) parts.push(`采集时间：${source.updated_at}`);

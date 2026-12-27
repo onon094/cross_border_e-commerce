@@ -20,6 +20,7 @@ import math
 import os
 import socket
 import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -278,7 +279,36 @@ def _default_send(
         raise ErpAuthNetworkError("认证请求网络连接失败", detail_code="erp_network_error") from None
 
 
-def _parse_access_token(status_code: int, raw_body: bytes) -> str:
+@dataclass(frozen=True)
+class ErpAccessToken:
+    """内存态 OAuth 访问令牌（隐藏令牌值，支持按 expires_in 提前续期）。"""
+
+    access_token: str = field(repr=False)
+    expires_in: int | None
+    fetched_at_monotonic: float
+    token_type: str = "Bearer"
+
+    def is_expiring(self, *, now_monotonic: float | None = None, skew_seconds: float | None = None) -> bool:
+        if self.expires_in is None:
+            return False
+        now = time.monotonic() if now_monotonic is None else now_monotonic
+        skew = min(60.0, max(1.0, self.expires_in * 0.1)) if skew_seconds is None else max(0.0, float(skew_seconds))
+        effective_ttl = max(0.0, float(self.expires_in) - skew)
+        return (now - self.fetched_at_monotonic) >= effective_ttl
+
+    def __repr__(self) -> str:
+        return (
+            f"ErpAccessToken(token_type={self.token_type!r}, "
+            f"expires_in={self.expires_in!r}, access_token='<redacted>')"
+        )
+
+
+def _parse_access_token_bundle(
+    status_code: int,
+    raw_body: bytes,
+    *,
+    now_monotonic: float | None = None,
+) -> ErpAccessToken:
     """严格校验 HTTP 200、code 为数字 0（排除布尔值）且 data.access_token 为非空白字符串。"""
     if 300 <= status_code < 400:
         raise ErpAuthNetworkError(f"认证请求收到重定向响应（HTTP {status_code}），已禁止跟随")
@@ -311,7 +341,25 @@ def _parse_access_token(status_code: int, raw_body: bytes) -> str:
     if type(token) is not str or not token.strip():
         raise ErpAuthResponseError("认证响应缺少有效的 data.access_token")
 
-    return token
+    raw_expires = data.get("expires_in")
+    expires_in: int | None = None
+    if type(raw_expires) is int and raw_expires > 0:
+        expires_in = raw_expires
+    elif type(raw_expires) is str and raw_expires.strip().isdigit() and int(raw_expires.strip()) > 0:
+        expires_in = int(raw_expires.strip())
+
+    raw_type = data.get("token_type")
+    token_type = raw_type.strip() if (type(raw_type) is str and raw_type.strip()) else "Bearer"
+    return ErpAccessToken(
+        access_token=token,
+        expires_in=expires_in,
+        fetched_at_monotonic=time.monotonic() if now_monotonic is None else now_monotonic,
+        token_type=token_type,
+    )
+
+
+def _parse_access_token(status_code: int, raw_body: bytes) -> str:
+    return _parse_access_token_bundle(status_code, raw_body).access_token
 
 
 class ErpAuthClient:
@@ -340,8 +388,8 @@ class ErpAuthClient:
             f"timeout_seconds={self._config.timeout_seconds!r})"
         )
 
-    def fetch_access_token(self) -> str:
-        """发送 POST JSON 认证请求并返回 access_token（仅在内存中返回）。"""
+    def fetch_token_bundle(self, *, now_monotonic: float | None = None) -> ErpAccessToken:
+        """发送 POST JSON 认证请求并返回含 expires_in 的内存令牌对象。"""
         ssl_context = _build_ssl_context(self._config.ca_bundle)
         body = json.dumps(
             {
@@ -364,4 +412,8 @@ class ErpAuthClient:
             timeout=self._config.timeout_seconds,
             ssl_context=ssl_context,
         )
-        return _parse_access_token(status_code, raw_body)
+        return _parse_access_token_bundle(status_code, raw_body, now_monotonic=now_monotonic)
+
+    def fetch_access_token(self) -> str:
+        """发送 POST JSON 认证请求并返回 access_token（仅在内存中返回）。"""
+        return self.fetch_token_bundle().access_token

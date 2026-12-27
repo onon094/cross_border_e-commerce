@@ -24,6 +24,10 @@ ALLOWED_ERROR_DETAIL_CODES = frozenset({
     "erp_permission_denied",
     "erp_response_error",
     "erp_forbidden_path",
+    "erp_rate_limited",
+    "erp_disabled",
+    "erp_cert_unconfirmed",
+    "erp_stale_cache",
 })
 
 

@@ -53,6 +53,12 @@ def _system_prompt(mode: str, external_modes: bool) -> str:
             '{"summary_points":[{"statement":"简洁定性结论（不含自由数字、排名数字、差价数字、HTTP码或省略主语的比价词如更便宜/差价）","evidence_refs":["ASIN:..."],"claims":[]}],"notes":"可选定性补充（不含自由数字）"}。'
             "允许引用仅限工具结果中的 ASIN:...、DETAIL:... 及趋势有效时的 TREND:google_trends；严禁编造利润、销量或未抓到的评论。"
         )
+    elif mode == "erp" and external_modes:
+        mode_rule = (
+            "\n- 当前为已授权的教学 ERP 只读模式（erp）：无需 simulation_selected，可直接调用供应链、利润、广告、客服工具查询脱敏 ERP 数据。"
+            "优先支持：有哪些商品需要补货（list_replenishment_candidates）→ 限定店仓查库存（inventory_preview）→ 追问单 SKU 计算依据（replenishment_preview）。"
+            "缺关键字段时如实返回已有事实与缺项，不得编造或改用模拟数据；禁止下单、审批、退款、发消息或修改广告；清楚说明来源、缓存/实时状态与数据时间。"
+        )
     elif mode == "mock":
         mode_rule = (
             "\n- 当前为用户主动选择的本地模拟模式（mock）：允许读取本地模拟 fixture，结果必须清楚标成模拟数据，不能把模拟数据说成实时数据。"
@@ -300,6 +306,8 @@ class AgentOrchestrator:
                 status = "completed"
                 if any(trace.status == "suggestion_only" for trace in traces):
                     status = "suggestion_only"
+                elif mode == "erp" and any(trace.status == "pending_verification" for trace in traces):
+                    status = "pending_verification"
                 return self._response(
                     status,
                     safe_content,
@@ -533,6 +541,9 @@ class AgentOrchestrator:
             return True
         if trace.tool_name == "agent_product_research" and trace.status == "pending_verification":
             # Amazon 实时/缓存成功而趋势等源受限时，保留商品卡、来源和采集时间，交由 _finalize_online_research_reply 输出待核实结果
+            return False
+        if trace.mode == "erp" and trace.status == "pending_verification":
+            # 教学 ERP 只读部分数据/缺字段场景保留已有事实与缺项，交由模型或摘要如实展示（不视作整次失败）
             return False
         result = trace.result if isinstance(trace.result, dict) else {}
         if result.get("status") == "error" or result.get("recommendations_blocked") is True:
