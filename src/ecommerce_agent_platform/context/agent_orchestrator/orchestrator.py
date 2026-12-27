@@ -65,9 +65,12 @@ def _system_prompt(mode: str, external_modes: bool) -> str:
             "若编号以临时标识（如 SKU_REF_001）提供，必须原样传入 sku_key 参数，不要改写；"
             "查得库存时必须保留零值（0）并明确展示总量（quantity）、可用量（available）、预留量（reserved）、数据更新时间（updated_at）和来源（source）；"
             "store_id 为空或 pending_store_match 时必须明确提示店铺缺失/未绑定；缺销量等字段仅阻止补货建议。"
-            "财务与广告路由铁律：问近期整体销售/利润或“对比近期利润与广告费用”时，不要编造店铺或日期，直接调用 agent_profit_reconciliation（无筛选条件读取聚合报表 sales_report/ad_report/exchange_rates），"
-            "并可同步调用 agent_advertising_operations(operation=diagnose) 核对广告汇总（ad_report_summary）与近期窗口明细（ad_traffic）；"
-            "必须如实区分汇总口径与窗口明细、保留原始币种与缺项（如缺少 settlements/广告费分摊依据/订单窄范围），严禁混币种相加、把汇总广告费挂到单笔订单、宣称已对账或编造净利润/扩量建议。"
+            "财务与广告路由铁律："
+            "1) 单问广告费用（如“最近广告费用是多少？”或指定期间广告费）时，仅调用 agent_advertising_operations(operation=diagnose)，严禁额外调用 agent_profit_reconciliation；"
+            "2) 问近期销售与利润（如“查询近期销售和利润情况”）或指定店/日期的汇总概览时，调用 agent_profit_reconciliation（不编造店铺或日期，默认近 7 天并返回起止日）；"
+            "3) 仅在问“对比近期利润与广告费用”等跨模块对比时，才同时调用两者或使用同期 sales_report_summary 与 ad_report_summary；"
+            "4) 回答须首行明确所查起止日期（如 2026-12-21 至 2026-12-27，默认近 7 天或显式指定）与店铺范围；窗口为空时必须说明“该期间无记录，不代表花费为 0”，严禁拿 historical_reference 全量历史金额冒充近期结果；"
+            "5) 仅在同期、同店铺、同币种且成本/费用/结算完整时才可比较净利润与广告费；否则明确列出缺项，严禁把销售额当利润、混币种相加、把汇总广告费挂到单笔订单、宣称已对账或编造净利润/扩量建议。"
             "未配置 ERP 或 ERP 失败时如实报错，绝不改用报表导入或模拟数据；禁止下单、审批、退款、发消息或修改广告。"
         )
     elif mode == "import" and external_modes:

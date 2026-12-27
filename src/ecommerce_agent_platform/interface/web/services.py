@@ -1029,7 +1029,14 @@ class SupplyChainRuntime:
                 "meta": {"mode": "online", "source": "online:supply_chain", "is_mock": False, "completeness": "missing", "updated_at": None, "missing_fields": []},
             }
         from ecommerce_agent_platform.interface.web.adapters.gateway import get_gateway
-        inventory = get_gateway().read("inventory", {"limit": 200, "offset": 0}, mode)
+        inv_filters: dict[str, Any] = {"limit": 100, "offset": 0}
+        store_f = str(params.get("store_id") or "").strip()
+        wh_f = str(params.get("warehouse_id") or "").strip()
+        if store_f:
+            inv_filters["store_id"] = store_f
+        if wh_f:
+            inv_filters["warehouse_id"] = wh_f
+        inventory = get_gateway().read("inventory", inv_filters, mode)
         if inventory.get("status") == "error":
             err_meta = inventory.get("meta") or {"mode": mode, "is_mock": False, "completeness": "missing", "missing_fields": [], "source": f"{mode}:inventory", "updated_at": None}
             err_payload: dict[str, Any] = {
@@ -1061,6 +1068,17 @@ class SupplyChainRuntime:
                 range_desc = f"已读取 {returned_count}/{total_count} 条（分页未读完）"
             else:
                 range_desc = f"已读取 {returned_count} 条（总数未知，分页未读完）"
+            observed_stores: list[str] = []
+            observed_warehouses: list[str] = []
+            for row in list(inventory.get("data") or []):
+                if not isinstance(row, dict):
+                    continue
+                s_name = str(row.get("store_name") or row.get("store_id") or "").strip()
+                w_name = str(row.get("warehouse_name") or row.get("warehouse_id") or row.get("wid") or "").strip()
+                if s_name and s_name not in {"0", "None"} and s_name not in observed_stores:
+                    observed_stores.append(s_name)
+                if w_name and w_name not in observed_warehouses:
+                    observed_warehouses.append(w_name)
             return {
                 "status": "error",
                 "mode": mode,
@@ -1068,7 +1086,10 @@ class SupplyChainRuntime:
                 "stores": [],
                 "warehouses": [],
                 "skus": [],
+                "observed_stores": observed_stores[:20],
+                "observed_warehouses": observed_warehouses[:20],
                 "catalog_empty": False,
+                "max_pages_cap": 10,
                 "fetched_range": {
                     "returned_count": returned_count,
                     "total": total_count,
@@ -1076,7 +1097,7 @@ class SupplyChainRuntime:
                     "complete": False,
                 },
                 "reason_code": "catalog_incomplete",
-                "message": f"库存目录分页未读完：{range_desc}，并非没有商品。不能把已读范围当作完整可选目录，已停止补货建议。",
+                "message": f"库存目录分页未读完：{range_desc}，并非没有商品。不能把已读范围当作完整可选目录，已停止补货建议；请限定店铺/仓库或指定具体 SKU 后重试。",
                 "meta": inv_meta,
             }
         rows = []
@@ -1107,6 +1128,12 @@ class SupplyChainRuntime:
             if warehouse_id not in warehouses:
                 warehouses.append(warehouse_id)
             item = {"store_id": store_id, "warehouse_id": warehouse_id, "sku_key": sku_key}
+            store_name_val = str(row.get("store_name") or "").strip()
+            wh_name_val = str(row.get("warehouse_name") or "").strip()
+            if store_name_val:
+                item["store_name"] = store_name_val
+            if wh_name_val:
+                item["warehouse_name"] = wh_name_val
             if item not in rows:
                 rows.append(item)
         if not rows:
@@ -1267,19 +1294,24 @@ class SupplyChainRuntime:
                 "warehouse_id": wh_f or None,
                 "sku_key": sku_f,
             })
-        cat = self.catalog({"mode": mode})
+        cat_params: dict[str, Any] = {"mode": mode}
+        if store_f:
+            cat_params["store_id"] = store_f
+        if wh_f:
+            cat_params["warehouse_id"] = wh_f
+        cat = self.catalog(cat_params)
         if cat.get("status") == "error":
             if cat.get("reason_code") == "catalog_incomplete":
                 out = dict(cat)
                 out.setdefault("candidates", [])
                 out.setdefault("catalog_empty", False)
-                out["next_step"] = "分页未读完，不能推断全局补货结论。请直接指定具体 SKU 查询库存，或缩小店仓范围后核验。"
+                out["next_step"] = "分页未读完，不能推断全局补货结论。请直接指定具体 SKU 查询库存，或缩小 store_id/warehouse_id 范围后核验。"
                 return out
             return cat
         skus = [
             row for row in (cat.get("skus") or [])
-            if (not store_f or row.get("store_id") == store_f)
-            and (not wh_f or row.get("warehouse_id") == wh_f)
+            if (not store_f or row.get("store_id") == store_f or row.get("store_name") == store_f)
+            and (not wh_f or row.get("warehouse_id") == wh_f or row.get("warehouse_name") == wh_f)
             and (not sku_f or row.get("sku_key") == sku_f)
         ]
         pending_rows = [

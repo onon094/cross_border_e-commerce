@@ -77,6 +77,215 @@ def _filters(params: dict[str, Any]) -> dict[str, Any]:
     return filters
 
 
+def _resolve_erp_period(params: dict[str, Any], *, default_window: bool = False) -> dict[str, Any]:
+    raw_start = str(params.get("start_date") or params.get("period_start") or "").strip()
+    raw_end = str(params.get("end_date") or params.get("period_end") or "").strip()
+    store_raw = str(params.get("store_id") or params.get("store") or "").strip()
+    store_name = None if store_raw in {"", "全部店铺", "all"} else store_raw
+    currency = str(params.get("currency") or "USD").strip().upper() or "USD"
+
+    if raw_start or raw_end:
+        if not (raw_start and raw_end):
+            return {
+                "start_date": raw_start or None,
+                "end_date": raw_end or None,
+                "days": None,
+                "origin": "ambiguous",
+                "store_name": store_name,
+                "currency": currency,
+            }
+        try:
+            start_d = date.fromisoformat(raw_start[:10])
+            end_d = date.fromisoformat(raw_end[:10])
+        except ValueError:
+            return {
+                "start_date": raw_start,
+                "end_date": raw_end,
+                "days": None,
+                "origin": "ambiguous",
+                "store_name": store_name,
+                "currency": currency,
+            }
+        if start_d > end_d or (end_d - start_d).days >= 31:
+            return {
+                "start_date": start_d.isoformat(),
+                "end_date": end_d.isoformat(),
+                "days": (end_d - start_d).days + 1 if start_d <= end_d else None,
+                "origin": "ambiguous",
+                "store_name": store_name,
+                "currency": currency,
+            }
+        return {
+            "start_date": start_d.isoformat(),
+            "end_date": end_d.isoformat(),
+            "days": (end_d - start_d).days + 1,
+            "origin": "explicit",
+            "store_name": store_name,
+            "currency": currency,
+        }
+
+    raw_window = params.get("window") or params.get("attribution_window_days")
+    if raw_window not in (None, "") or default_window:
+        try:
+            win_days = int(str(raw_window or "7").replace("天", "").replace("d", "").strip())
+        except ValueError:
+            win_days = 7 if default_window else 0
+        if 1 <= win_days <= 31:
+            end_d = date.today()
+            start_d = end_d - timedelta(days=win_days - 1)
+            return {
+                "start_date": start_d.isoformat(),
+                "end_date": end_d.isoformat(),
+                "days": win_days,
+                "origin": f"default_recent_{win_days}d",
+                "store_name": store_name,
+                "currency": currency,
+            }
+
+    return {
+        "start_date": None,
+        "end_date": None,
+        "days": None,
+        "origin": "unfiltered_all_time",
+        "store_name": store_name,
+        "currency": currency,
+    }
+
+
+def _report_filters_for_period(period: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if period.get("start_date") and period.get("end_date"):
+        out["date_from"] = period["start_date"]
+        out["date_to"] = period["end_date"]
+    if period.get("store_name"):
+        out["store_name"] = period["store_name"]
+    return out
+
+
+def _extract_report_date_span(rows: list[Any]) -> dict[str, str | None]:
+    dates: list[str] = []
+    has_undated = False
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or not row:
+            continue
+        label = str(row[0] or "").strip()
+        if len(label) >= 10:
+            prefix = label[:10]
+            try:
+                date.fromisoformat(prefix)
+                dates.append(prefix)
+                continue
+            except ValueError:
+                pass
+        if "未填写日期" in label:
+            has_undated = True
+    return {
+        "earliest": min(dates) if dates else None,
+        "latest": max(dates) if dates else None,
+        "has_undated_rows": has_undated,
+    }
+
+
+def _extract_report_currencies(body: dict[str, Any]) -> list[str]:
+    found: set[str] = set()
+    metrics = body.get("metrics") or []
+    if isinstance(metrics, list):
+        for item in metrics:
+            if not isinstance(item, (list, tuple)) or len(item) < 2:
+                continue
+            text = f"{item[1]} {item[2] if len(item) > 2 else ''}"
+            for code in ("USD", "CNY", "EUR", "GBP", "JPY"):
+                if code in text:
+                    found.add(code)
+            if "$" in str(item[1]):
+                found.add("USD")
+    summary = body.get("summary")
+    if isinstance(summary, dict) and isinstance(summary.get("rows"), list):
+        for row in summary["rows"]:
+            if isinstance(row, (list, tuple)) and row:
+                first = str(row[0] or "")
+                for code in ("USD", "CNY", "EUR", "GBP", "JPY"):
+                    if f"· {code}" in first or first.endswith(code):
+                        found.add(code)
+        headers = summary.get("headers") or []
+        if any("USD" in str(h) for h in headers) and summary["rows"]:
+            found.add("USD")
+        if any("CNY" in str(h) for h in headers) and summary["rows"]:
+            found.add("CNY")
+    return sorted(found)
+
+
+def _verify_report_period(
+    report_result: dict[str, Any],
+    *,
+    start_date: str | None,
+    end_date: str | None,
+    store_name: str | None,
+) -> tuple[str, bool, list[Any]]:
+    raw_data = report_result.get("data")
+    body = raw_data[0] if (isinstance(raw_data, list) and raw_data and isinstance(raw_data[0], dict)) else (raw_data if isinstance(raw_data, dict) else {})
+    source_count = body.get("source_count")
+    summary = body.get("summary")
+    rows = summary.get("rows") if isinstance(summary, dict) and isinstance(summary.get("rows"), list) else []
+    if (source_count == 0 or source_count is None) and not rows:
+        if source_count == 0:
+            return "empty_window", True, []
+        return "has_data", True, []
+    if not (start_date and end_date):
+        return "all_time_unfiltered", False, []
+    outside: list[Any] = []
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or not row:
+            continue
+        label = str(row[0] or "").strip()
+        row_date: str | None = None
+        if len(label) >= 10:
+            try:
+                date.fromisoformat(label[:10])
+                row_date = label[:10]
+            except ValueError:
+                row_date = None
+        if row_date is None or row_date < start_date or row_date > end_date:
+            outside.append(row)
+            continue
+        if store_name and len(row) >= 4:
+            stores_text = str(row[3] or "")
+            if stores_text:
+                store_tokens = [s.strip() for s in stores_text.split(",") if s.strip()]
+                if store_tokens and store_name not in store_tokens:
+                    outside.append(row)
+    if outside:
+        return "upstream_ignored_filter", False, outside[:5]
+    return "has_data", True, []
+
+
+def _build_historical_reference(gateway: Any, dataset: str, mode: str) -> dict[str, Any] | None:
+    try:
+        raw = gateway.read(dataset, {}, mode)
+    except Exception:
+        return None
+    if not isinstance(raw, dict) or raw.get("status") == "error":
+        return None
+    summary = _extract_report_summary(raw, max_rows=5)
+    span = summary.get("date_span") or {}
+    span_text = (
+        f"{span.get('earliest')} 至 {span.get('latest')}"
+        if span.get("earliest") and span.get("latest")
+        else "跨历史全量记录"
+    )
+    return {
+        "is_period_result": False,
+        "dataset": dataset,
+        "label": f"全量历史汇总参考（{span_text}，非所选期间）",
+        "source": summary.get("source"),
+        "source_count": summary.get("source_count"),
+        "metrics": summary.get("metrics"),
+        "date_span": span,
+        "currencies": summary.get("currencies"),
+        "updated_at": summary.get("updated_at"),
+    }
+
+
 def _ad_read_filters(params: dict[str, Any]) -> dict[str, Any]:
     filters = _filters(params)
     if _mode(params) != "erp":
@@ -108,6 +317,11 @@ def advertising_operations(params: dict[str, Any]) -> dict[str, Any]:
     mode = _mode(params)
     dataset_flag = params.get("dataset") or "normal"
     source_meta: dict[str, Any]
+    period_info = _resolve_erp_period(params, default_window=(mode == "erp"))
+    ad_period_status: str | None = None
+    ad_period_verified: bool | None = None
+    ad_historical_ref: dict[str, Any] | None = None
+    ad_unverified_upstream: dict[str, Any] | None = None
     if mode == "mock":
         rows = _load_ad_fixture(dataset_flag)
         source_meta = envelope(
@@ -120,14 +334,41 @@ def advertising_operations(params: dict[str, Any]) -> dict[str, Any]:
             is_mock=True,
             message="当前为用户选择的模拟数据，结果已标注为模拟。",
         )
+        ad_report_result = None
+    elif mode == "erp" and period_info["origin"] == "ambiguous":
+        pending_period = envelope(
+            status="pending_verification",
+            data=[],
+            mode="erp",
+            source="erp:advertising_operations",
+            updated_at=None,
+            completeness="missing",
+            is_mock=False,
+            missing_fields=["start_date", "end_date"],
+            reason_code="period_scope_ambiguous",
+            message="广告查询日期口径不明确：请同时提供有效起止日期（跨度不超过 31 天），或留空以查询默认近 7 天窗口。",
+        )
+        pending_period["period"] = period_info
+        pending_period["period_status"] = "scope_ambiguous"
+        pending_period["period_filter_verified"] = False
+        pending_period["recommendations_blocked"] = True
+        pending_period["is_mock"] = False
+        pending_period["inventory_budget"] = None
+        pending_period["experiment"] = None
+        return pending_period
     else:
-        traffic = get_gateway().read("ad_traffic", _ad_read_filters(params), mode)
+        traffic_filters = _ad_read_filters(params)
+        if mode == "erp" and period_info.get("start_date") and period_info.get("end_date"):
+            traffic_filters["start_date"] = period_info["start_date"]
+            traffic_filters["end_date"] = period_info["end_date"]
+        traffic = get_gateway().read("ad_traffic", traffic_filters, mode)
         if _failed(traffic):
             traffic["recommendations_blocked"] = True
             return traffic
         rows = traffic.get("data") or []
         source_meta = dict(traffic)
-        ad_report_result = get_gateway().read("ad_report", _filters(params), mode)
+        report_filters = _report_filters_for_period(period_info) if mode == "erp" else _filters(params)
+        ad_report_result = get_gateway().read("ad_report", report_filters, mode)
         source_meta["ad_report"] = ad_report_result
         if _failed(ad_report_result):
             # 明细可用但汇总失败：标记 partial，不编造汇总建议
@@ -135,8 +376,22 @@ def advertising_operations(params: dict[str, Any]) -> dict[str, Any]:
             source_meta["meta"]["completeness"] = "partial"
             source_meta["status"] = "pending_verification"
             source_meta["message"] = "广告汇总读取失败，仅展示已取得的明细，不给出扩量建议。"
-    if mode == "mock":
-        ad_report_result = None
+        elif mode == "erp":
+            ad_period_status, ad_period_verified, outside_rows = _verify_report_period(
+                ad_report_result,
+                start_date=period_info.get("start_date"),
+                end_date=period_info.get("end_date"),
+                store_name=period_info.get("store_name"),
+            )
+            if ad_period_status == "upstream_ignored_filter":
+                ad_unverified_upstream = {
+                    "is_period_result": False,
+                    "reason": "上游 ad_report 返回了超出所选期间或店铺范围的记录，禁止作为期间结果展示。",
+                    "sample_outside_rows": outside_rows,
+                    "raw_summary": _extract_report_summary(ad_report_result, max_rows=5),
+                }
+            elif ad_period_status == "empty_window" and not rows:
+                ad_historical_ref = _build_historical_reference(get_gateway(), "ad_report", mode)
 
     store = params.get("store_id") or params.get("store")
     sku = params.get("sku_key")
@@ -252,7 +507,47 @@ def advertising_operations(params: dict[str, Any]) -> dict[str, Any]:
     status_out = source_meta.get("status") or "ok"
     message_out = source_meta.get("message")
     reason_out = source_meta.get("reason_code")
-    if mode != "mock" and not records and ad_report_result is not None and not _failed(ad_report_result):
+    recommendations_blocked = status_out in {"error", "stop"}
+    if mode == "erp" and ad_report_result is not None and not _failed(ad_report_result):
+        period_label = f"{period_info['start_date']} 至 {period_info['end_date']}" if period_info.get("start_date") else "未指定期间"
+        origin_label = "显式指定" if period_info["origin"] == "explicit" else (f"默认近 {period_info['days']} 天" if period_info["origin"].startswith("default_recent_") else period_info["origin"])
+        store_label = f"，店铺：{period_info['store_name']}" if period_info.get("store_name") else ""
+        if ad_period_status == "upstream_ignored_filter":
+            status_out = "pending_verification"
+            reason_out = "upstream_ignored_filter"
+            recommendations_blocked = True
+            missing_out = list(dict.fromkeys(list(meta_out.get("missing_fields") or []) + ["period_filter_unverified"]))
+            meta_out["missing_fields"] = missing_out
+            message_out = (
+                f"所选期间 {period_label}（{origin_label}{store_label}）：上游广告汇总返回了超出筛选范围的记录，"
+                "已拦截并单列为未核验数据，不作为期间结果，不给出扩量建议。"
+            )
+        elif ad_period_status == "empty_window" and not records:
+            status_out = "pending_verification"
+            reason_out = "ad_window_empty"
+            recommendations_blocked = True
+            missing_out = list(dict.fromkeys(list(meta_out.get("missing_fields") or []) + ["ad_traffic_window_empty", "ad_report_window_empty"]))
+            meta_out["missing_fields"] = missing_out
+            if meta_out.get("completeness") == "complete":
+                meta_out["completeness"] = "partial"
+            message_out = (
+                f"所选期间 {period_label}（{origin_label}{store_label}）广告明细与汇总均为空（ad_window_empty），"
+                "不代表广告花费为 0，也未使用历史全量金额替代；如附 historical_reference 仅作历史全量参考。"
+            )
+        elif not records:
+            missing_out = list(dict.fromkeys(list(meta_out.get("missing_fields") or []) + ["ad_traffic_window_empty"]))
+            meta_out["missing_fields"] = missing_out
+            if meta_out.get("completeness") == "complete":
+                meta_out["completeness"] = "partial"
+            if status_out == "ok":
+                status_out = "pending_verification"
+            reason_out = reason_out or "ad_traffic_window_empty"
+            recommendations_blocked = True
+            message_out = (
+                f"所选期间 {period_label}（{origin_label}{store_label}）广告明细（ad_traffic）无记录，"
+                "已附同期已校验的 ad_report 汇总报表供核对；因缺明细不给出扩量建议。"
+            )
+    elif mode != "mock" and not records and ad_report_result is not None and not _failed(ad_report_result):
         missing_out = list(dict.fromkeys(list(meta_out.get("missing_fields") or []) + ["ad_traffic_window_empty"]))
         meta_out["missing_fields"] = missing_out
         if meta_out.get("completeness") == "complete":
@@ -275,19 +570,37 @@ def advertising_operations(params: dict[str, Any]) -> dict[str, Any]:
         "meta": meta_out,
         "reason_code": reason_out,
         "message": message_out,
-        "recommendations_blocked": status_out in {"error", "stop"},
+        "recommendations_blocked": recommendations_blocked,
         "is_mock": is_mock,
     }
+    if mode == "erp":
+        payload["period"] = period_info
+        payload["period_status"] = ad_period_status or ("has_data" if records else "empty_window")
+        payload["period_filter_verified"] = ad_period_verified
+        if ad_historical_ref is not None:
+            payload["historical_reference"] = ad_historical_ref
+        if ad_unverified_upstream is not None:
+            payload["unverified_upstream_summary"] = ad_unverified_upstream
     if ad_report_result is not None:
-        ad_report_summary = _extract_report_summary(ad_report_result)
-        payload["ad_report_summary"] = ad_report_summary
-        payload["ad_report"] = {
-            "status": ad_report_result.get("status"),
-            "meta": ad_report_result.get("meta"),
-            "reason_code": ad_report_result.get("reason_code"),
-            "message": ad_report_result.get("message"),
-            "data_summary": ad_report_summary,
-        }
+        if ad_period_status == "upstream_ignored_filter":
+            payload["ad_report_summary"] = None
+            payload["ad_report"] = {
+                "status": "pending_verification",
+                "meta": ad_report_result.get("meta"),
+                "reason_code": "upstream_ignored_filter",
+                "message": "上游忽略期间或店铺筛选，原始汇总已隔离至 unverified_upstream_summary。",
+                "data_summary": None,
+            }
+        else:
+            ad_report_summary = _extract_report_summary(ad_report_result)
+            payload["ad_report_summary"] = ad_report_summary
+            payload["ad_report"] = {
+                "status": ad_report_result.get("status"),
+                "meta": ad_report_result.get("meta"),
+                "reason_code": ad_report_result.get("reason_code"),
+                "message": ad_report_result.get("message"),
+                "data_summary": ad_report_summary,
+            }
     if payload["recommendations_blocked"]:
         payload["inventory_budget"] = None
         payload["experiment"] = None
@@ -509,8 +822,12 @@ def profit_from_mode(params: dict[str, Any], fallback) -> dict[str, Any]:
         )
 
     filters = _filters(params)
-    if mode == "erp" and not _has_any_profit_scope_filter(filters):
-        return _erp_profit_overview(mode=mode, currency=(params.get("currency") or "USD").upper())
+    if mode == "erp" and (str(params.get("view") or "").strip().lower() == "overview" or not _has_any_profit_scope_filter(filters)):
+        return _erp_profit_overview(
+            mode=mode,
+            currency=(params.get("currency") or "USD").upper(),
+            params=params,
+        )
     if mode == "erp" and not _has_bounded_profit_scope(filters):
         missing_fields = _profit_scope_missing_fields(filters)
         blocked = error_envelope(
@@ -526,7 +843,12 @@ def profit_from_mode(params: dict[str, Any], fallback) -> dict[str, Any]:
         return blocked
 
     orders = get_gateway().read("sales_orders", filters, mode)
-    report = get_gateway().read("sales_report", filters, mode)
+    report_filters = (
+        _report_filters_for_period(_resolve_erp_period(params))
+        if mode == "erp"
+        else filters
+    )
+    report = get_gateway().read("sales_report", report_filters, mode)
     fx_latest = get_gateway().read("exchange_rates", filters, mode)
     fx = get_gateway().read("exchange_rates_history", filters, mode)
     invoices = get_gateway().read("commercial_invoices", filters, mode)
@@ -673,6 +995,9 @@ def _extract_report_summary(result: dict[str, Any], *, max_rows: int = 15) -> di
     body = raw_data[0] if (isinstance(raw_data, list) and raw_data and isinstance(raw_data[0], dict)) else (raw_data if isinstance(raw_data, dict) else {})
     meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
     raw_summary = body.get("summary")
+    raw_rows = raw_summary.get("rows") if isinstance(raw_summary, dict) and isinstance(raw_summary.get("rows"), list) else []
+    date_span = _extract_report_date_span(raw_rows)
+    currencies = _extract_report_currencies(body)
     summary_out: Any = raw_summary
     if isinstance(raw_summary, dict) and isinstance(raw_summary.get("rows"), list) and len(raw_summary["rows"]) > max_rows:
         total_rows = len(raw_summary["rows"])
@@ -691,6 +1016,8 @@ def _extract_report_summary(result: dict[str, Any], *, max_rows: int = 15) -> di
         "source_count": body.get("source_count"),
         "metrics": body.get("metrics"),
         "summary": summary_out,
+        "date_span": date_span,
+        "currencies": currencies,
         "missing_fields": list(meta.get("missing_fields") or []),
         "reason_code": result.get("reason_code"),
         "message": result.get("message"),
@@ -721,11 +1048,37 @@ def _exchange_rates_summary(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _erp_profit_overview(*, mode: str, currency: str) -> dict[str, Any]:
-    """无筛选条件时仅读取非分页聚合报表与当前汇率，严禁全表扫描高容量明细表。"""
+def _erp_profit_overview(*, mode: str, currency: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    """聚合概览仅读取非分页报表与当前汇率，严禁全表扫描高容量明细表；带窗口/日期时校验上游筛选并严防全量冒充近期。"""
+    period_info = _resolve_erp_period(params or {}, default_window=False)
+    if period_info["origin"] == "ambiguous":
+        pending_period = envelope(
+            status="pending_verification",
+            data=[],
+            mode=mode,
+            source="erp:profit_reconciliation",
+            updated_at=None,
+            completeness="missing",
+            is_mock=False,
+            missing_fields=["start_date", "end_date"],
+            reason_code="period_scope_ambiguous",
+            message="查询期间口径不明确：请同时提供有效起止日期（跨度不超过 31 天），或留空使用默认近 7 天窗口。",
+        )
+        pending_period["data_mode"] = mode
+        pending_period["scope"] = "aggregate_overview"
+        pending_period["period"] = period_info
+        pending_period["period_status"] = "scope_ambiguous"
+        pending_period["period_filter_verified"] = False
+        pending_period["comparable"] = False
+        pending_period["recommendations_blocked"] = True
+        pending_period["reconciled"] = False
+        pending_period["is_mock"] = False
+        return pending_period
+
+    report_filters = _report_filters_for_period(period_info)
     gateway = get_gateway()
-    sales_report = gateway.read("sales_report", {}, mode)
-    ad_report = gateway.read("ad_report", {}, mode)
+    sales_report = gateway.read("sales_report", report_filters, mode)
+    ad_report = gateway.read("ad_report", report_filters, mode)
     fx_latest = gateway.read("exchange_rates", {}, mode)
     reads = {
         "sales_report": sales_report,
@@ -744,24 +1097,149 @@ def _erp_profit_overview(*, mode: str, currency: str) -> dict[str, Any]:
             )
             err["recommendations_blocked"] = True
             err["reconciled"] = False
+            err["comparable"] = False
             err["data_mode"] = mode
+            err["period"] = period_info
             err["sources"] = {k: {"status": v.get("status"), "meta": v.get("meta"), "message": v.get("message")} for k, v in reads.items()}
             return err
 
+    sales_summary = _extract_report_summary(sales_report)
+    ad_summary = _extract_report_summary(ad_report)
+    fx_summary = _exchange_rates_summary(fx_latest)
+
+    has_period = bool(period_info.get("start_date") and period_info.get("end_date"))
+    sales_ps, sales_verified, sales_outside = _verify_report_period(
+        sales_report,
+        start_date=period_info.get("start_date"),
+        end_date=period_info.get("end_date"),
+        store_name=period_info.get("store_name"),
+    )
+    ad_ps, ad_verified, ad_outside = _verify_report_period(
+        ad_report,
+        start_date=period_info.get("start_date"),
+        end_date=period_info.get("end_date"),
+        store_name=period_info.get("store_name"),
+    )
+
+    unverified_upstream: dict[str, Any] = {}
+    if sales_ps == "upstream_ignored_filter":
+        unverified_upstream["sales_report"] = {
+            "is_period_result": False,
+            "sample_outside_rows": sales_outside,
+            "raw_summary": sales_summary,
+        }
+        sales_summary = None
+    if ad_ps == "upstream_ignored_filter":
+        unverified_upstream["ad_report"] = {
+            "is_period_result": False,
+            "sample_outside_rows": ad_outside,
+            "raw_summary": ad_summary,
+        }
+        ad_summary = None
+
+    historical_ref: dict[str, Any] = {}
+    if has_period and (sales_ps == "empty_window" or ad_ps == "empty_window"):
+        if sales_ps == "empty_window":
+            s_ref = _build_historical_reference(gateway, "sales_report", mode)
+            if s_ref is not None:
+                historical_ref["sales_report"] = s_ref
+        if ad_ps == "empty_window":
+            a_ref = _build_historical_reference(gateway, "ad_report", mode)
+            if a_ref is not None:
+                historical_ref["ad_report"] = a_ref
+
     missing_fields: list[str] = ["sales_orders_narrow_scope", "settlements", "ad_fee_attribution"]
+    if unverified_upstream:
+        missing_fields.append("period_filter_unverified")
+    if has_period and sales_ps == "empty_window":
+        missing_fields.append("sales_report_window_empty")
+    if has_period and ad_ps == "empty_window":
+        missing_fields.append("ad_report_window_empty")
     for result in reads.values():
         meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
         for item in meta.get("missing_fields") or []:
             if item not in (None, ""):
                 missing_fields.append(str(item))
+
+    sales_currs = list((sales_summary or {}).get("currencies") or [])
+    ad_currs = list((ad_summary or {}).get("currencies") or [])
+    same_single_currency = bool(len(sales_currs) == 1 and sales_currs == ad_currs)
+    sales_vs_ad_comparable = bool(
+        has_period
+        and sales_ps == "has_data"
+        and ad_ps == "has_data"
+        and sales_verified
+        and ad_verified
+        and same_single_currency
+    )
+    if unverified_upstream:
+        overall_ps = "upstream_ignored_filter"
+        reason_code = "upstream_ignored_filter"
+    elif not has_period:
+        overall_ps = "all_time_unfiltered"
+        reason_code = "overview_only_no_settlements"
+    elif sales_ps == "empty_window" and ad_ps == "empty_window":
+        overall_ps = "empty_window"
+        reason_code = "period_window_empty"
+    elif sales_ps == "empty_window" or ad_ps == "empty_window":
+        overall_ps = "partial_window_empty"
+        reason_code = "overview_only_no_settlements"
+    else:
+        overall_ps = "has_data"
+        reason_code = "overview_only_no_settlements"
+
     updated_at = (
         (sales_report.get("meta") or {}).get("updated_at")
         or (ad_report.get("meta") or {}).get("updated_at")
         or (fx_latest.get("meta") or {}).get("updated_at")
     )
-    sales_summary = _extract_report_summary(sales_report)
-    ad_summary = _extract_report_summary(ad_report)
-    fx_summary = _exchange_rates_summary(fx_latest)
+    if has_period:
+        origin_zh = "显式指定" if period_info["origin"] == "explicit" else f"默认近 {period_info['days']} 天"
+        store_zh = f"，店铺：{period_info['store_name']}" if period_info.get("store_name") else "，全店铺汇总"
+        period_prefix = f"【所选期间：{period_info['start_date']} 至 {period_info['end_date']}（{origin_zh}{store_zh}）】"
+        if overall_ps == "upstream_ignored_filter":
+            msg = period_prefix + "上游报表返回了超出筛选范围的记录，已隔离至 unverified_upstream_summary，不作为期间结果，也不可比较。"
+        elif overall_ps == "empty_window":
+            msg = period_prefix + "销售与广告汇总均无记录（不代表销售额或花费为 0），已单独附 historical_reference 全量历史参考（非所选期间），禁止混用。"
+        elif sales_vs_ad_comparable:
+            msg = (
+                period_prefix
+                + f"销售与广告汇总均已通过同期同店铺同币种（{sales_currs[0]}）校验，仅可做顶层销售额与广告费并列观察；"
+                "因缺少成本、平台费用、结算明细与广告费分摊依据，严禁把销售额当利润、宣称已对账或编造净利润。"
+            )
+        else:
+            block_reasons = []
+            if sales_ps == "empty_window":
+                block_reasons.append("该期间无销售记录")
+            if ad_ps == "empty_window":
+                block_reasons.append("该期间无广告记录（不代表花费为 0）")
+            if sales_currs and ad_currs and not same_single_currency:
+                block_reasons.append(f"币种不一致或混币（销售 {sales_currs} vs 广告 {ad_currs}）")
+            msg = (
+                period_prefix
+                + ("不可直接比较净利润与广告费（" + "；".join(block_reasons) + "）；" if block_reasons else "仅展示已核实汇总；")
+                + "缺少结算明细、成本与广告费分摊依据，严禁宣称已对账、混币相加或用历史全量金额替代。"
+            )
+    else:
+        msg = (
+            "【未指定日期范围：全量历史聚合参考（非近期结果）】"
+            "已读取教学 ERP 聚合销售报表、广告报表及当前汇率；查询近期请传起止日期或 window。"
+            "订单/SKU 级净利润与对账需限定不超过 31 天的日期范围及店铺/SKU/订单，"
+            "且缺少平台结算明细与广告费分摊依据，严禁宣称已对账或编造净利润。"
+        )
+
+    comparison_detail = {
+        "profit_vs_ad_comparable": False,
+        "profit_vs_ad_blockers": ["sales_report_has_no_profit_or_cogs", "settlements", "ad_fee_attribution"],
+        "sales_vs_ad_comparable": sales_vs_ad_comparable,
+        "sales_currencies": sales_currs,
+        "ad_currencies": ad_currs,
+        "same_single_currency": same_single_currency,
+        "sales_period_status": sales_ps,
+        "ad_period_status": ad_ps,
+        "store_scope": period_info.get("store_name") or "all_stores",
+    }
+
     pending = envelope(
         status="pending_verification",
         data=[],
@@ -771,20 +1249,24 @@ def _erp_profit_overview(*, mode: str, currency: str) -> dict[str, Any]:
         completeness="partial",
         is_mock=False,
         missing_fields=sorted(set(missing_fields)),
-        reason_code="overview_only_no_settlements",
-        message=(
-            "已读取教学 ERP 聚合销售报表、广告报表及当前汇率；"
-            "订单/SKU 级净利润与对账需限定不超过 31 天的日期范围及店铺/SKU/订单，"
-            "且缺少平台结算明细与广告费分摊依据，严禁宣称已对账或编造净利润。"
-        ),
+        reason_code=reason_code,
+        message=msg,
         extra_meta={
             "scope": "aggregate_overview",
+            "period": period_info,
+            "period_status": overall_ps,
             "sources": {k: {"status": v.get("status"), "meta": v.get("meta"), "message": v.get("message")} for k, v in reads.items()},
         },
     )
     pending["data_mode"] = mode
     pending["scope"] = "aggregate_overview"
     pending["currency_requested"] = currency
+    pending["period"] = period_info
+    pending["period_status"] = overall_ps
+    pending["period_filter_verified"] = bool(has_period and sales_verified and ad_verified)
+    pending["is_all_time_overview"] = not has_period
+    pending["comparable"] = False
+    pending["comparison_detail"] = comparison_detail
     pending["recommendations_blocked"] = True
     pending["reconciled"] = False
     pending["is_mock"] = False
@@ -792,6 +1274,10 @@ def _erp_profit_overview(*, mode: str, currency: str) -> dict[str, Any]:
     pending["ad_report_summary"] = ad_summary
     pending["exchange_rates_summary"] = fx_summary
     pending["finance_records"] = {"exchange_rates_count": fx_summary["count"]}
+    if historical_ref:
+        pending["historical_reference"] = historical_ref
+    if unverified_upstream:
+        pending["unverified_upstream_summary"] = unverified_upstream
     return pending
 
 

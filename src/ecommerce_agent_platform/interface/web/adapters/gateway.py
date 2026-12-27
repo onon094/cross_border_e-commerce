@@ -358,7 +358,9 @@ class DataGateway:
 def _erp_params(filters: dict[str, Any], *, dataset: str | None = None) -> dict[str, Any]:
     params: dict[str, Any] = {}
     allowed: set[str] | None = None
-    if dataset in {"sales_report", "ad_report", "exchange_rates"}:
+    if dataset in {"sales_report", "ad_report"}:
+        allowed = {"date_from", "date_to", "store_name"}
+    elif dataset == "exchange_rates":
         allowed = set()
     elif dataset == "exchange_rates_history":
         allowed = {"start_date", "end_date", "limit", "offset"}
@@ -389,7 +391,7 @@ def _erp_params(filters: dict[str, Any], *, dataset: str | None = None) -> dict[
             continue
         if filters.get(src) not in (None, ""):
             params[dest] = filters[src]
-    for extra in ("kind", "granularity", "dimension", "store_name"):
+    for extra in ("kind", "granularity", "dimension", "store_name", "date_from", "date_to", "wid"):
         if allowed is not None and extra not in allowed:
             continue
         if filters.get(extra) not in (None, ""):

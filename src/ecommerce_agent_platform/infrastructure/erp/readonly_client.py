@@ -67,8 +67,8 @@ HIGH_VOLUME_DATASETS = frozenset({
 })
 
 _ENDPOINT_QUERY_ALLOWLISTS = {
-    "sales_report": frozenset(),
-    "ad_report": frozenset(),
+    "sales_report": frozenset({"date_from", "date_to", "store_name"}),
+    "ad_report": frozenset({"date_from", "date_to", "store_name"}),
     "exchange_rates": frozenset(),
     "exchange_rates_history": frozenset({"start_date", "end_date", "limit", "offset"}),
     "ad_traffic": frozenset({"sku_key", "start_date", "end_date", "limit", "offset"}),
@@ -378,13 +378,18 @@ def _translate_filters_to_erp_params(
         elif key in ("store_id", "store_name"):
             text = str(value)
             if text:
-                # 教学 ERP 多数接口用 store_name 过滤（inventory 同时支持 store_id）
-                target_key = "store_id" if spec.dataset == "inventory" else "store_name"
+                if spec.dataset == "inventory":
+                    # 实测教学 ERP inventory 的 store_id 仅接受整数 ID；店名须走 store_name（传店名到 store_id 返回 0 条）
+                    target_key = "store_id" if (key == "store_id" and text.isdigit()) else "store_name"
+                else:
+                    target_key = "store_name"
                 params[target_key] = text
         elif key == "warehouse_id":
             text = str(value)
             if text:
-                params["warehouse_name"] = text
+                # 实测教学 ERP inventory 数字仓库 ID 须走 wid（传 '322' 到 warehouse_name 返回 0 条）
+                target_key = "wid" if (spec.dataset == "inventory" and text.isdigit()) else "warehouse_name"
+                params[target_key] = text
         elif key in ("start_date", "date_from"):
             params["date_from"] = str(value)
         elif key in ("end_date", "date_to"):

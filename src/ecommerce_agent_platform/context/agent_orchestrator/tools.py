@@ -96,6 +96,8 @@ _TOOLS: tuple[dict[str, Any], ...] = (
                     "sku_key": {"type": "string"},
                     "order_id": {"type": "string"},
                     "currency": {"type": "string", "enum": ["USD", "CNY"]},
+                    "window": {"type": "string", "description": "近期天数窗口，如 7 / 14 / 30"},
+                    "view": {"type": "string", "enum": ["overview", "detail"]},
                     "period_start": {"type": "string", "description": "ISO 日期 YYYY-MM-DD"},
                     "period_end": {"type": "string", "description": "ISO 日期 YYYY-MM-DD"},
                 },
@@ -203,14 +205,15 @@ def tool_definitions(mode: str | None = None, *, external_modes: bool = False) -
                 )
             elif ofn.get("name") == "agent_profit_reconciliation":
                 ofn["description"] = (
-                    f"读取{mode_label}销售报表、广告报表、汇率及（限定店/SKU/订单与<=31天日期时）订单与财务明细；"
-                    "问近期整体销售/利润时不要编造店铺或日期，直接不传筛选参数读取聚合报表；"
-                    "缺结算明细或广告分摊依据时不得宣称已对账或编造净利润，失败不回退模拟。"
+                    f"读取{mode_label}销售报表、广告报表、汇率及（按订单/SKU 且 <=31 天日期明细核验时）财务明细；"
+                    "问近期整体销售/利润或对比利润与广告费时，不编造店铺或日期，默认按近 7 天聚合报表查询并显式返回起止日；"
+                    "仅单问广告费用时不要调用本工具；缺成本、结算明细或广告分摊依据时不得宣称已对账或编造净利润，失败不回退模拟。"
                 )
             elif ofn.get("name") == "agent_advertising_operations":
                 ofn["description"] = (
-                    f"读取{mode_label}广告流量与汇总报表（ad_report_summary）并按币种与归因窗口独立分析；"
-                    "若窗口内无明细但有汇总报表，须如实说明；不改广告账户或投放，失败不回退模拟。"
+                    f"读取{mode_label}广告流量与汇总报表（ad_report_summary），按起止日期（date_from/date_to，未指定时默认近 7 天）和可选店铺过滤；"
+                    "单问广告费用时仅调用本工具，不要额外调用 agent_profit_reconciliation；"
+                    "窗口为空不代表花费为 0，也不得用历史全量汇总替代期间结果；不改广告账户或投放，失败不回退模拟。"
                 )
             elif ofn.get("name") == "agent_customer_service":
                 ofn["description"] = (
@@ -570,7 +573,9 @@ class AgentToolDispatcher:
         from ecommerce_agent_platform.infrastructure.database.sqlite_store import sanitize_records_for_storage
         from ecommerce_agent_platform.interface.web.module_data import profit_from_mode
 
-        params = {
+        has_detail_selector = bool(arguments.get("order_id") or arguments.get("sku_key"))
+        requested_view = str(arguments.get("view") or "").strip().lower()
+        params: dict[str, Any] = {
             "mode": mode,
             "currency": arguments.get("currency") or "USD",
             "store_id": arguments.get("store_id") or "",
@@ -579,6 +584,12 @@ class AgentToolDispatcher:
             "start_date": arguments.get("period_start") or "",
             "end_date": arguments.get("period_end") or "",
         }
+        if mode == "erp" and requested_view != "detail" and not has_detail_selector:
+            params["view"] = "overview"
+            if not params["start_date"] and not params["end_date"]:
+                params["window"] = str(arguments.get("window") or "7")
+        elif arguments.get("window"):
+            params["window"] = str(arguments["window"])
         result = sanitize_records_for_storage(
             profit_from_mode(params, lambda _params: {"status": "error", "message": "利润模块拒绝回退模拟"})
         )
