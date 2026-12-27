@@ -79,6 +79,8 @@ def _filters(params: dict[str, Any]) -> dict[str, Any]:
 
 def _ad_read_filters(params: dict[str, Any]) -> dict[str, Any]:
     filters = _filters(params)
+    if _mode(params) != "erp":
+        return filters
     if params.get("start_date") or params.get("end_date"):
         return filters
     try:

@@ -4,6 +4,7 @@ import json
 import ssl
 import urllib.parse
 import urllib.request
+from datetime import date
 from typing import Any
 
 import pytest
@@ -14,7 +15,7 @@ from ecommerce_agent_platform.infrastructure.erp.readonly_client import (
 )
 from ecommerce_agent_platform.interface.web.adapters.envelope import envelope
 from ecommerce_agent_platform.interface.web.adapters.gateway import DataGateway, _erp_params
-from ecommerce_agent_platform.interface.web.module_data import _profit_bundle, profit_from_mode
+from ecommerce_agent_platform.interface.web.module_data import _ad_read_filters, _profit_bundle, profit_from_mode
 
 
 BASE_URL = "https://erp.example"
@@ -26,6 +27,15 @@ def _json_bytes(value: Any) -> bytes:
 
 def _client(sender):
     return ErpReadOnlyClient(base_url=BASE_URL, access_token="test-token", http_sender=sender)
+
+
+def test_ad_window_builds_narrow_dates_only_for_erp_reads() -> None:
+    erp_filters = _ad_read_filters({"mode": "erp", "store_id": "S01", "window": "7"})
+    start = date.fromisoformat(erp_filters["start_date"])
+    end = date.fromisoformat(erp_filters["end_date"])
+    assert (end - start).days == 6
+    assert erp_filters["store_id"] == "S01"
+    assert "start_date" not in _ad_read_filters({"mode": "import", "window": "7"})
 
 
 def test_report_endpoints_drop_pagination_and_keep_summary_data() -> None:
