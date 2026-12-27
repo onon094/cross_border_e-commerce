@@ -482,6 +482,93 @@ def _render_claim_line(ref: str, field: str, gt_val: Any, gt_unit: str, ref_labe
     return f"{subject} {label}={gt_val}"
 
 
+_REF_TOKEN = r"(?:ASIN|DETAIL):[A-Z0-9]{6,14}"
+_EXPLICIT_CMP_RE = re.compile(
+    rf"(?P<left>{_REF_TOKEN})\s*比\s*(?P<right>{_REF_TOKEN})\s*(?P<dir_zh>更便宜|价格更低|更低价|便宜|更贵|价格更高|更高价|贵)|"
+    rf"(?P<eq_left>{_REF_TOKEN})\s*(?:与|和|比)\s*(?P<eq_right>{_REF_TOKEN})\s*(?P<eq_zh>同价|价格相同|价格一样|一样贵|同样价格)|"
+    rf"(?P<en_left>{_REF_TOKEN})\s+(?:is\s+)?(?P<en_dir>cheaper|lower\s+price|more\s+expensive|higher\s+price|pricier|same\s+price)\s+(?:than|as)\s+(?P<en_right>{_REF_TOKEN})",
+    re.IGNORECASE,
+)
+_ANY_CMP_TERM_RE = re.compile(
+    r"更便宜|价格更低|更低价|最便宜|更贵|价格更高|更高价|最贵|同价|价格相同|价格一样|一样贵|同样价格|"
+    r"\b(?:cheaper|cheapest|more\s+expensive|most\s+expensive|pricier|lowest\s+price|highest\s+price|same\s+price)\b",
+    re.IGNORECASE,
+)
+
+
+def _compare_prices_from_facts(
+    ref_a: str,
+    ref_b: str,
+    gt_index: dict[str, dict[str, tuple[Any, str]]],
+    ref_labels: dict[str, str],
+) -> tuple[bool, str | None, str]:
+    """仅由程序基于真值索引计算同币种价格比较，模型文字不可覆盖。"""
+    sa = f"{ref_a}（{ref_labels[ref_a]}）" if ref_a in ref_labels else ref_a
+    sb = f"{ref_b}（{ref_labels[ref_b]}）" if ref_b in ref_labels else ref_b
+    pa = (gt_index.get(ref_a) or {}).get("price")
+    pb = (gt_index.get(ref_b) or {}).get("price")
+    if pa is None or pb is None:
+        return False, None, f"无法比较价格：{sa} 或 {sb} 缺少已采集价格"
+    val_a, unit_a = pa
+    val_b, unit_b = pb
+    if not unit_a or not unit_b or unit_a != unit_b:
+        return False, None, f"无法直接比较价格：{sa}（{val_a} {unit_a or '未知币种'}）与 {sb}（{val_b} {unit_b or '未知币种'}）币种不同，未换汇"
+    diff = val_a - val_b
+    if diff > 0:
+        return True, "higher", f"{sa}（{val_a} {unit_a}）比 {sb}（{val_b} {unit_b}）贵 {diff} {unit_a}"
+    if diff < 0:
+        return True, "lower", f"{sa}（{val_a} {unit_a}）比 {sb}（{val_b} {unit_b}）便宜 {abs(diff)} {unit_a}"
+    return True, "equal", f"{sa} 与 {sb} 同价，均为 {val_a} {unit_a}"
+
+
+def _verify_price_comparisons(
+    text: str,
+    gt_index: dict[str, dict[str, tuple[Any, str]]],
+    ref_labels: dict[str, str],
+) -> tuple[list[str], list[str]]:
+    """校验文本中全部价格比较表述（fail-closed），并返回程序生成的核实比较句。"""
+    violations: list[str] = []
+    rendered_cmps: list[str] = []
+    consumed: list[tuple[int, int]] = []
+    for m in _EXPLICIT_CMP_RE.finditer(text or ""):
+        consumed.append(m.span())
+        if m.group("left"):
+            left = _normalize_ref(m.group("left"))
+            right = _normalize_ref(m.group("right"))
+            d = m.group("dir_zh")
+            expected = "lower" if d in {"更便宜", "价格更低", "更低价", "便宜"} else "higher"
+        elif m.group("eq_left"):
+            left = _normalize_ref(m.group("eq_left"))
+            right = _normalize_ref(m.group("eq_right"))
+            expected = "equal"
+        else:
+            left = _normalize_ref(m.group("en_left"))
+            right = _normalize_ref(m.group("en_right"))
+            d = (m.group("en_dir") or "").lower()
+            expected = "equal" if "same" in d else ("lower" if ("cheap" in d or "lower" in d) else "higher")
+        if left == right:
+            violations.append(f"价格比较左右为同一商品 {left}")
+            continue
+        ok, actual, sentence = _compare_prices_from_facts(left, right, gt_index, ref_labels)
+        if not ok:
+            violations.append(sentence)
+            continue
+        if actual != expected:
+            violations.append(f"价格比较方向错误：声明 {left} 相对 {right} 为 {expected}，程序核实为 {actual}（{sentence}）")
+            continue
+        rendered_cmps.append(sentence)
+
+    # Fail-closed：任何未被显式二元比价校验消耗的比较/最高级词一律拦截
+    scrubbed = list(text or "")
+    for s, e in consumed:
+        for i in range(s, e):
+            scrubbed[i] = " "
+    leftover = "".join(scrubbed)
+    for um in _ANY_CMP_TERM_RE.finditer(leftover):
+        violations.append(f"存在无法可靠验证的价格比较表述「{um.group(0)}」")
+    return violations, list(dict.fromkeys(rendered_cmps))
+
+
 def _verify_and_render_structured(
     obj: dict[str, Any],
     facts: dict[str, Any],
@@ -585,12 +672,32 @@ def _verify_and_render_structured(
         elif stmt_refs_set and stmt_refs_set != pt_refs_set:
             violations.append("statement 主体与本条 evidence_refs 不一致")
 
+        # 校验声明内的全部价格比较表述（fail-closed）
+        cmp_violations, cmp_rendered = _verify_price_comparisons(statement, gt_index, ref_labels)
+        violations.extend(cmp_violations)
+
+        # 若本条包含两个不同商品的价格 claims，自动由程序补出精确差价比较（不可被模型文字覆盖）
+        price_claim_refs = [
+            _normalize_ref(str(cl.get("ref") or "").strip())
+            for cl in claims_raw
+            if isinstance(cl, dict) and str(cl.get("field") or "").strip() == "price"
+        ]
+        uniq_price_refs = list(dict.fromkeys(r for r in price_claim_refs if r in claim_refs_set))
+        if len(uniq_price_refs) == 2 and not cmp_rendered and not cmp_violations:
+            ok_cmp, _rel, auto_sentence = _compare_prices_from_facts(
+                uniq_price_refs[0], uniq_price_refs[1], gt_index, ref_labels
+            )
+            if ok_cmp:
+                cmp_rendered.append(auto_sentence)
+
         verified_refs.extend(pt_refs)
         line = f"- {statement}" if statement else "-"
         if claim_texts:
             line += " [已核实：" + "；".join(claim_texts) + "]"
         elif pt_refs:
             line += " [证据：" + "、".join(dict.fromkeys(pt_refs)) + "]"
+        if cmp_rendered:
+            line += " [程序核实比价：" + "；".join(cmp_rendered) + "]"
         rendered_lines.append(line)
 
     verified_refs_set = set(verified_refs)
@@ -606,7 +713,12 @@ def _verify_and_render_structured(
         if _BARE_NUM_RE.search(scrubbed_notes):
             violations.append("结构化 notes 夹带未经 claims 核验的自由数字")
         violations.extend(_check_global_policy_violations(notes, facts, bool(verified_refs)))
-        rendered_lines.append(f"补充说明：{notes}")
+        note_cmp_violations, note_cmp_rendered = _verify_price_comparisons(notes, gt_index, ref_labels)
+        violations.extend(note_cmp_violations)
+        note_line = f"补充说明：{notes}"
+        if note_cmp_rendered:
+            note_line += " [程序核实比价：" + "；".join(note_cmp_rendered) + "]"
+        rendered_lines.append(note_line)
 
     if not verified_refs:
         violations.append("结构化回答未包含任何有效证据引用")
@@ -761,13 +873,20 @@ def _verify_model_answer(answer: str, facts: dict[str, Any]) -> tuple[bool, list
             for bm in _BARE_NUM_RE.finditer(leftover_text):
                 violations.append(f"存在未经核验或无法归属的数字「{bm.group(0)}」")
 
+    ref_labels = _build_ref_labels(facts)
+    cmp_violations, cmp_rendered = _verify_price_comparisons(answer, gt_index, ref_labels)
+    violations.extend(cmp_violations)
+
     if not valid_cited_refs:
         violations.append("回答未引用任何本会话已核实的 ASIN/DETAIL/TREND 证据")
 
     uniq_violations = list(dict.fromkeys(violations))
     if uniq_violations:
         return False, [], uniq_violations, ""
-    return True, list(dict.fromkeys(valid_cited_refs)), [], answer
+    final_answer = answer
+    if cmp_rendered:
+        final_answer += " [程序核实比价：" + "；".join(cmp_rendered) + "]"
+    return True, list(dict.fromkeys(valid_cited_refs)), [], final_answer
 
 
 def analyze_online_research(
