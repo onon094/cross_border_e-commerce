@@ -693,3 +693,116 @@ def test_orchestrator_blocks_when_model_omits_explicit_store_filter() -> None:
     resp6 = orch6.handle_turn("帮我对比一下销售和广告", mode="erp")
     assert disp6.called is False
     assert resp6.error_code == "explicit_store_filter_omitted"
+
+
+def test_orchestrator_negated_all_stores_and_truncated_prefix_blocked() -> None:
+    from ecommerce_agent_platform.context.agent_orchestrator.orchestrator import (
+        AgentOrchestrator,
+        _extract_explicit_stores,
+    )
+
+    assert _extract_explicit_stores("只查 MIMI Apparel US 的广告费，不要全店铺") == ("MIMI Apparel US",)
+    assert _extract_explicit_stores("查询店铺：MIMI Apparel US 的广告费") == ("MIMI Apparel US",)
+    assert _extract_explicit_stores("查询店铺：MIMI Apparel US的广告费") == ("MIMI Apparel US",)
+    assert _extract_explicit_stores("店铺: A03补货验收店-A03QA-261115，查看库存") == ("A03补货验收店-A03QA-261115",)
+    assert _extract_explicit_stores("store_id=S-01 查库存") == ("S-01",)
+    assert _extract_explicit_stores("对比 2026-11-12 到 2026-11-18 全店铺的销售、利润和广告费用") == ()
+
+    class _Model:
+        def __init__(self, calls: list[dict[str, Any]]) -> None:
+            self._calls = calls
+            self.step = 0
+
+        def complete(self, messages, tools=None, tool_choice="auto"):
+            self.step += 1
+            if self.step == 1:
+                return {"role": "assistant", "content": None, "tool_calls": self._calls}
+            return {"role": "assistant", "content": "ok"}
+
+    class _SpyDispatch:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        def dispatch(self, name, args, **kwargs):
+            from ecommerce_agent_platform.context.agent_orchestrator.tools import ToolOutcome
+            self.calls.append((name, dict(args)))
+            return ToolOutcome("pending_verification", {"status": "pending_verification"}, (), "not_requested")
+
+    # 1. 否定全店铺 + 模型漏传 store_id -> 工具调用次数 0，返回缺失提示
+    spy1 = _SpyDispatch()
+    orch1 = AgentOrchestrator(
+        client=_Model([{"id": "c1", "type": "function", "function": {"name": "agent_advertising_operations", "arguments": '{"operation":"diagnose"}'}}]),
+        dispatcher=spy1,
+        external_modes=True,
+    )
+    r1 = orch1.handle_turn("只查 MIMI Apparel US 的广告费，不要全店铺", mode="erp")
+    assert len(spy1.calls) == 0
+    assert r1.status == "clarification_needed"
+    assert r1.error_code == "explicit_store_filter_omitted"
+    assert "store_id" in r1.missing_fields
+    assert "MIMI Apparel US" in r1.text
+
+    # 2. 店铺名截断为短前缀 MIMI -> 工具调用次数 0，返回不一致提示
+    spy2 = _SpyDispatch()
+    orch2 = AgentOrchestrator(
+        client=_Model([{"id": "c1", "type": "function", "function": {"name": "agent_advertising_operations", "arguments": '{"operation":"diagnose","store_id":"MIMI"}'}}]),
+        dispatcher=spy2,
+        external_modes=True,
+    )
+    r2 = orch2.handle_turn("查询店铺：MIMI Apparel US 的广告费", mode="erp")
+    assert len(spy2.calls) == 0
+    assert r2.status == "clarification_needed"
+    assert r2.error_code == "explicit_store_filter_omitted"
+    assert "store_id" in r2.missing_fields
+    assert "不一致" in r2.tool_calls[0].result["message"]
+
+    # 3. 跨利润与广告同轮：否定全店铺 + 一个传截断名一个漏传 -> 工具调用次数 0
+    spy3 = _SpyDispatch()
+    orch3 = AgentOrchestrator(
+        client=_Model([
+            {"id": "c1", "type": "function", "function": {"name": "agent_profit_reconciliation", "arguments": '{"store_id":"MIMI","period_start":"2021-09-17","period_end":"2021-10-01"}'}},
+            {"id": "c2", "type": "function", "function": {"name": "agent_advertising_operations", "arguments": '{"operation":"diagnose","period_start":"2021-09-17","period_end":"2021-10-01"}'}},
+        ]),
+        dispatcher=spy3,
+        external_modes=True,
+    )
+    r3 = orch3.handle_turn("对比店铺：MIMI Apparel US 的利润和广告费用，不要全店铺", mode="erp")
+    assert len(spy3.calls) == 0
+    assert r3.error_code == "explicit_store_filter_omitted"
+    assert len(r3.tool_calls) == 2
+
+    # 4. 跨利润与广告同轮：否定全店铺 + 完整店名双传 -> 放行
+    spy4 = _SpyDispatch()
+    orch4 = AgentOrchestrator(
+        client=_Model([
+            {"id": "c1", "type": "function", "function": {"name": "agent_profit_reconciliation", "arguments": '{"store_id":"MIMI Apparel US","period_start":"2021-09-17","period_end":"2021-10-01"}'}},
+            {"id": "c2", "type": "function", "function": {"name": "agent_advertising_operations", "arguments": '{"operation":"diagnose","store_id":"MIMI Apparel US","period_start":"2021-09-17","period_end":"2021-10-01"}'}},
+        ]),
+        dispatcher=spy4,
+        external_modes=True,
+    )
+    r4 = orch4.handle_turn("对比店铺：MIMI Apparel US 的利润和广告费用，不要全店铺", mode="erp")
+    assert r4.error_code is None
+    assert len(spy4.calls) == 2
+
+    # 5. 对照：正常单店漏传拦截 / 完整店名放行 / 明确全店放行
+    spy5 = _SpyDispatch()
+    r5 = AgentOrchestrator(
+        client=_Model([{"id": "c1", "type": "function", "function": {"name": "agent_advertising_operations", "arguments": '{"operation":"diagnose"}'}}]),
+        dispatcher=spy5, external_modes=True,
+    ).handle_turn("查 MIMI Apparel US 的广告费", mode="erp")
+    assert len(spy5.calls) == 0 and r5.error_code == "explicit_store_filter_omitted"
+
+    spy6 = _SpyDispatch()
+    r6 = AgentOrchestrator(
+        client=_Model([{"id": "c1", "type": "function", "function": {"name": "agent_advertising_operations", "arguments": '{"operation":"diagnose","store_id":"MIMI Apparel US"}'}}]),
+        dispatcher=spy6, external_modes=True,
+    ).handle_turn("查询店铺：MIMI Apparel US 的广告费", mode="erp")
+    assert len(spy6.calls) == 1 and r6.error_code is None
+
+    spy7 = _SpyDispatch()
+    r7 = AgentOrchestrator(
+        client=_Model([{"id": "c1", "type": "function", "function": {"name": "agent_advertising_operations", "arguments": '{"operation":"diagnose"}'}}]),
+        dispatcher=spy7, external_modes=True,
+    ).handle_turn("查询全店铺广告费用", mode="erp")
+    assert len(spy7.calls) == 1 and r7.error_code is None

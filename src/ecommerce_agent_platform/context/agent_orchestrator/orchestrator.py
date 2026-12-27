@@ -144,16 +144,26 @@ _CN_STORE_RE = re.compile(
     r"([A-Za-z0-9\u4e00-\u9fff\-]{2,32}(?:店铺|验收店|直营店|旗舰店|专卖店|大中华区一店|美国站)(?:-[A-Za-z0-9\-]{1,24})?)"
 )
 _LABELED_STORE_RE = re.compile(
-    r"(?:store_id|store_name|店铺)\s*[:：=]\s*([^\s，,。；;、！？!?]+)"
+    r"(?:store_id|store_name|店铺)\s*[:：=]\s*([^，,。；;、！？!?\r\n]+)"
+)
+_LABELED_TAIL_SPLIT_RE = re.compile(
+    r"\s+(?:的|和|与|及|在|从|到|近|期间|范围|查|查询|查一下|查看|对比|统计|分析|广告|销售|利润|库存|补货|报表|数据|订单|费用|情况)"
+    r"|(?:\s*的(?:广告|销售|利润|库存|补货|报表|对比|查询|数据|订单|费用|情况|$))"
+)
+_NEGATED_ALL_STORES_RE = re.compile(
+    r"(?:不要|别|不是|非|禁止|请勿|勿|切勿|不能|不用|不包含|不含|排除|不查|勿查|并非|不可|严禁|不看|别查|别看)"
+    r"\s*(?:查|看|统计|汇总|用|走|按|要|包括|含)?\s*(?:全店铺|全部店铺|所有店铺|不分店铺|不限店铺)"
 )
 _LEADING_CN_VERB_RE = re.compile(r"^(?:查一下|查询|对比|看一下|帮我看下|帮我查|查看|统计|分析|限定|指定|关于|在|对)+")
 
 
 def _extract_explicit_stores(user_message: str) -> tuple[str, ...]:
-    """从用户提问中确定性提取明确指定的店铺名称；若声明全店铺则返回空元组。"""
+    """从用户提问中确定性提取明确指定的店铺名称；否定形式的全店铺不得取消单店限制，且保留完整店名剔除截断前缀。"""
     text = (user_message or "").strip()
-    if not text or any(marker in text for marker in _ALL_STORES_MARKERS):
+    if not text:
         return ()
+    # 先剔除否定形式的全店铺短语（防止被中文店名正则误捕获为店名，也防止误取消单店限制）
+    scan_text = _NEGATED_ALL_STORES_RE.sub(" ", text)
     found: list[str] = []
 
     def _add(raw: str) -> None:
@@ -165,15 +175,37 @@ def _extract_explicit_stores(user_message: str) -> tuple[str, ...]:
         if candidate not in found:
             found.append(candidate)
 
-    for m in _LABELED_STORE_RE.finditer(text):
+    for m in _LABELED_STORE_RE.finditer(scan_text):
+        raw_val = _LABELED_TAIL_SPLIT_RE.split(m.group(1), maxsplit=1)[0].strip()
+        _add(raw_val)
+    for m in _EN_STORE_RE.finditer(scan_text):
         _add(m.group(1))
-    for m in _EN_STORE_RE.finditer(text):
-        _add(m.group(1))
-    for m in _CN_STORE_RE.finditer(text):
+    for m in _CN_STORE_RE.finditer(scan_text):
         cleaned = _LEADING_CN_VERB_RE.sub("", m.group(1)).strip()
         if cleaned and cleaned.lower() not in _GENERIC_STORE_TOKENS and cleaned not in {"店铺", "验收店", "直营店", "旗舰店", "专卖店"}:
             _add(cleaned)
-    return tuple(found)
+
+    # 仅在未提取到明确具体店名且存在非否定的“全店铺”声明时放行全店
+    if not found:
+        if any(marker in scan_text for marker in _ALL_STORES_MARKERS):
+            return ()
+        return ()
+
+    # 移除被完整店名严格包含的截断短前缀（如同时捕获 "MIMI" 与 "MIMI Apparel US" 时只保留完整店名）
+    deduped: list[str] = []
+    for item in found:
+        item_cf = item.casefold()
+        is_short_prefix = any(
+            len(other) > len(item)
+            and (
+                other.casefold().startswith(item_cf + " ")
+                or other.casefold().startswith(item_cf + "-")
+            )
+            for other in found
+        )
+        if not is_short_prefix:
+            deduped.append(item)
+    return tuple(deduped)
 
 
 def _store_filter_is_guarded(tool_name: str, arguments: Mapping[str, Any]) -> bool:
