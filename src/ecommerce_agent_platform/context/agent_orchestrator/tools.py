@@ -8,7 +8,11 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Mapping
 
-from ecommerce_agent_platform.context.agent_orchestrator.anonymization import anonymize_text
+from ecommerce_agent_platform.context.agent_orchestrator.anonymization import (
+    SkuAliasSession,
+    anonymize_text,
+    contains_redaction_placeholder,
+)
 from ecommerce_agent_platform.context.customer_service.application.service import CustomerService
 from ecommerce_agent_platform.context.customer_service.domain.models import Period
 from ecommerce_agent_platform.context.product_research.pipeline import ResearchInput, run_research
@@ -174,28 +178,32 @@ def tool_definitions(mode: str | None = None, *, external_modes: bool = False) -
                 "运行指定关键词的选品分析。在 mode=online 下可执行在线采集，或在用户显式选择模拟数据时执行离线分析；"
                 "不下单，供应商仅为线索。"
             )
-        if mode == "erp" and external_modes:
-            for other in defs:
-                ofn = other.get("function") or {}
-                if ofn.get("name") == "agent_supply_chain":
-                    ofn["description"] = (
-                        "查询教学 ERP 只读供应链数据（支持 list_replenishment_candidates 发现待补货候选店仓、"
-                        "inventory_preview 按店仓查库存、replenishment_preview 单 SKU 补货计算依据）。"
-                        "无需 simulation_selected；失败或字段缺失时如实返回缺项，绝不回退模拟、不生成订单、不提交审批。"
-                    )
-                elif ofn.get("name") == "agent_profit_reconciliation":
-                    ofn["description"] = (
-                        "读取教学 ERP 汇率、商业发票、应收应付、销售与广告数据进行只读利润/对账分析；"
-                        "缺结算明细时不得宣称已对账，失败不回退模拟。"
-                    )
-                elif ofn.get("name") == "agent_advertising_operations":
-                    ofn["description"] = (
-                        "读取教学 ERP 广告流量与日报并按币种与归因窗口独立分析；不改广告账户或投放，失败不回退模拟。"
-                    )
-                elif ofn.get("name") == "agent_customer_service":
-                    ofn["description"] = (
-                        "读取教学 ERP 脱敏订单、退货及物流状态字段；无客户消息接口时绝不虚构消息，不退款、不发消息。"
-                    )
+    if mode in {"erp", "import"} and external_modes:
+        mode_label = "教学 ERP" if mode == "erp" else "报表导入"
+        for other in defs:
+            ofn = other.get("function") or {}
+            if ofn.get("name") == "agent_supply_chain":
+                ofn["description"] = (
+                    f"查询{mode_label}只读供应链数据（支持 list_replenishment_candidates 发现候选店仓、"
+                    "inventory_preview 按店仓查库存、replenishment_preview 单 SKU 补货计算依据）。"
+                    "无需 simulation_selected；若 SKU 显示为 SKU_REF_001 等临时标识请原样传入 sku_key。"
+                    "查得库存时须展示总量、可用量、数据更新时间与来源，缺销量仅阻止补货建议；"
+                    "须区分 import_empty / filter_no_match / sku_identifier_corrupted / invalid_combination；"
+                    "绝不回退其他模式或模拟、不生成订单、不提交审批。"
+                )
+            elif ofn.get("name") == "agent_profit_reconciliation":
+                ofn["description"] = (
+                    f"读取{mode_label}汇率、商业发票、应收应付、销售与广告数据进行只读利润/对账分析；"
+                    "缺结算明细时不得宣称已对账，失败不回退模拟。"
+                )
+            elif ofn.get("name") == "agent_advertising_operations":
+                ofn["description"] = (
+                    f"读取{mode_label}广告流量与日报并按币种与归因窗口独立分析；不改广告账户或投放，失败不回退模拟。"
+                )
+            elif ofn.get("name") == "agent_customer_service":
+                ofn["description"] = (
+                    f"读取{mode_label}脱敏订单、退货及物流状态字段；无客户消息接口时绝不虚构消息，不退款、不发消息。"
+                )
     return defs
 
 
@@ -203,17 +211,22 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _redact_value(value: Any) -> Any:
+def _redact_value(value: Any, *, sku_alias_session: SkuAliasSession | None = None) -> Any:
     if isinstance(value, str):
-        return anonymize_text(value)
+        return anonymize_text(value, sku_alias_session=sku_alias_session)
     if isinstance(value, list):
-        return [_redact_value(item) for item in value]
+        return [_redact_value(item, sku_alias_session=sku_alias_session) for item in value]
     if isinstance(value, dict):
-        return {str(key): _redact_value(item) for key, item in value.items()}
+        return {str(key): _redact_value(item, sku_alias_session=sku_alias_session) for key, item in value.items()}
     return value
 
 
-def parse_and_validate_arguments(tool_name: str, raw_arguments: Any) -> dict[str, Any]:
+def parse_and_validate_arguments(
+    tool_name: str,
+    raw_arguments: Any,
+    *,
+    sku_alias_session: SkuAliasSession | None = None,
+) -> dict[str, Any]:
     if tool_name not in _TOOL_BY_NAME:
         raise ToolCallValidationError("illegal_tool_call", "工具不在 allowlist 中")
     if isinstance(raw_arguments, str):
@@ -242,7 +255,7 @@ def parse_and_validate_arguments(tool_name: str, raw_arguments: Any) -> dict[str
         enum = spec["properties"].get(name, {}).get("enum")
         if enum is not None and value not in enum:
             raise ToolCallValidationError("invalid_tool_arguments", f"{name} 不是允许值")
-    return _redact_value(arguments)
+    return _redact_value(arguments, sku_alias_session=sku_alias_session)
 
 
 def required_fields(tool_name: str, arguments: Mapping[str, Any]) -> tuple[str, ...]:

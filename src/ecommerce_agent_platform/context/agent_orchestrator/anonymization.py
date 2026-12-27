@@ -171,7 +171,94 @@ def _is_safe_phone_span(span: str, *, prefix: str = "") -> bool:
     return True
 
 
-def anonymize_text(text: str) -> str:
+_REDACTION_PLACEHOLDERS: tuple[str, ...] = (
+    "[已隐去电话]",
+    "[电话已遮蔽]",
+    "[已隐去邮箱]",
+    "[已隐去地址]",
+    "[邮箱已遮蔽]",
+    "[地址已遮蔽]",
+)
+
+
+def contains_redaction_placeholder(value: Any) -> bool:
+    """检查编号或文本中是否混入脱敏占位符，防止改写后的编号继续参与查询。"""
+    if not isinstance(value, str) or not value:
+        return False
+    return any(marker in value for marker in _REDACTION_PLACEHOLDERS)
+
+
+class SkuAliasSession:
+    """按会话维护的本地目录 SKU 精确匹配可逆占位符表（绝不对未知编号放行免检）。"""
+
+    def __init__(self, known_skus: Any = ()) -> None:
+        self._known_skus: set[str] = set()
+        self._sku_to_alias: dict[str, str] = {}
+        self._alias_to_sku: dict[str, str] = {}
+        self._counter = 0
+        self.update_known_skus(known_skus)
+
+    def update_known_skus(self, known_skus: Any) -> None:
+        for raw in known_skus or ():
+            if isinstance(raw, str):
+                sku = raw.strip()
+                if sku and not contains_redaction_placeholder(sku):
+                    self._known_skus.add(sku)
+
+    def _alias_for(self, sku: str) -> str:
+        existing = self._sku_to_alias.get(sku)
+        if existing is not None:
+            return existing
+        self._counter += 1
+        alias = f"SKU_REF_{self._counter:03d}"
+        self._sku_to_alias[sku] = alias
+        self._alias_to_sku[alias] = sku
+        return alias
+
+    def shield_text(self, text: str) -> str:
+        """仅对本地目录精确匹配的 SKU 做边界安全的占位符替换（含数字易误伤时启用）。"""
+        if not text or not self._known_skus:
+            return text
+        candidates = sorted(
+            (sku for sku in self._known_skus if sku in text and anonymize_text(sku) != sku),
+            key=lambda item: (-len(item), item),
+        )
+        if not candidates:
+            return text
+        result = text
+        for sku in candidates:
+            pattern = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(sku)}(?![A-Za-z0-9_-])")
+            if pattern.search(result):
+                alias = self._alias_for(sku)
+                result = pattern.sub(alias, result)
+        return result
+
+    def restore_text(self, text: str) -> str:
+        """仅把本会话由本地目录签发的临时标识还原为原精确 SKU。"""
+        if not text or not self._alias_to_sku:
+            return text
+        result = text
+        for alias in sorted(self._alias_to_sku, key=lambda item: (-len(item), item)):
+            pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(alias)}(?![A-Za-z0-9_])")
+            result = pattern.sub(lambda _m, target=self._alias_to_sku[alias]: target, result)
+        return result
+
+    def restore_tree(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return self.restore_text(value)
+        if isinstance(value, list):
+            return [self.restore_tree(item) for item in value]
+        if isinstance(value, tuple):
+            return [self.restore_tree(item) for item in value]
+        if isinstance(value, dict):
+            return {
+                self.restore_text(str(key)): self.restore_tree(item)
+                for key, item in value.items()
+            }
+        return value
+
+
+def anonymize_text(text: str, *, sku_alias_session: SkuAliasSession | None = None) -> str:
     """Redact contact details and recognized address forms, preserving labeled IDs."""
     if not isinstance(text, str):
         raise TypeError("anonymize_text 只接受字符串")
@@ -190,7 +277,8 @@ def anonymize_text(text: str) -> str:
         prefix = match.string[max(0, match.start() - 24):match.start()]
         return hold(match) if _is_safe_phone_span(match.group(0), prefix=prefix) else "[已隐去电话]"
 
-    value = _IDENTIFIER.sub(hold, text)
+    value = sku_alias_session.shield_text(text) if sku_alias_session is not None else text
+    value = _IDENTIFIER.sub(hold, value)
     value = _EMAIL.sub("[已隐去邮箱]", value)
     value = _ISO_DATETIME.sub(hold_datetime, value)
     value = _PHONE_SPAN.sub(handle_phone_span, value)
@@ -233,45 +321,63 @@ def has_unredacted_address_like_text(text: str) -> bool:
     )
 
 
-def prepare_text_for_model(text: str) -> str:
+def prepare_text_for_model(text: str, *, sku_alias_session: SkuAliasSession | None = None) -> str:
     """Return redacted model input or fail closed without exposing the source text."""
-    safe = anonymize_text(text)
+    safe = anonymize_text(text, sku_alias_session=sku_alias_session)
     if has_unredacted_address_like_text(safe):
         raise AddressRedactionRequired("地址样式内容无法确认已完整脱敏")
     return safe
 
 
-def prepare_tree_for_model(value: Any, *, field_key: str | None = None) -> Any:
+def prepare_tree_for_model(
+    value: Any,
+    *,
+    field_key: str | None = None,
+    sku_alias_session: SkuAliasSession | None = None,
+) -> Any:
     """Recursively redact and validate strings before model/UI/tool propagation."""
     if isinstance(value, str):
         if _is_structured_safe_value(field_key, value):
             return value
-        return prepare_text_for_model(value)
+        return prepare_text_for_model(value, sku_alias_session=sku_alias_session)
     if isinstance(value, list):
-        return [prepare_tree_for_model(item, field_key=field_key) for item in value]
+        return [prepare_tree_for_model(item, field_key=field_key, sku_alias_session=sku_alias_session) for item in value]
     if isinstance(value, tuple):
-        return [prepare_tree_for_model(item, field_key=field_key) for item in value]
+        return [prepare_tree_for_model(item, field_key=field_key, sku_alias_session=sku_alias_session) for item in value]
     if isinstance(value, dict):
         return {
-            prepare_text_for_model(str(key)): prepare_tree_for_model(item, field_key=str(key))
+            prepare_text_for_model(str(key), sku_alias_session=sku_alias_session): prepare_tree_for_model(
+                item,
+                field_key=str(key),
+                sku_alias_session=sku_alias_session,
+            )
             for key, item in value.items()
         }
     return value
 
 
-def anonymize_tree(value: Any, *, field_key: str | None = None) -> Any:
+def anonymize_tree(
+    value: Any,
+    *,
+    field_key: str | None = None,
+    sku_alias_session: SkuAliasSession | None = None,
+) -> Any:
     """Recursively redact string leaves before traces or tool results reach the UI."""
     if isinstance(value, str):
         if _is_structured_safe_value(field_key, value):
             return value
-        return anonymize_text(value)
+        return anonymize_text(value, sku_alias_session=sku_alias_session)
     if isinstance(value, list):
-        return [anonymize_tree(item, field_key=field_key) for item in value]
+        return [anonymize_tree(item, field_key=field_key, sku_alias_session=sku_alias_session) for item in value]
     if isinstance(value, tuple):
-        return [anonymize_tree(item, field_key=field_key) for item in value]
+        return [anonymize_tree(item, field_key=field_key, sku_alias_session=sku_alias_session) for item in value]
     if isinstance(value, dict):
         return {
-            anonymize_text(str(key)): anonymize_tree(item, field_key=str(key))
+            anonymize_text(str(key), sku_alias_session=sku_alias_session): anonymize_tree(
+                item,
+                field_key=str(key),
+                sku_alias_session=sku_alias_session,
+            )
             for key, item in value.items()
         }
     return value

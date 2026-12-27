@@ -812,11 +812,18 @@ class SupplyChainRuntime:
                 "erp_label": "教学 ERP" if mode == "erp" else None,
             },
         }
+        from ecommerce_agent_platform.context.agent_orchestrator.anonymization import (
+            contains_redaction_placeholder,
+        )
         if mode == "online":
             base["reason_code"] = "online_not_applicable"
             base["message"] = "供应链补货不使用在线采集。请选择教学 ERP、导入报表，或由用户主动选择模拟模式。"
             return base
         if mode == "import":
+            if any(contains_redaction_placeholder(v) for v in (sku_key, store_id, warehouse_id)):
+                base["reason_code"] = "sku_identifier_corrupted"
+                base["message"] = "商品编号或店仓编号在脱敏或传递中被改写/遮蔽，已停止查询，不会误报数据集为空。"
+                return base
             missing = [name for name, value in (("sku_key", sku_key), ("store_id", store_id), ("warehouse_id", warehouse_id)) if not value]
             if missing:
                 base["reason_code"] = "missing_required_fields"
@@ -869,6 +876,10 @@ class SupplyChainRuntime:
                     base["error_detail_code"] = detail_code
                 return base
 
+        if any(contains_redaction_placeholder(v) for v in (sku_key, store_id, warehouse_id)):
+            base["reason_code"] = "sku_identifier_corrupted"
+            base["message"] = "商品编号或店仓编号在脱敏或传递中被改写/遮蔽，已停止查询，不会误报数据集为空。"
+            return base
         missing = [name for name, value in (("sku_key", sku_key), ("store_id", store_id), ("warehouse_id", warehouse_id)) if not value]
         if missing:
             base["reason_code"] = "missing_required_fields"
@@ -1128,7 +1139,47 @@ class SupplyChainRuntime:
                 }],
                 "meta": {"mode": "mock", "source": "mock:demo_replenishment_snapshots", "is_mock": True, "completeness": "complete", "updated_at": to_jsonable(snap.as_of), "missing_fields": []},
             }
+        from ecommerce_agent_platform.context.agent_orchestrator.anonymization import (
+            contains_redaction_placeholder,
+        )
         from ecommerce_agent_platform.interface.web.adapters.gateway import get_gateway
+        if mode == "erp":
+            from ecommerce_agent_platform.interface.web.bootstrap import current_data_service
+            from ecommerce_agent_platform.interface.web.adapters.registry import get_data_service
+            erp_svc = current_data_service() or get_data_service()
+            if erp_svc is None:
+                return {
+                    "status": "error",
+                    "mode": "erp",
+                    "is_mock": False,
+                    "items": [],
+                    "reason_code": "erp_client_unconfigured",
+                    "message": "教学 ERP 客户端未配置（不会改用报表导入或模拟数据）。",
+                    "meta": {"mode": "erp", "source": "erp:inventory", "updated_at": None, "completeness": "missing", "is_mock": False, "missing_fields": []},
+                }
+            if getattr(erp_svc, "_erp_client", None) is None and not getattr(erp_svc, "_adapters", None):
+                probe = erp_svc.read("inventory", {"limit": 1, "offset": 0}, "erp")
+                if isinstance(probe, dict) and probe.get("status") == "error":
+                    return probe
+        for field_name in ("store_id", "warehouse_id", "sku_key"):
+            raw_val = params.get(field_name)
+            if raw_val not in (None, "") and contains_redaction_placeholder(str(raw_val)):
+                return {
+                    "status": "error",
+                    "mode": mode,
+                    "is_mock": False,
+                    "items": [],
+                    "reason_code": "sku_identifier_corrupted",
+                    "message": "商品编号或店仓编号在脱敏或传递中被改写/遮蔽，已停止查询，不会用损坏编号查询或误报数据集为空。",
+                    "meta": {
+                        "mode": mode,
+                        "source": f"{mode}:inventory",
+                        "updated_at": None,
+                        "completeness": "missing",
+                        "is_mock": False,
+                        "missing_fields": [field_name],
+                    },
+                }
         flt: dict[str, Any] = {"limit": int(params.get("limit") or 100), "offset": int(params.get("offset") or 0)}
         for k in ("store_id", "warehouse_id", "sku_key", "force_refresh"):
             if params.get(k) not in (None, ""):
@@ -1136,12 +1187,50 @@ class SupplyChainRuntime:
         env = get_gateway().read("inventory", flt, mode)
         if env.get("status") == "error":
             return env
+        items = list(env.get("data") or [])
+        meta = dict(env.get("meta") or {})
+        if not items and env.get("reason_code") == "import_no_match":
+            sku_q = str(params.get("sku_key") or "").strip()
+            if sku_q:
+                by_sku = get_gateway().read("inventory", {"sku_key": sku_q, "limit": 5, "offset": 0}, mode)
+                if by_sku.get("data"):
+                    return {
+                        "status": "error",
+                        "mode": mode,
+                        "is_mock": False,
+                        "items": [],
+                        "reason_code": "invalid_combination",
+                        "message": f"SKU {sku_q} 已存在导入库存中，但与指定店铺/仓库组合不符，未返回其他店仓数据。",
+                        "meta": meta,
+                    }
+            return {
+                "status": "error",
+                "mode": mode,
+                "is_mock": False,
+                "items": [],
+                "reason_code": "filter_no_match",
+                "message": env.get("message") or "已导入库存数据，但当前筛选条件未匹配到记录（数据集非空）。",
+                "meta": meta,
+            }
+        if not items:
+            return {
+                "status": env.get("status"),
+                "mode": mode,
+                "is_mock": False,
+                "items": [],
+                "meta": meta,
+                "reason_code": env.get("reason_code"),
+                "message": env.get("message"),
+            }
+        completeness = str(meta.get("completeness") or "")
         return {
-            "status": env.get("status"),
+            "status": "ok" if completeness == "complete" else "pending_verification",
             "mode": mode,
             "is_mock": False,
-            "items": list(env.get("data") or []),
-            "meta": env.get("meta"),
+            "items": items,
+            "replenishment_ready": False,
+            "replenishment_note": "已查得库存总量与可用量；缺销量、在途或报价仅阻止补货建议，不影响当前库存查询。",
+            "meta": meta,
             "reason_code": env.get("reason_code"),
             "message": env.get("message"),
         }

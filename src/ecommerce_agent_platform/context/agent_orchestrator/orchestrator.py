@@ -20,6 +20,7 @@ from ecommerce_agent_platform.context.agent_orchestrator.tools import (
 )
 from ecommerce_agent_platform.context.agent_orchestrator.anonymization import (
     AddressRedactionRequired,
+    SkuAliasSession,
     anonymize_text,
     anonymize_tree,
     prepare_text_for_model,
@@ -57,7 +58,17 @@ def _system_prompt(mode: str, external_modes: bool) -> str:
         mode_rule = (
             "\n- 当前为已授权的教学 ERP 只读模式（erp）：无需 simulation_selected，可直接调用供应链、利润、广告、客服工具查询脱敏 ERP 数据。"
             "优先支持：有哪些商品需要补货（list_replenishment_candidates）→ 限定店仓查库存（inventory_preview）→ 追问单 SKU 计算依据（replenishment_preview）。"
-            "缺关键字段时如实返回已有事实与缺项，不得编造或改用模拟数据；禁止下单、审批、退款、发消息或修改广告；清楚说明来源、缓存/实时状态与数据时间。"
+            "若编号以临时标识（如 SKU_REF_001）提供，必须原样传入 sku_key 参数，不要改写；"
+            "查得库存时明确展示总量（quantity）、可用量（available）、数据更新时间（updated_at）和来源（source），缺销量等字段仅阻止补货建议。"
+            "未配置 ERP 或 ERP 失败时如实报错，绝不改用报表导入或模拟数据；禁止下单、审批、退款、发消息或修改广告。"
+        )
+    elif mode == "import" and external_modes:
+        mode_rule = (
+            "\n- 当前为已授权的报表导入只读模式（import）：无需 simulation_selected，可直接调用供应链、利润、广告、客服工具查询已导入报表数据。"
+            "查库存请调用 inventory_preview（列出候选店仓可用 list_replenishment_candidates）。"
+            "若编号以临时标识（如 SKU_REF_001）提供，必须原样传入 sku_key 参数，不要改写；"
+            "查得库存时必须明确展示总量（quantity）、可用量（available）、数据更新时间（updated_at）和来源（source）；缺销量、在途或报价仅阻止补货建议，不影响报告已查得的库存。"
+            "严格区分 import_empty（数据集为空）、filter_no_match/import_no_match（筛选无匹配）、sku_identifier_corrupted（编号损坏/被遮蔽）和 invalid_combination（店仓组合不符）。绝不改用模拟数据。"
         )
     elif mode == "mock":
         mode_rule = (
@@ -92,10 +103,44 @@ def _load_config() -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _safe_message(role: str, content: Any) -> dict[str, str]:
+def _safe_message(
+    role: str,
+    content: Any,
+    *,
+    sku_alias_session: SkuAliasSession | None = None,
+) -> dict[str, str]:
     if role not in {"user", "assistant"} or not isinstance(content, str):
         raise ValueError("history 仅接受 role=user/assistant 且 content 为字符串")
-    return {"role": role, "content": prepare_text_for_model(content)}
+    return {"role": role, "content": prepare_text_for_model(content, sku_alias_session=sku_alias_session)}
+
+
+def _load_known_skus(mode: str) -> tuple[str, ...]:
+    """零外网、按模式隔离地读取本地目录精确 SKU 列表，仅用于可逆占位符保护。"""
+    try:
+        if mode == "import":
+            from ecommerce_agent_platform.infrastructure.imports.service import get_import_service
+            return get_import_service().known_sku_keys()
+        if mode == "erp":
+            from ecommerce_agent_platform.interface.web.bootstrap import current_data_service
+            svc = current_data_service()
+            if svc is None or not getattr(svc, "has_confirmed_erp_scope", False):
+                return ()
+            store = getattr(svc, "_sqlite_store", None)
+            if store is None or not hasattr(store, "list_cached_sku_keys"):
+                return ()
+            return store.list_cached_sku_keys(
+                tenant_id=svc.tenant_id,
+                account_id=svc.account_id or "",
+                mode="erp",
+            )
+        if mode == "mock":
+            from ecommerce_agent_platform.context.supply_chain.infrastructure.mock_snapshot_repository import (
+                JsonFileReplenishmentSnapshotRepository,
+            )
+            return tuple(sorted({str(s.sku_key) for s in JsonFileReplenishmentSnapshotRepository().list_snapshots() if s.sku_key}))
+    except Exception:
+        return ()
+    return ()
 
 
 class AgentOrchestrator:
@@ -117,6 +162,7 @@ class AgentOrchestrator:
         self.max_tool_calls = max_tool_calls or int(config["max_tool_calls_per_turn"])
         self.external_modes = bool(external_modes)
         self._conversations: dict[str, list[dict[str, str]]] = {}
+        self._sku_sessions: dict[str, SkuAliasSession] = {}
         self._conversation_lock = threading.RLock()
         if self.max_tool_rounds < 1 or self.max_tool_calls < 1:
             raise ValueError("工具轮次和调用数量上限必须为正整数")
@@ -177,12 +223,19 @@ class AgentOrchestrator:
         store_key = f"{user_id or 'anon'}::{response_mode}::{active_id}"
         with self._conversation_lock:
             prior = list(self._conversations.get(store_key, [])) if not history else list(history)
+            sku_session = self._sku_sessions.get(store_key)
+            if sku_session is None:
+                sku_session = SkuAliasSession(_load_known_skus(response_mode))
+                self._sku_sessions[store_key] = sku_session
+            else:
+                sku_session.update_known_skus(_load_known_skus(response_mode))
         result = self._handle_turn(
             user_message,
             history=prior,
             simulation_selected=selected,
             data_mode=response_mode,
             conversation_scope=store_key,
+            sku_alias_session=sku_session,
         )
         blocked_history = result.status in {
             "unsafe_input_blocked",
@@ -194,8 +247,8 @@ class AgentOrchestrator:
             with self._conversation_lock:
                 conversation = self._conversations.setdefault(store_key, [])
                 conversation.extend([
-                    {"role": "user", "content": prepare_text_for_model(user_message.strip())},
-                    {"role": "assistant", "content": anonymize_text(result.text)},
+                    {"role": "user", "content": prepare_text_for_model(user_message.strip(), sku_alias_session=sku_session)},
+                    {"role": "assistant", "content": anonymize_text(result.text, sku_alias_session=sku_session)},
                 ])
                 self._conversations[store_key] = conversation[-40:]
         return replace(result, mode=response_mode, conversation_id=active_id)
@@ -208,6 +261,7 @@ class AgentOrchestrator:
         simulation_selected: bool = False,
         data_mode: str = "live",
         conversation_scope: str | None = None,
+        sku_alias_session: SkuAliasSession | None = None,
     ) -> AgentResponse:
         """Handle a single turn; simulation is opt-in and never an error fallback."""
         if not isinstance(user_message, str) or not user_message.strip():
@@ -233,8 +287,8 @@ class AgentOrchestrator:
             for item in history:
                 if not isinstance(item, Mapping):
                     raise ValueError("history 每项必须是消息对象")
-                messages.append(_safe_message(str(item.get("role", "")), item.get("content")))
-            messages.append({"role": "user", "content": prepare_text_for_model(user_message.strip())})
+                messages.append(_safe_message(str(item.get("role", "")), item.get("content"), sku_alias_session=sku_alias_session))
+            messages.append({"role": "user", "content": prepare_text_for_model(user_message.strip(), sku_alias_session=sku_alias_session)})
         except AddressRedactionRequired:
             return self._response(
                 "address_input_blocked",
@@ -282,7 +336,7 @@ class AgentOrchestrator:
                 if not isinstance(content, str) or not content.strip():
                     return self._response("invalid_response", "DeepSeek 未返回文本或工具调用。", traces=traces, error_code="invalid_response", mode=mode)
                 try:
-                    safe_content = prepare_text_for_model(content.strip())
+                    safe_content = prepare_text_for_model(content.strip(), sku_alias_session=sku_alias_session)
                 except AddressRedactionRequired:
                     return self._response(
                         "address_data_blocked",
@@ -306,7 +360,7 @@ class AgentOrchestrator:
                 status = "completed"
                 if any(trace.status == "suggestion_only" for trace in traces):
                     status = "suggestion_only"
-                elif mode == "erp" and any(trace.status == "pending_verification" for trace in traces):
+                elif mode in {"erp", "import"} and any(trace.status == "pending_verification" for trace in traces):
                     status = "pending_verification"
                 return self._response(
                     status,
@@ -314,6 +368,7 @@ class AgentOrchestrator:
                     traces=traces,
                     mode=mode,
                     real_model_succeeded=(model_called_ok and is_real_deepseek),
+                    sku_alias_session=sku_alias_session,
                 )
 
             if total_calls + len(tool_calls) > self.max_tool_calls:
@@ -337,8 +392,12 @@ class AgentOrchestrator:
                 raw_arguments = function.get("arguments", "{}") if isinstance(function, dict) else "{}"
                 tool_name = tool_name if isinstance(tool_name, str) else ""
                 try:
-                    arguments = parse_and_validate_arguments(tool_name, raw_arguments)
-                    arguments = prepare_tree_for_model(arguments)
+                    arguments = parse_and_validate_arguments(
+                        tool_name,
+                        raw_arguments,
+                        sku_alias_session=sku_alias_session,
+                    )
+                    arguments = prepare_tree_for_model(arguments, sku_alias_session=sku_alias_session)
                 except AddressRedactionRequired:
                     return self._response(
                         "address_input_blocked",
@@ -429,6 +488,7 @@ class AgentOrchestrator:
             messages.append({"role": "assistant", "content": safe_assistant_content, "tool_calls": sanitized_tool_calls})
             for call_id, name, arguments in normalized:
                 total_calls += 1
+                dispatch_args = sku_alias_session.restore_tree(arguments) if sku_alias_session is not None else arguments
                 try:
                     dispatch_kwargs: dict[str, Any] = {
                         "simulation_selected": simulation_selected,
@@ -438,34 +498,37 @@ class AgentOrchestrator:
                         dispatch_kwargs["conversation_scope"] = conversation_scope
                     outcome = self.dispatcher.dispatch(
                         name,
-                        arguments,
+                        dispatch_args,
                         **dispatch_kwargs,
                     )
-                    result = prepare_tree_for_model(json_safe(outcome.result))
-                    sources = prepare_tree_for_model(outcome.sources)
-                    status_value = prepare_text_for_model(outcome.status)
-                    approval_value = prepare_text_for_model(outcome.approval_status)
+                    shielded_result = prepare_tree_for_model(json_safe(outcome.result), sku_alias_session=sku_alias_session)
+                    shielded_sources = prepare_tree_for_model(outcome.sources, sku_alias_session=sku_alias_session)
+                    status_value = prepare_text_for_model(outcome.status, sku_alias_session=sku_alias_session)
+                    approval_value = prepare_text_for_model(outcome.approval_status, sku_alias_session=sku_alias_session)
+                    ui_result = sku_alias_session.restore_tree(shielded_result) if sku_alias_session is not None else shielded_result
+                    ui_sources = sku_alias_session.restore_tree(shielded_sources) if sku_alias_session is not None else shielded_sources
                     trace = self._make_trace(
-                        call_id, name, arguments, status_value, result,
-                        sources, approval_value, mode,
+                        call_id, name, dispatch_args, status_value, ui_result,
+                        ui_sources, approval_value, mode,
+                        sku_alias_session=sku_alias_session,
                     )
                     tool_payload = prepare_tree_for_model({
                         "status": status_value,
-                        "result": result,
-                        "sources": sources,
+                        "result": shielded_result,
+                        "sources": shielded_sources,
                         "updated_at": trace.updated_at,
                         "approval_status": approval_value,
                         "mode": mode,
-                    })
-                    if mode == "online" and name == "agent_product_research" and isinstance(result, dict):
-                        r_data = result.get("data") if isinstance(result.get("data"), dict) else {}
+                    }, sku_alias_session=sku_alias_session)
+                    if mode == "online" and name == "agent_product_research" and isinstance(ui_result, dict):
+                        r_data = ui_result.get("data") if isinstance(ui_result.get("data"), dict) else {}
                         if r_data.get("candidates"):
                             from ecommerce_agent_platform.context.product_research.evidence_analysis import (
                                 build_ranked_comparison,
                                 build_research_facts,
                             )
                             tool_payload["program_facts"] = build_ranked_comparison(
-                                build_research_facts(result),
+                                build_research_facts(ui_result),
                                 user_message,
                             )
                 except AddressRedactionRequired:
@@ -476,7 +539,7 @@ class AgentOrchestrator:
                         mode=mode,
                     )
                 except ToolCallValidationError as exc:
-                    trace = self._validation_trace(call_id, name, arguments, exc.code, str(exc), mode)
+                    trace = self._validation_trace(call_id, name, dispatch_args, exc.code, str(exc), mode)
                     tool_payload = {"status": exc.code, "message": str(exc), "executed": False}
                 except Exception as exc:
                     # Expose a stable error category only; never retry using sample data.
@@ -487,11 +550,12 @@ class AgentOrchestrator:
                         "executed": False,
                     }
                     trace = self._make_trace(
-                        call_id, name, arguments, "tool_error", tool_payload,
+                        call_id, name, dispatch_args, "tool_error", tool_payload,
                         (), "not_requested", mode,
+                        sku_alias_session=sku_alias_session,
                     )
                 try:
-                    tool_payload = prepare_tree_for_model(tool_payload)
+                    tool_payload = prepare_tree_for_model(tool_payload, sku_alias_session=sku_alias_session)
                 except AddressRedactionRequired:
                     return self._response(
                         "address_data_blocked",
@@ -655,6 +719,7 @@ class AgentOrchestrator:
         sources: Sequence[Mapping[str, Any]],
         approval_status: str,
         mode: str,
+        sku_alias_session: SkuAliasSession | None = None,
     ) -> ToolTrace:
         safe = prepare_tree_for_model({
             "call_id": call_id,
@@ -665,7 +730,9 @@ class AgentOrchestrator:
             "sources": [dict(item) for item in sources],
             "approval_status": approval_status,
             "mode": mode,
-        })
+        }, sku_alias_session=sku_alias_session)
+        if sku_alias_session is not None:
+            safe = sku_alias_session.restore_tree(safe)
         return ToolTrace(
             call_id=safe["call_id"],
             tool_name=safe["tool_name"],
@@ -916,6 +983,7 @@ class AgentOrchestrator:
         answer_source: str | None = None,
         verified_comparison: dict[str, Any] | None = None,
         verification_error_categories: Sequence[str] = (),
+        sku_alias_session: SkuAliasSession | None = None,
     ) -> AgentResponse:
         approval = "not_requested"
         approvals = [trace.approval_status for trace in traces]
@@ -925,9 +993,12 @@ class AgentOrchestrator:
             approval = next(value for value in reversed(approvals) if value not in {"not_requested", "not_submitted"})
         elif any(trace.status == "suggestion_only" for trace in traces):
             approval = "not_submitted"
+        safe_text = anonymize_text(text, sku_alias_session=sku_alias_session)
+        if sku_alias_session is not None:
+            safe_text = sku_alias_session.restore_text(safe_text)
         return AgentResponse(
             status=status,
-            text=anonymize_text(text),
+            text=safe_text,
             tool_calls=tuple(traces),
             missing_fields=tuple(missing_fields),
             source="deepseek" if status not in {"unsafe_input_blocked", "invalid_input", "simulation_required", "mode_not_available", "address_input_blocked", "address_data_blocked"} else "agent_orchestrator",

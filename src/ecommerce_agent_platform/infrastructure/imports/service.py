@@ -150,14 +150,15 @@ class ImportService:
                 message=f"导入库没有数据集 {dataset}",
             )
         with self._lock:
-            rows = [self._public_row(row) for row in self._rows[kind].values()]
+            all_rows = [self._public_row(row) for row in self._rows[kind].values()]
             updated_at = self._updated_at[kind]
-        rows = _apply_filters(rows, filters)
+        total_stored = len(all_rows)
+        rows = _apply_filters(all_rows, filters)
         limit = _limit(filters.get("limit"))
         offset = _offset(filters.get("offset"))
         page = rows[offset: offset + limit]
         completeness = "complete" if offset + len(page) >= len(rows) else "partial"
-        if not rows:
+        if total_stored == 0:
             return envelope(
                 status="pending_verification",
                 data=[],
@@ -168,6 +169,20 @@ class ImportService:
                 is_mock=False,
                 reason_code="import_empty",
                 message=f"尚未导入 {kind} 数据",
+                extra_meta={"stored_rows": 0, "matched_rows": 0, "total": 0},
+            )
+        if not rows:
+            return envelope(
+                status="pending_verification",
+                data=[],
+                mode="import",
+                source=f"import:{kind}",
+                updated_at=updated_at,
+                completeness="complete",
+                is_mock=False,
+                reason_code="import_no_match",
+                message=f"已导入 {total_stored} 条 {kind} 数据，但当前筛选条件未匹配到记录",
+                extra_meta={"stored_rows": total_stored, "matched_rows": 0, "total": 0},
             )
         return envelope(
             status="ok",
@@ -177,8 +192,19 @@ class ImportService:
             updated_at=updated_at,
             completeness=completeness,
             is_mock=False,
-            extra_meta={"total": len(rows), "limit": limit, "offset": offset},
+            extra_meta={"total": len(rows), "stored_rows": total_stored, "matched_rows": len(rows), "limit": limit, "offset": offset},
         )
+
+    def known_sku_keys(self) -> tuple[str, ...]:
+        """只读返回已导入库存与订单中的精确 SKU 键，供对话本地目录匹配使用。"""
+        found: set[str] = set()
+        with self._lock:
+            for kind in ("inventory", "orders"):
+                for row in self._rows.get(kind, {}).values():
+                    raw = row.get("sku_key") or row.get("sku")
+                    if isinstance(raw, str) and raw.strip():
+                        found.add(raw.strip())
+        return tuple(sorted(found))
 
     def snapshot(self) -> dict[str, int]:
         with self._lock:

@@ -719,3 +719,40 @@ class SqliteDataStore:
             item["is_mock"] = None if item["is_mock"] is None else bool(item["is_mock"])
             out.append(item)
         return out
+
+    def list_cached_sku_keys(
+        self,
+        *,
+        tenant_id: str,
+        account_id: str,
+        mode: str = "erp",
+    ) -> tuple[str, ...]:
+        """仅按已确认 (tenant_id, account_id, mode) 读取缓存快照中的精确 SKU 列表。"""
+        tenant = (tenant_id or "").strip()
+        account = (account_id or "").strip()
+        if not tenant or not account or account == "default":
+            return ()
+        valid_mode = validate_mode(mode)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT payload_json FROM sync_snapshots
+                WHERE tenant_id = ? AND account_id = ? AND mode = ? AND dataset IN ('inventory', 'products')
+                """,
+                (tenant, account, valid_mode),
+            ).fetchall()
+        found: set[str] = set()
+        for row in rows:
+            try:
+                items = json.loads(row["payload_json"])
+            except Exception:
+                continue
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                raw = item.get("sku_key") or item.get("sku")
+                if isinstance(raw, str) and raw.strip():
+                    found.add(raw.strip())
+        return tuple(sorted(found))
