@@ -1,7 +1,8 @@
-(function () {
+(function (global) {
   "use strict";
 
   const HISTORY_KEY = "merchant_history_v1";
+  const PENDING_CHAT_KEY = "merchant_pending_chat_v1";
   const MAIN_LINKS = [
     ["/#home", "首页"],
     ["/#research", "选品调研"],
@@ -27,25 +28,6 @@
     ["广告运营", "最近广告费用和 ACOS 是多少？"],
     ["客服与退货", "分析尺码偏小的退货原因与回复草稿"]
   ];
-
-  function el(tag, cls, text) {
-    const node = document.createElement(tag);
-    if (cls) node.className = cls;
-    if (text != null) node.textContent = text;
-    return node;
-  }
-
-  function recordHistory(q, mode, from) {
-    try {
-      const arr = JSON.parse(sessionStorage.getItem(HISTORY_KEY) || "[]");
-      const d = new Date();
-      const pad = (n) => String(n).padStart(2, "0");
-      const at = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-      arr.unshift({ at, mode: mode || "mock", q, from: from || "chat" });
-      sessionStorage.setItem(HISTORY_KEY, JSON.stringify(arr.slice(0, 40)));
-    } catch (_) {}
-  }
-
   const ICONS = {
     "/#home": "M3 10.5L12 3l9 7.5M5 9.5V20h14V9.5",
     "/#research": "M11 4.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM20 20l-4-4",
@@ -61,6 +43,37 @@
     "/#diagnostics": "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3"
   };
 
+  function redactSensitiveText(value) {
+    let text = value == null ? "" : String(value);
+    const categories = { email: 0, phone: 0, address: 0 };
+    text = text.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, () => {
+      categories.email += 1;
+      return "[邮箱已遮蔽]";
+    });
+    text = text.replace(/((?:联系电话|电话|手机|tel|phone|mobile)\s*(?:[:：]|是)?\s*)(\+?\d[\d\s().-]{6,}\d)/gi, (match, label, number) => {
+      if (number.replace(/\D/g, "").length < 7) return match;
+      categories.phone += 1;
+      return `${label}[电话已遮蔽]`;
+    });
+    text = text.replace(/(?<![A-Za-z0-9])(?:\+\d[\d\s().-]{6,}\d|1[3-9]\d(?:[\s.-]?\d){8}|\(?[2-9]\d{2}\)?[ .-]\d{3}[ .-]\d{4})(?![A-Za-z0-9])/g, (match, offset) => {
+      if (/\bSKU\s*[:：#-]?\s*$/i.test(text.slice(Math.max(0, offset - 18), offset))) return match;
+      categories.phone += 1;
+      return "[电话已遮蔽]";
+    });
+    text = text.replace(/((?:收货|配送|联系|详细|家庭|公司)?地址\s*[:：]?\s*)[^，,。；;\n]{4,80}/gi, (match, label) => {
+      categories.address += 1;
+      return `${label}[地址已遮蔽]`;
+    });
+    return { text, categories };
+  }
+
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+
   function makeIcon(d) {
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     svg.setAttribute("viewBox", "0 0 24 24");
@@ -74,6 +87,50 @@
     p.setAttribute("d", d);
     svg.appendChild(p);
     return svg;
+  }
+
+  function consumePendingDraft(storage) {
+    if (!storage) return null;
+    let raw = null;
+    try {
+      raw = storage.getItem(PENDING_CHAT_KEY);
+      if (raw !== null) storage.removeItem(PENDING_CHAT_KEY);
+    } catch (_) {
+      return null;
+    }
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return null;
+      const safe = redactSensitiveText(parsed.text || "");
+      return {
+        text: safe.text.trim(),
+        mode: ["mock", "erp", "import", "online"].includes(parsed.mode) ? parsed.mode : "",
+        from: ["home", "research", "supply", "profit", "ads", "cs", "history"].includes(parsed.from) ? parsed.from : ""
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function recordHistory(q, mode, from, storage) {
+    const store = storage || (typeof sessionStorage !== "undefined" ? sessionStorage : null);
+    if (!store) return null;
+    const raw = String(q || "").trim();
+    if (!raw) return null;
+    const redacted = redactSensitiveText(raw).text;
+    try {
+      const arr = JSON.parse(store.getItem(HISTORY_KEY) || "[]");
+      const d = new Date();
+      const pad = (n) => String(n).padStart(2, "0");
+      const at = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      const entry = { at, mode: mode || "mock", q: redacted, from: from || "chat" };
+      arr.unshift(entry);
+      store.setItem(HISTORY_KEY, JSON.stringify(arr.slice(0, 40)));
+      return entry;
+    } catch (_) {
+      return null;
+    }
   }
 
   function buildNavSection(label, items) {
@@ -92,7 +149,12 @@
   }
 
   function mountShell() {
-    if (!document.body || document.querySelector(".ms-side")) return;
+    if (!global.document || !document.body || document.querySelector(".ms-side")) return;
+
+    const params = new URLSearchParams(window.location.search || "");
+    const walkOn = params.get("walk") === "1";
+    const fromParam = params.get("from") || "";
+    const modeParam = params.get("mode") || "";
 
     const backdrop = el("div", "ms-backdrop");
     const side = el("aside", "ms-side");
@@ -109,11 +171,12 @@
       brand,
       buildNavSection("业务任务", MAIN_LINKS),
       el("div", "ms-div"),
-      buildNavSection("辅助工具", AUX_LINKS),
-      el("div", "ms-div"),
-      buildNavSection("走查与维护", SYS_LINKS),
-      el("div", "ms-foot", "对话历史仅保存在当前会话；模拟结果与真实接口均标明来源。")
+      buildNavSection("辅助工具", AUX_LINKS)
     );
+    if (walkOn) {
+      side.append(el("div", "ms-div"), buildNavSection("走查与维护", SYS_LINKS));
+    }
+    side.appendChild(el("div", "ms-foot", "对话历史仅在发送后记录脱敏内容，仅保存在当前会话。"));
 
     const mobBar = el("div", "ms-mob-bar");
     const menuBtn = el("button", "ms-menu-btn", "☰");
@@ -138,11 +201,17 @@
 
     document.body.prepend(backdrop, side, mobBar);
 
-    // 等 AgentChat 挂载后增强快捷五项与 URL 参数预填（不自动发外网请求）
-    const params = new URLSearchParams(window.location.search || "");
-    const preQ = (params.get("q") || "").trim();
-    const preMode = (params.get("mode") || "").trim();
-    const fromPage = (params.get("from") || "").trim();
+    // 仅从本标签页 sessionStorage 一次性读取脱敏草稿，不从 URL 读自由文本
+    const draft = consumePendingDraft(typeof sessionStorage !== "undefined" ? sessionStorage : null);
+    const preMode = (draft && draft.mode) || (["mock", "erp", "import", "online"].includes(modeParam) ? modeParam : "");
+    const fromPage = (draft && draft.from) || (["home", "research", "supply", "profit", "ads", "cs", "history"].includes(fromParam) ? fromParam : "");
+
+    // 若 URL 意外带有旧式自由文本参数 q，立即清除地址栏（不写入历史）
+    if (params.has("q") && window.history && window.history.replaceState) {
+      params.delete("q");
+      const clean = params.toString();
+      window.history.replaceState(null, "", window.location.pathname + (clean ? `?${clean}` : ""));
+    }
 
     let attempts = 0;
     const enhance = () => {
@@ -156,7 +225,6 @@
       }
       if (!form || !input) return;
 
-      // 5 个快捷业务入口
       if (!document.querySelector(".ms-quickbar")) {
         const qb = el("div", "ms-quickbar");
         qb.appendChild(el("span", "ms-qlbl", "五项快捷任务："));
@@ -172,15 +240,14 @@
         form.parentNode.insertBefore(qb, form);
       }
 
-      // 预填来自首页/业务页的追问与来源
       if (preMode && modeSel && ["mock", "erp", "import", "online"].includes(preMode)) {
         modeSel.value = preMode;
         modeSel.dispatchEvent(new Event("change", { bubbles: true }));
       }
-      if (preQ) {
-        input.value = preQ;
+      if (draft && draft.text) {
+        input.value = draft.text;
         const note = el("div", "ms-prefill-note");
-        note.appendChild(el("span", "", "已带入问题，请核对上方「数据模式」后点击发送（不会自动发起查询）。"));
+        note.appendChild(el("span", "", "已脱敏带入问题，请核对上方「数据模式」后点击发送（未发送不记入历史）。"));
         if (fromPage && ["research", "supply", "profit", "ads", "cs"].includes(fromPage)) {
           const back = el("a", "", "← 返回对应业务页");
           back.href = `/#${fromPage}`;
@@ -191,18 +258,42 @@
         form.parentNode.insertBefore(note, form);
       }
 
-      // 记录发送的问题到本次会话历史
-      form.addEventListener("submit", () => {
+      // 仅在实际点击发送 / 回车提交时记录一条脱敏历史（防止 capture/bubble 重复）
+      let lastSubmitText = "";
+      let lastSubmitAt = 0;
+      const onSubmit = () => {
         const text = (input.value || "").trim();
-        if (text) recordHistory(text, modeSel ? modeSel.value : "mock", fromPage || "chat");
-      });
+        const now = Date.now();
+        if (!text) return;
+        const safe = redactSensitiveText(text).text;
+        if (safe === lastSubmitText && now - lastSubmitAt < 800) return;
+        lastSubmitText = safe;
+        lastSubmitAt = now;
+        recordHistory(safe, modeSel ? modeSel.value : "mock", fromPage || "chat");
+      };
+      form.addEventListener("submit", onSubmit, true);
     };
     enhance();
   }
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", mountShell, { once: true });
+  const api = {
+    HISTORY_KEY,
+    PENDING_CHAT_KEY,
+    redactSensitiveText,
+    consumePendingDraft,
+    recordHistory,
+    mountShell
+  };
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = api;
   } else {
-    mountShell();
+    global.MerchantShell = api;
+    if (global.document) {
+      if (global.document.readyState === "loading") {
+        global.document.addEventListener("DOMContentLoaded", mountShell, { once: true });
+      } else {
+        mountShell();
+      }
+    }
   }
-})();
+})(typeof window !== "undefined" ? window : globalThis);
