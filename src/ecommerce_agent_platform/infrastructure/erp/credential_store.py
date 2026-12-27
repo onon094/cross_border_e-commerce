@@ -173,12 +173,22 @@ class ErpProfile:
         return compute_account_scope_id(self.tenant_id, self.base_url, self.app_id)
 
     def to_auth_config(self, *, timeout_seconds: float = 10.0) -> ErpAuthConfig:
+        if self.trust_mode == "pinned_cert":
+            if not self.ca_bundle or not self.confirmed_cert_sha256:
+                raise ErpCredentialStoreError("trust_mode=pinned_cert 时必须同时提供老师确认的证书文件与 SHA256 指纹")
+            try:
+                matched = verify_pem_matches_fingerprint(self.ca_bundle, self.confirmed_cert_sha256)
+            except (OSError, UnicodeDecodeError, ValueError):
+                raise ErpCredentialStoreError("证书文件缺失、损坏或无法读取，已拒绝连接") from None
+            if not matched:
+                raise ErpCredentialStoreError("证书文件 SHA256 指纹与独立确认值不匹配，已拒绝连接")
         return ErpAuthConfig(
             base_url=self.base_url,
             app_id=self.app_id,
             app_secret=self.app_secret,
             ca_bundle=self.ca_bundle if self.trust_mode in {"ca_bundle", "pinned_cert"} else None,
             timeout_seconds=timeout_seconds,
+            pinned_cert_sha256=self.confirmed_cert_sha256 if self.trust_mode == "pinned_cert" else None,
         )
 
     def sanitized_summary(self, *, storage_backend: str = "windows_dpapi") -> dict[str, Any]:

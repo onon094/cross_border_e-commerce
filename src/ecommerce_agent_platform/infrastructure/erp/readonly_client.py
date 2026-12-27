@@ -37,8 +37,10 @@ from ecommerce_agent_platform.infrastructure.erp.auth_client import (
     ErpAuthError,
     ErpAuthNetworkError,
     HttpSender,
+    _build_https_opener,
     _build_ssl_context,
     _classify_tls_error as _auth_classify_tls_error,
+    _normalize_cert_sha256,
     _validate_base_url,
     _validate_timeout,
 )
@@ -198,10 +200,12 @@ def _default_send(
     *,
     timeout: float,
     ssl_context: ssl.SSLContext,
+    pinned_cert_sha256: str | None = None,
 ) -> tuple[int, bytes]:
-    opener = urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=ssl_context),
+    opener = _build_https_opener(
+        ssl_context,
         _ReadOnlyNoRedirectHandler(),
+        pinned_cert_sha256=pinned_cert_sha256,
     )
     try:
         with opener.open(request, timeout=timeout) as response:
@@ -376,6 +380,7 @@ class ErpReadOnlyClient:
         auth_client: ErpAuthClient | None = None,
         access_token: str | None = None,
         ca_bundle: str | None = None,
+        pinned_cert_sha256: str | None = None,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         http_sender: HttpSender | None = None,
         min_request_interval_s: float = 0.0,
@@ -393,12 +398,18 @@ class ErpReadOnlyClient:
             raise ErpReadOnlyConfigError("必须提供 base_url 或 auth_config")
 
         resolved_ca = ca_bundle if ca_bundle is not None else (auth_config.ca_bundle if auth_config else None)
+        resolved_pin_raw = (
+            pinned_cert_sha256
+            if pinned_cert_sha256 is not None
+            else (auth_config.pinned_cert_sha256 if auth_config else None)
+        )
         resolved_timeout = auth_config.timeout_seconds if auth_config is not None else timeout_seconds
 
         try:
             self._base_url = _validate_base_url(resolved_url)
             self._timeout_seconds = _validate_timeout(resolved_timeout)
             self._ca_bundle = resolved_ca
+            self._pinned_cert_sha256 = _normalize_cert_sha256(resolved_pin_raw)
             if self._ca_bundle is not None:
                 _build_ssl_context(self._ca_bundle)
         except ErpAuthConfigError as exc:
@@ -407,7 +418,27 @@ class ErpReadOnlyClient:
         if access_token is not None and (type(access_token) is not str or not access_token.strip()):
             raise ErpReadOnlyConfigError("access_token 必须为非空白字符串或 None")
 
-        self._http_sender: HttpSender = _default_send if http_sender is None else http_sender
+        if http_sender is not None:
+            self._http_sender: HttpSender = http_sender
+        elif self._pinned_cert_sha256 is not None:
+            pin = self._pinned_cert_sha256
+
+            def _pinned_send(
+                request: urllib.request.Request,
+                *,
+                timeout: float,
+                ssl_context: ssl.SSLContext,
+            ) -> tuple[int, bytes]:
+                return _default_send(
+                    request,
+                    timeout=timeout,
+                    ssl_context=ssl_context,
+                    pinned_cert_sha256=pin,
+                )
+
+            self._http_sender = _pinned_send
+        else:
+            self._http_sender = _default_send
         self._auth_client: ErpAuthClient | None = (
             auth_client
             if auth_client is not None

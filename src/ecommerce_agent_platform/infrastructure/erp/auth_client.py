@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import http.client
 import json
 import math
@@ -82,9 +84,13 @@ def _infer_network_detail_code(message: str) -> str:
 
 
 def _classify_tls_error(exc: ssl.SSLError, *, scope: str = "认证请求") -> tuple[str, str]:
-    """区分 TLS 证书不受信任与证书地址不匹配（严格脱敏，不回显主机或证书原始内容）。"""
+    """区分 TLS 证书不受信任、证书过期、指纹不匹配与地址不匹配（严格脱敏，不回显主机或证书原始内容）。"""
     text = str(exc).lower()
     verify_code = getattr(exc, "verify_code", None)
+    if "fingerprint mismatch" in text:
+        return "erp_tls_verification_failed", f"{scope} TLS 证书 SHA256 指纹与已确认值不匹配，已拦截连接"
+    if verify_code == 10 or "certificate has expired" in text or "has expired" in text:
+        return "erp_tls_verification_failed", f"{scope} TLS 证书已过期，已拦截连接"
     if (
         verify_code in (62, 63, 64)
         or "hostname mismatch" in text
@@ -102,6 +108,20 @@ def _classify_tls_error(exc: ssl.SSLError, *, scope: str = "认证请求") -> tu
     ):
         return "erp_tls_untrusted", f"{scope} TLS 证书不受信任（自签名或根证书缺失）"
     return "erp_tls_verification_failed", f"{scope} TLS 证书或主机名校验失败"
+
+
+def _normalize_cert_sha256(value: str | None) -> str | None:
+    """校验并规范化证书 DER SHA-256 指纹（64 位十六进制），空白返回 None。"""
+    if value is None:
+        return None
+    if type(value) is not str:
+        raise ErpAuthConfigError("配置项 pinned_cert_sha256 必须为字符串或 None")
+    cleaned = value.replace(":", "").replace(" ", "").strip().upper()
+    if not cleaned:
+        return None
+    if len(cleaned) != 64 or any(c not in "0123456789ABCDEF" for c in cleaned):
+        raise ErpAuthConfigError("配置项 pinned_cert_sha256 格式无效（须为 64 位十六进制字符）")
+    return ":".join(cleaned[i:i + 2] for i in range(0, 64, 2))
 
 
 def _validate_non_blank_str(name: str, value: object) -> str:
@@ -163,12 +183,14 @@ class ErpAuthConfig:
     app_secret: str = field(repr=False)
     ca_bundle: str | None = None
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    pinned_cert_sha256: str | None = None
 
     def __post_init__(self) -> None:
         normalized_url = _validate_base_url(self.base_url)
         valid_app_id = _validate_non_blank_str("ERP_APP_ID", self.app_id)
         valid_secret = _validate_non_blank_str("ERP_APP_SECRET", self.app_secret)
         valid_timeout = _validate_timeout(self.timeout_seconds)
+        normalized_pin = _normalize_cert_sha256(self.pinned_cert_sha256)
         if self.ca_bundle is not None:
             _build_ssl_context(self.ca_bundle)
 
@@ -176,11 +198,13 @@ class ErpAuthConfig:
         object.__setattr__(self, "app_id", valid_app_id)
         object.__setattr__(self, "app_secret", valid_secret)
         object.__setattr__(self, "timeout_seconds", valid_timeout)
+        object.__setattr__(self, "pinned_cert_sha256", normalized_pin)
 
     def __repr__(self) -> str:
         return (
             f"ErpAuthConfig(base_url={self.base_url!r}, "
             f"ca_bundle={self.ca_bundle!r}, "
+            f"pinned_cert={bool(self.pinned_cert_sha256)!r}, "
             f"timeout_seconds={self.timeout_seconds!r}, "
             "app_id='<redacted>', app_secret='<redacted>')"
         )
@@ -221,15 +245,72 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise ErpAuthNetworkError(f"认证请求收到重定向响应（HTTP {code}），已禁止跟随") from None
 
 
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """在标准 TLS 链、有效期与主机名校验完成后，发送任何 HTTP 字节前强校验对端证书 SHA-256。"""
+
+    def __init__(self, *args: Any, pinned_sha256: str, **kwargs: Any) -> None:
+        self._pinned_sha256 = pinned_sha256
+        super().__init__(*args, **kwargs)
+
+    def connect(self) -> None:
+        super().connect()
+        der = self.sock.getpeercert(binary_form=True) if self.sock is not None else None
+        actual = ":".join(f"{b:02X}" for b in hashlib.sha256(der).digest()) if der else ""
+        if not actual or not hmac.compare_digest(actual, self._pinned_sha256):
+            try:
+                self.close()
+            finally:
+                raise ssl.SSLCertVerificationError("TLS certificate fingerprint mismatch")
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    """绑定证书 SHA-256 指纹校验的 HTTPSHandler（保留严格 TLS 与主机名校验）。"""
+
+    def __init__(self, *, context: ssl.SSLContext, pinned_sha256: str) -> None:
+        super().__init__(context=context)
+        self._pinned_sha256 = pinned_sha256
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        def _factory(host: str, **kwargs: Any) -> _PinnedHTTPSConnection:
+            return _PinnedHTTPSConnection(
+                host,
+                pinned_sha256=self._pinned_sha256,
+                context=self._context,
+                **kwargs,
+            )
+
+        return self.do_open(_factory, req)
+
+
+def _build_https_opener(
+    ssl_context: ssl.SSLContext,
+    redirect_handler: urllib.request.HTTPRedirectHandler,
+    *,
+    pinned_cert_sha256: str | None = None,
+) -> urllib.request.OpenerDirector:
+    norm_pin = _normalize_cert_sha256(pinned_cert_sha256)
+    if norm_pin is not None:
+        return urllib.request.build_opener(
+            _PinnedHTTPSHandler(context=ssl_context, pinned_sha256=norm_pin),
+            redirect_handler,
+        )
+    return urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ssl_context),
+        redirect_handler,
+    )
+
+
 def _default_send(
     request: urllib.request.Request,
     *,
     timeout: float,
     ssl_context: ssl.SSLContext,
+    pinned_cert_sha256: str | None = None,
 ) -> tuple[int, bytes]:
-    opener = urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=ssl_context),
+    opener = _build_https_opener(
+        ssl_context,
         _NoRedirectHandler(),
+        pinned_cert_sha256=pinned_cert_sha256,
     )
     try:
         with opener.open(request, timeout=timeout) as response:
@@ -374,7 +455,27 @@ class ErpAuthClient:
         if not isinstance(config, ErpAuthConfig):
             raise ErpAuthConfigError("config 必须为 ErpAuthConfig 实例")
         self._config = config
-        self._http_sender: HttpSender = _default_send if http_sender is None else http_sender
+        if http_sender is not None:
+            self._http_sender: HttpSender = http_sender
+        elif config.pinned_cert_sha256 is not None:
+            pin = config.pinned_cert_sha256
+
+            def _pinned_send(
+                request: urllib.request.Request,
+                *,
+                timeout: float,
+                ssl_context: ssl.SSLContext,
+            ) -> tuple[int, bytes]:
+                return _default_send(
+                    request,
+                    timeout=timeout,
+                    ssl_context=ssl_context,
+                    pinned_cert_sha256=pin,
+                )
+
+            self._http_sender = _pinned_send
+        else:
+            self._http_sender = _default_send
         # 直接拼接保留 /lingxing-erp 前缀（禁止使用 urljoin，否则绝对路径会吞掉前缀）。
         self._auth_url = f"{config.base_url}{AUTH_PATH}"
 

@@ -118,6 +118,13 @@ def classify_erp_error(exc: BaseException | None) -> dict[str, str]:
             "message": "连接教学 ERP 失败（未回退模拟数据）",
         }
 
+    if isinstance(exc, ErpCredentialStoreError):
+        return {
+            "category": "配置无效",
+            "reason_code": "erp_config_invalid",
+            "message": str(exc),
+        }
+
     if isinstance(exc, (ErpAuthConfigError,)):
         return {
             "category": "配置无效",
