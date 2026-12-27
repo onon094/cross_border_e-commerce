@@ -93,3 +93,53 @@ console.log(JSON.stringify(out));
     assert all(b["type"] == "p" for b in out["inject"])
     assert len(out["plain"]) == 1 and "\n" in "".join(
         s["text"] for s in out["plain"][0]["segments"])
+
+
+def test_backend_network_wording_not_unreachable_source_contract():
+    # 后端已返回 JSON 时，error_code/message 含 network/网络不得判不可达：
+    # 分类必须是纯函数且只看「有无后端响应 / fetch 是否 reject / onLine」。
+    assert "classifyChatFailure" in JS
+    assert "payload.error_code" in JS  # 保留后端 error_code 展示
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="环境无 node，JS 逻辑单测未跑")
+def test_classify_chat_failure_with_node():
+    script = r"""
+const api = require(process.argv[1]);
+const out = {};
+// 后端 JSON 业务错误：含 erp_network_error 与「网络」字样 → 业务错误，保留 code/message
+out.backend = api.classifyChatFailure({
+  payload: { status: "error", error_code: "erp_network_error",
+             message: "ERP 网络连接失败，请稍后重试" },
+  responseStatus: 502, online: true,
+});
+// HTTP 200 业务失败同样是业务错误
+out.backend200 = api.classifyChatFailure({
+  payload: { status: "error", error_code: "erp_network_error", message: "网络异常" },
+  responseStatus: 200, online: true,
+});
+// fetch reject（TypeError）→ 不可达
+out.fetchReject = api.classifyChatFailure({
+  fetchError: { name: "TypeError", message: "Failed to fetch" }, online: true,
+});
+// navigator.onLine === false 且无后端响应 → 不可达
+out.offline = api.classifyChatFailure({ online: false });
+// fetch 超时 abort → 超时（与不可达区分）
+out.timeout = api.classifyChatFailure({
+  fetchError: { name: "AbortError" }, timedOut: true, online: true,
+});
+console.log(JSON.stringify(out));
+"""
+    proc = subprocess.run(
+        ["node", "-e", script, str(CHAT / "chat.js")],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["backend"]["kind"] == "business"
+    assert out["backend"]["code"] == "erp_network_error"
+    assert "ERP 网络连接失败" in out["backend"]["message"]
+    assert out["backend200"]["kind"] == "business"
+    assert out["fetchReject"]["kind"] == "unreachable"
+    assert out["offline"]["kind"] == "unreachable"
+    assert out["timeout"]["kind"] == "timeout"

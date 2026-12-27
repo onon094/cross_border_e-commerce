@@ -46,6 +46,31 @@
     return MODES[mode] || "未知模式";
   }
 
+
+  // 失败分类（纯函数）：后端已返回 JSON（payload 对象或已收到响应）一律业务错误，
+  // 即使 error_code/message 含 network/网络字样也不判不可达；仅 fetch reject
+  // 或 navigator.onLine===false 且无后端响应时才判网络不可达。
+  function classifyChatFailure(input) {
+    const opts = input || {};
+    const payload = (opts.payload && typeof opts.payload === "object") ? opts.payload : null;
+    if (payload || opts.responded) {
+      return {
+        kind: "business",
+        code: payload ? (payload.error_code || payload.error || payload.code || payload.reason_code || "") : "",
+        message: payload ? (payload.message || payload.detail || "") : "",
+        responseStatus: opts.responseStatus || 0,
+      };
+    }
+    const errName = opts.fetchError && opts.fetchError.name;
+    if (opts.timedOut || errName === "AbortError") {
+      return { kind: "timeout", code: "timeout", message: "", responseStatus: 0 };
+    }
+    if (opts.fetchError || opts.online === false) {
+      return { kind: "unreachable", code: "network_error", message: "", responseStatus: 0 };
+    }
+    return { kind: "business", code: "", message: "", responseStatus: opts.responseStatus || 0 };
+  }
+
   function missingFieldLabel(value) {
     const raw = String(value == null ? "" : value).trim();
     const map = {
@@ -524,26 +549,38 @@
       scrollToLatest();
       return message;
     }
-    function errorMessage(code, message, responseStatus, error) {
-      const lower = `${code || ""} ${message || ""}`.toLowerCase();
+    function errorMessage(code, message, responseStatus, error, options) {
+      const opts = options || {};
+      const classified = classifyChatFailure({
+        payload: opts.payload || null,
+        responded: Boolean(opts.responded),
+        responseStatus,
+        fetchError: error || null,
+        timedOut: Boolean(opts.timedOut),
+        online: global.navigator ? global.navigator.onLine : undefined,
+      });
+      if (classified.kind === "timeout") {
+        return { title: "对话请求超时", body: "DeepSeek 未在限定时间内返回结果。", help: "请稍后重试；当前数据模式保持不变。" };
+      }
+      if (classified.kind === "unreachable") {
+        return { title: "对话服务当前不可达", body: "网络不可达：网络连接中断或对话服务不可访问。", help: "恢复连接后重试。不会自动切换到本地模拟；如需模拟演示，请手动选择“本地模拟”。" };
+      }
+      // 业务错误：保留后端 message 与 error_code，不因含 network/网络字样改判不可达。
+      const bizCode = classified.code || code || "";
+      const bizMessage = classified.message || message || "";
+      const lower = `${bizCode} ${bizMessage}`.toLowerCase();
       if (/missing.*(api.?key|key|credential)|(?:api.?key|key|credential).*(?:missing|not.?set|unset|not.?configured|invalid)|not_configured|not configured|未配置.*密钥|密钥.*未配置/.test(lower) || responseStatus === 401) {
         return { title: "DeepSeek 密钥不可用", body: "服务端 DeepSeek API 密钥缺失或无效，当前无法生成回答。", help: "请由服务维护者检查服务端 DEEPSEEK_API_KEY 后重试；密钥不应填写在浏览器或对话中。" };
       }
       if (/prompt.?injection|unsafe.?input|illegal_tool_call|tool_rejected/.test(lower)) {
-        return { title: "安全规则已拦截", body: message ? formatDisplayValue(message) : "本轮未执行不可信输入中的操作指令。", help: "请重新描述希望分析的业务问题；外部内容和工具结果只作为数据处理。" };
-      }
-      if (/timeout|timed out|deadline|超时/.test(lower) || (error && error.name === "AbortError")) {
-        return { title: "对话请求超时", body: "DeepSeek 未在限定时间内返回结果。", help: "请稍后重试；当前数据模式保持不变。" };
-      }
-      const offline = (global.navigator && global.navigator.onLine === false) || (error && error.name === "TypeError");
-      if (/offline|network|connection|断网|网络/.test(lower) || offline) {
-        return { title: "对话服务当前不可达", body: "网络不可达：网络连接中断或对话服务不可访问。", help: "恢复连接后重试。不会自动切换到本地模拟；如需模拟演示，请手动选择“本地模拟”。" };
+        return { title: "安全规则已拦截", body: bizMessage ? formatDisplayValue(bizMessage) : "本轮未执行不可信输入中的操作指令。", help: "请重新描述希望分析的业务问题；外部内容和工具结果只作为数据处理。" };
       }
       if (responseStatus === 404) {
         return { title: "对话接口尚未接入", body: "当前版本未找到对话处理接口。", help: "预期接口：POST /api/chat；请在集成阶段接通后重试。" };
       }
       const fallback = responseStatus ? `对话服务返回 HTTP ${responseStatus}。` : "对话服务暂时不可用。";
-      return { title: "对话请求失败", body: message ? formatDisplayValue(message) : fallback, help: "请检查服务状态后重试；不会自动切换数据模式。" };
+      const body = bizMessage ? formatDisplayValue(bizMessage) : fallback;
+      return { title: "业务失败", body: bizCode ? `${body}（错误码：${bizCode}）` : body, help: "后端已返回业务错误；请按提示处理后重试，不会自动切换数据模式。" };
     }
     function appendStatusTags(parent, values) {
       const tags = el("div", "ac-tags");
@@ -859,7 +896,7 @@
         }
         removeMessage(waiting);
         if (!payload || typeof payload !== "object") {
-          const info = errorMessage("invalid_response", "对话服务返回了无法读取的响应。", response.status);
+          const info = errorMessage("invalid_response", "对话服务返回了无法读取的响应。", response.status, null, { responded: true });
           addError(info.body, info.title, info.help);
         } else if (response.ok && (payload.status === "error" || payload.status === "stop") &&
                    (payload.reply || payload.result_cards || payload.cards || payload.results)) {
@@ -868,8 +905,8 @@
           renderResponse(payload);
           conversationStateText.textContent = "业务失败";
         } else if (!response.ok || isErrorPayload(payload)) {
-          const code = payload.error || payload.code || payload.reason_code || "";
-          const info = errorMessage(code, payload.message || payload.detail || "", response.status);
+          const code = payload.error_code || payload.error || payload.code || payload.reason_code || "";
+          const info = errorMessage(code, payload.message || payload.detail || "", response.status, null, { payload });
           const errMessage = addError(info.body, info.title, info.help);
           const errMode = (payload.meta && payload.meta.mode) || payload.mode || requestMode;
           appendTraceAndSourceDetails(errMessage, payload, errMode);
@@ -884,7 +921,7 @@
       } catch (error) {
         removeMessage(waiting);
         const info = timedOut
-          ? errorMessage("timeout", "", 0, { name: "AbortError" })
+          ? errorMessage("timeout", "", 0, { name: "AbortError" }, { timedOut: true })
           : errorMessage("network_error", "", 0, error);
         addError(info.body, info.title, info.help);
       } finally {
@@ -944,7 +981,7 @@
     };
   }
 
-  const api = { mount, redactSensitiveText, formatDisplayValue, modeLabel, parseRichText };
+  const api = { mount, redactSensitiveText, formatDisplayValue, modeLabel, parseRichText, classifyChatFailure };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
   } else {
