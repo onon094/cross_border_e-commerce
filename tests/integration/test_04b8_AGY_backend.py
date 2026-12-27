@@ -562,3 +562,134 @@ def test_advertising_compacts_large_keyword_dimensions_in_erp_mode(monkeypatch) 
     assert res["diagnosis"]["dimensions_truncated"] is True
     assert res["diagnosis"]["dimensions_total_counts"]["keyword"] == 25
     assert len(res["diagnosis"]["dimensions"]["keyword"]) == 15
+
+
+def test_orchestrator_blocks_when_model_omits_explicit_store_filter() -> None:
+    from ecommerce_agent_platform.context.agent_orchestrator.orchestrator import (
+        AgentOrchestrator,
+        _extract_explicit_stores,
+    )
+
+    assert _extract_explicit_stores("对比 2021-09-17 到 2021-10-01 MIMI Apparel US 的销售、利润和广告费用") == ("MIMI Apparel US",)
+    assert _extract_explicit_stores("查一下 A03补货验收店-A03QA-261115 店铺有哪些商品") == ("A03补货验收店-A03QA-261115",)
+    assert _extract_explicit_stores("对比 2026-11-12 到 2026-11-18 全店铺的销售、利润和广告费用") == ()
+    assert _extract_explicit_stores("查询 MY-DEMO-R001-BL-S 的库存") == ()
+    assert _extract_explicit_stores("对比近期利润与广告费用") == ()
+    assert _extract_explicit_stores("最近有哪些商品需要补货？") == ()
+
+    class _ForgetStoreModel:
+        def __init__(self, calls: list[dict[str, Any]]) -> None:
+            self._calls = calls
+            self.step = 0
+
+        def complete(self, messages, tools=None, tool_choice="auto"):
+            self.step += 1
+            if self.step == 1:
+                return {"role": "assistant", "content": None, "tool_calls": self._calls}
+            return {"role": "assistant", "content": "ok"}
+
+    class _NeverDispatch:
+        def __init__(self) -> None:
+            self.called = False
+
+        def dispatch(self, *args, **kwargs):
+            self.called = True
+            raise AssertionError("遗漏明确店铺筛选时严禁执行 ERP 工具调用")
+
+    # 1. q7 复现：两个工具均遗漏 store_id -> 阻断并追问，零 ERP 调用
+    disp1 = _NeverDispatch()
+    orch1 = AgentOrchestrator(
+        client=_ForgetStoreModel([
+            {"id": "c1", "type": "function", "function": {"name": "agent_profit_reconciliation", "arguments": '{"period_start":"2021-09-17","period_end":"2021-10-01"}'}},
+            {"id": "c2", "type": "function", "function": {"name": "agent_advertising_operations", "arguments": '{"operation":"diagnose","period_start":"2021-09-17","period_end":"2021-10-01"}'}},
+        ]),
+        dispatcher=disp1,
+        external_modes=True,
+    )
+    resp1 = orch1.handle_turn("对比 2021-09-17 到 2021-10-01 MIMI Apparel US 的销售、利润和广告费用", mode="erp")
+    assert disp1.called is False
+    assert resp1.status == "clarification_needed"
+    assert resp1.error_code == "explicit_store_filter_omitted"
+    assert "store_id" in resp1.missing_fields
+    assert "MIMI Apparel US" in resp1.text
+    assert len(resp1.tool_calls) == 2
+    assert all(t.status == "missing_store_filter" for t in resp1.tool_calls)
+
+    # 2. 一个带店铺、另一个遗漏 -> 同样阻断
+    disp2 = _NeverDispatch()
+    orch2 = AgentOrchestrator(
+        client=_ForgetStoreModel([
+            {"id": "c1", "type": "function", "function": {"name": "agent_profit_reconciliation", "arguments": '{"store_id":"MIMI Apparel US","period_start":"2021-09-17","period_end":"2021-10-01"}'}},
+            {"id": "c2", "type": "function", "function": {"name": "agent_advertising_operations", "arguments": '{"operation":"diagnose","period_start":"2021-09-17","period_end":"2021-10-01"}'}},
+        ]),
+        dispatcher=disp2,
+        external_modes=True,
+    )
+    resp2 = orch2.handle_turn("对比 2021-09-17 到 2021-10-01 MIMI Apparel US 的销售、利润和广告费用", mode="erp")
+    assert disp2.called is False
+    assert resp2.error_code == "explicit_store_filter_omitted"
+    assert len(resp2.tool_calls) == 1
+    assert resp2.tool_calls[0].tool_name == "agent_advertising_operations"
+
+    # 3. 传入了不一致的店铺 -> 同样阻断
+    disp3 = _NeverDispatch()
+    orch3 = AgentOrchestrator(
+        client=_ForgetStoreModel([
+            {"id": "c1", "type": "function", "function": {"name": "agent_advertising_operations", "arguments": '{"operation":"diagnose","store_id":"Other Store US","period_start":"2021-09-17","period_end":"2021-10-01"}'}},
+        ]),
+        dispatcher=disp3,
+        external_modes=True,
+    )
+    resp3 = orch3.handle_turn("查询 2021-09-17 到 2021-10-01 MIMI Apparel US 的广告费用", mode="erp")
+    assert disp3.called is False
+    assert resp3.error_code == "explicit_store_filter_omitted"
+
+    # 4. 正确携带店铺 -> 正常放行
+    class _PassDispatch:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        def dispatch(self, name, args, **kwargs):
+            from ecommerce_agent_platform.context.agent_orchestrator.tools import ToolOutcome
+            self.calls.append((name, dict(args)))
+            return ToolOutcome("pending_verification", {"status": "pending_verification"}, (), "not_requested")
+
+    disp4 = _PassDispatch()
+    orch4 = AgentOrchestrator(
+        client=_ForgetStoreModel([
+            {"id": "c1", "type": "function", "function": {"name": "agent_profit_reconciliation", "arguments": '{"store_id":"MIMI Apparel US","period_start":"2021-09-17","period_end":"2021-10-01"}'}},
+            {"id": "c2", "type": "function", "function": {"name": "agent_advertising_operations", "arguments": '{"operation":"diagnose","store_id":"MIMI Apparel US","period_start":"2021-09-17","period_end":"2021-10-01"}'}},
+        ]),
+        dispatcher=disp4,
+        external_modes=True,
+    )
+    resp4 = orch4.handle_turn("对比 2021-09-17 到 2021-10-01 MIMI Apparel US 的销售、利润和广告费用", mode="erp")
+    assert resp4.error_code is None
+    assert len(disp4.calls) == 2
+
+    # 5. 用户明确说「全店铺」-> 不拦截
+    disp5 = _PassDispatch()
+    orch5 = AgentOrchestrator(
+        client=_ForgetStoreModel([
+            {"id": "c1", "type": "function", "function": {"name": "agent_profit_reconciliation", "arguments": '{"period_start":"2026-11-12","period_end":"2026-11-18"}'}},
+        ]),
+        dispatcher=disp5,
+        external_modes=True,
+    )
+    resp5 = orch5.handle_turn("对比 2026-11-12 到 2026-11-18 全店铺的销售、利润和广告费用", mode="erp")
+    assert resp5.error_code is None
+    assert len(disp5.calls) == 1
+
+    # 6. 同轮兄弟工具带了具体店铺而另一个遗漏（即使提问未匹配正则）-> 同样阻断
+    disp6 = _NeverDispatch()
+    orch6 = AgentOrchestrator(
+        client=_ForgetStoreModel([
+            {"id": "c1", "type": "function", "function": {"name": "agent_profit_reconciliation", "arguments": '{"store_id":"store-x","period_start":"2026-11-12","period_end":"2026-11-18"}'}},
+            {"id": "c2", "type": "function", "function": {"name": "agent_advertising_operations", "arguments": '{"operation":"diagnose","period_start":"2026-11-12","period_end":"2026-11-18"}'}},
+        ]),
+        dispatcher=disp6,
+        external_modes=True,
+    )
+    resp6 = orch6.handle_turn("帮我对比一下销售和广告", mode="erp")
+    assert disp6.called is False
+    assert resp6.error_code == "explicit_store_filter_omitted"

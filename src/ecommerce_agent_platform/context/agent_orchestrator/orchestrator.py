@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import uuid
 from dataclasses import replace
@@ -70,7 +71,8 @@ def _system_prompt(mode: str, external_modes: bool) -> str:
             "2) 问近期销售与利润（如“查询近期销售和利润情况”）或指定店/日期的汇总概览时，调用 agent_profit_reconciliation（不编造店铺或日期，默认近 7 天并返回起止日）；"
             "3) 仅在问“对比近期利润与广告费用”等跨模块对比时，才同时调用两者或使用同期 sales_report_summary 与 ad_report_summary；"
             "4) 回答须首行明确所查起止日期（如 2026-12-21 至 2026-12-27，默认近 7 天或显式指定）与店铺范围；窗口为空时必须说明“该期间无记录，不代表花费为 0”，严禁拿 historical_reference 全量历史金额冒充近期结果；"
-            "5) 仅在同期、同店铺、同币种且成本/费用/结算完整时才可比较净利润与广告费；否则明确列出缺项，严禁把销售额当利润、混币种相加、把汇总广告费挂到单笔订单、宣称已对账或编造净利润/扩量建议。"
+            "5) 当用户消息明确指定店铺名称时（如 MIMI Apparel US），本轮每一次调用利润、广告或供应链工具都必须原样传入 store_id，严禁遗漏或改为全店铺；"
+            "6) 仅在同期、同店铺、同币种且成本/费用/结算完整时才可比较净利润与广告费；否则明确列出缺项，严禁把销售额当利润、混币种相加、把汇总广告费挂到单笔订单、宣称已对账或编造净利润/扩量建议。"
             "未配置 ERP 或 ERP 失败时如实报错，绝不改用报表导入或模拟数据；禁止下单、审批、退款、发消息或修改广告。"
         )
     elif mode == "import" and external_modes:
@@ -125,6 +127,68 @@ def _safe_message(
     if role not in {"user", "assistant"} or not isinstance(content, str):
         raise ValueError("history 仅接受 role=user/assistant 且 content 为字符串")
     return {"role": role, "content": prepare_text_for_model(content, sku_alias_session=sku_alias_session)}
+
+
+_ALL_STORES_MARKERS = ("全店铺", "全部店铺", "所有店铺", "不分店铺", "不限店铺")
+_GENERIC_STORE_TOKENS = frozenset({
+    "全店铺", "全部店铺", "所有店铺", "哪些店铺", "指定店铺", "该店铺", "此店铺",
+    "对应店铺", "未指定店铺", "哪个店铺", "当前店铺", "没有店铺", "缺少店铺",
+    "分店铺", "各店铺", "按店铺", "各个店铺", "某店铺", "某个店铺", "不同店铺",
+    "原店铺", "默认店铺", "单个店铺", "单店铺", "限定店铺", "绑定店铺", "匹配店铺",
+    "店铺", "all", "amazon us", "google trends", "deepseek api",
+})
+_EN_STORE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])([A-Z][A-Za-z0-9\-]{1,}(?:\s+[A-Z][A-Za-z0-9\-]*){0,3}\s+(?:US|UK|DE|FR|JP|CA|AU|EU|Online|Store|Shop))(?![A-Za-z0-9_])"
+)
+_CN_STORE_RE = re.compile(
+    r"([A-Za-z0-9\u4e00-\u9fff\-]{2,32}(?:店铺|验收店|直营店|旗舰店|专卖店|大中华区一店|美国站)(?:-[A-Za-z0-9\-]{1,24})?)"
+)
+_LABELED_STORE_RE = re.compile(
+    r"(?:store_id|store_name|店铺)\s*[:：=]\s*([^\s，,。；;、！？!?]+)"
+)
+_LEADING_CN_VERB_RE = re.compile(r"^(?:查一下|查询|对比|看一下|帮我看下|帮我查|查看|统计|分析|限定|指定|关于|在|对)+")
+
+
+def _extract_explicit_stores(user_message: str) -> tuple[str, ...]:
+    """从用户提问中确定性提取明确指定的店铺名称；若声明全店铺则返回空元组。"""
+    text = (user_message or "").strip()
+    if not text or any(marker in text for marker in _ALL_STORES_MARKERS):
+        return ()
+    found: list[str] = []
+
+    def _add(raw: str) -> None:
+        candidate = raw.strip(" \t\r\n\"'“”‘’()（）[]【】，,。；;、")
+        if not candidate:
+            return
+        if candidate.lower() in _GENERIC_STORE_TOKENS:
+            return
+        if candidate not in found:
+            found.append(candidate)
+
+    for m in _LABELED_STORE_RE.finditer(text):
+        _add(m.group(1))
+    for m in _EN_STORE_RE.finditer(text):
+        _add(m.group(1))
+    for m in _CN_STORE_RE.finditer(text):
+        cleaned = _LEADING_CN_VERB_RE.sub("", m.group(1)).strip()
+        if cleaned and cleaned.lower() not in _GENERIC_STORE_TOKENS and cleaned not in {"店铺", "验收店", "直营店", "旗舰店", "专卖店"}:
+            _add(cleaned)
+    return tuple(found)
+
+
+def _store_filter_is_guarded(tool_name: str, arguments: Mapping[str, Any]) -> bool:
+    if tool_name == "agent_profit_reconciliation":
+        return True
+    if tool_name == "agent_advertising_operations":
+        return str(arguments.get("operation") or "") == "diagnose"
+    if tool_name == "agent_supply_chain":
+        return str(arguments.get("operation") or "") in {
+            "list_replenishment_candidates",
+            "list_snapshots",
+            "replenishment_preview",
+            "inventory_preview",
+        }
+    return False
 
 
 def _load_known_skus(mode: str) -> tuple[str, ...]:
@@ -479,6 +543,61 @@ class AgentOrchestrator:
                     error_code="simulation_required",
                     mode="live",
                 )
+
+            if mode == "erp" and self.external_modes:
+                explicit_stores = list(_extract_explicit_stores(user_message))
+                # 同一轮若某一工具带了明确店铺，其他同轮受保护工具亦不得遗漏或扩大到全店铺
+                for _, name, args in normalized:
+                    if not _store_filter_is_guarded(name, args):
+                        continue
+                    s_val = str(args.get("store_id") or "").strip()
+                    if s_val and s_val.lower() not in {"all", "全部店铺", "全店铺"} and s_val not in explicit_stores:
+                        if not explicit_stores:
+                            explicit_stores.append(s_val)
+                if explicit_stores:
+                    expected_norm = {s.strip().casefold(): s for s in explicit_stores}
+                    store_violations: list[tuple[str, str, dict[str, Any], str]] = []
+                    for call_id, name, args in normalized:
+                        if not _store_filter_is_guarded(name, args):
+                            continue
+                        actual_store = str(args.get("store_id") or "").strip()
+                        if not actual_store or actual_store.lower() in {"all", "全部店铺", "全店铺"}:
+                            store_violations.append((
+                                call_id,
+                                name,
+                                args,
+                                f"用户明确指定店铺（{'、'.join(explicit_stores)}），但 {name} 遗漏 store_id；已阻断以防静默扩大到全店铺。",
+                            ))
+                        elif actual_store.casefold() not in expected_norm:
+                            store_violations.append((
+                                call_id,
+                                name,
+                                args,
+                                f"用户明确指定店铺（{'、'.join(explicit_stores)}），但 {name} 传入 store_id={actual_store!r} 不一致；已阻断。",
+                            ))
+                    if store_violations:
+                        for call_id, name, args, msg in store_violations:
+                            traces.append(self._make_trace(
+                                call_id,
+                                name,
+                                args,
+                                "missing_store_filter",
+                                {"status": "error", "reason_code": "explicit_store_filter_omitted", "message": msg, "executed": False},
+                                (),
+                                "not_requested",
+                                mode,
+                                sku_alias_session=sku_alias_session,
+                            ))
+                        expected_text = "、".join(explicit_stores)
+                        return self._response(
+                            "clarification_needed",
+                            f"检测到你已明确指定店铺（{expected_text}），但本轮工具调用未完整携带对应 store_id。为防止静默扩大到全店铺，已拦截且未发起 ERP 查询；请确认店铺筛选后重试。",
+                            traces=traces,
+                            missing_fields=("store_id",),
+                            error_code="explicit_store_filter_omitted",
+                            mode=mode,
+                            sku_alias_session=sku_alias_session,
+                        )
 
             sanitized_tool_calls = []
             for call_id, name, args in normalized:
