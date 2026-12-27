@@ -162,7 +162,7 @@ def test_real_ad_empty_period_object_no_object_object():
     assert "ad_traffic_window_empty" not in (s["missingNote"] or "")
     # 历史全量只进折叠 history，不进主指标
     assert all("5531217" not in m["value"] for m in s["metrics"])
-    assert any("5531217" in h["value"] for h in s["history"])
+    assert any("5,531,217.81" in h["value"] for h in s["history"])  # 千分位格式化后等价断言
 
 
 def test_real_profit_empty_no_tool_name():

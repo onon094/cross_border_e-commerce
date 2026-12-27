@@ -330,27 +330,110 @@
       reserved: qty("reserved_quantity", "reserved", "reserved_qty"),
     };
   }
-  function historyFromCard(card) {
+
+  // 二次返修：汇总只认同期间同店同币种的 *_summary.metrics（[标签,值,备注] 数组），
+  // 禁止跨层取 selected_group/funnel 分组同名字段当总额。
+  function formatMoneyText(value, note) {
+    const raw = scalarText(value);
+    if (raw === null) return null;
+    const cur = (String(note || "").match(/\b(USD|CNY|EUR|GBP|JPY)\b/) || [])[1]
+      || (raw.match(/\b(USD|CNY|EUR|GBP|JPY)\b/) || [])[1] || null;
+    const num = Number(raw.replace(/[^0-9.\-]/g, ""));
+    if (!Number.isFinite(num) || !/[0-9]/.test(raw)) return raw;
+    const formatted = num.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return cur ? `${cur} ${formatted}` : formatted;
+  }
+  function formatPercentValue(value) {
+    const raw = scalarText(value);
+    if (raw === null) return null;
+    if (/%$/.test(raw.trim())) { // 后端已给百分数（如 24.00%），不重复换算
+      const n = Number(raw.replace(/[^0-9.\-]/g, ""));
+      return Number.isFinite(n) ? `${n.toFixed(2)}%` : raw;
+    }
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return raw;
+    // 小数比例（0.24）换算；大于 1 视为百分点（24 -> 24.00%）
+    return `${(Math.abs(n) <= 1 ? n * 100 : n).toFixed(2)}%`;
+  }
+  function formatRatioValue(value) {
+    const raw = scalarText(value);
+    if (raw === null) return null;
+    const n = Number(raw.replace(/[^0-9.\-]/g, ""));
+    return Number.isFinite(n) ? n.toFixed(2) : raw;
+  }
+  const SUMMARY_METRIC_ORDER = ["净销售额", "广告花费", "广告费", "广告销售额", "整体 ACOS", "ACOS", "ROAS", "订单量", "已履约", "订单原始金额"];
+  function summaryMetricsFromCard(card) {
+    const result = cardResult(card);
+    const out = [];
+    [["sales_report_summary", "销售"], ["ad_report_summary", "广告"]].forEach(([key]) => {
+      const summary = result[key];
+      if (!summary || typeof summary !== "object" || !Array.isArray(summary.metrics)) return;
+      const pending = summary.status === "pending_verification";
+      summary.metrics.forEach((row) => {
+        if (!Array.isArray(row) || row.length < 2) return;
+        const label = scalarText(row[0]);
+        const rawValue = scalarText(row[1]);
+        if (!label || rawValue === null || rawValue === "") return;
+        let value;
+        if (/ACOS/i.test(label)) value = formatPercentValue(rawValue);
+        else if (/ROAS/i.test(label)) value = formatRatioValue(rawValue);
+        else if (/订单量|已履约/.test(label)) value = formatRatioValue(rawValue).replace(/\.00$/, "");
+        else value = formatMoneyText(rawValue, row[2]);
+        if (value === null) return;
+        out.push({ label: label === "广告花费" ? "广告费" : label, value,
+          pending: pending && /广告/.test(label), sourceCount: summary.source_count });
+      });
+    });
+    out.sort((a, b) => {
+      const ia = SUMMARY_METRIC_ORDER.indexOf(a.label); const ib = SUMMARY_METRIC_ORDER.indexOf(b.label);
+      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+    });
+    return out;
+  }
+  function cardHasData(card) {
+    const result = cardResult(card);
+    if (result.period_status === "has_data") return true;
+    return summaryMetricsFromCard(card).some((m) => Number(m.sourceCount) > 0);
+  }
+  function historyFromCard(card, includeSummaryAsHistory) {
     const result = cardResult(card);
     const history = [];
-    const push = (label, value) => {
-      const text = scalarText(value);
-      if (text !== null) history.push({ label, value: text });
+    const pushMetrics = (metrics) => {
+      if (!Array.isArray(metrics)) return;
+      metrics.forEach((row) => {
+        if (!Array.isArray(row) || row.length < 2) return;
+        const label = scalarText(row[0]); const raw = scalarText(row[1]);
+        if (!label || raw === null || raw === "") return;
+        let value;
+        if (/ACOS/i.test(label)) value = formatPercentValue(raw);
+        else if (/ROAS/i.test(label)) value = formatRatioValue(raw);
+        else value = formatMoneyText(raw, row[2]);
+        if (value !== null) history.push({ label: `历史${label}`, value });
+      });
     };
-    const adSummary = result.ad_report_summary;
-    if (adSummary && typeof adSummary === "object") {
-      const m = (adSummary.metrics && typeof adSummary.metrics === "object") ? adSummary.metrics : {};
-      push("历史广告费总额", m.total_spend != null ? `${m.total_spend}${m.currency ? ` ${m.currency}` : ""}` : null);
-      push("历史广告销售额", m.total_revenue != null ? `${m.total_revenue}${m.currency ? ` ${m.currency}` : ""}` : null);
+    if (includeSummaryAsHistory) {
+      // 空窗时汇总/历史字段只进折叠参考，不进主视图
+      [["ad_report_summary", "历史广告费总额", "total_spend"],
+       ["sales_report_summary", "历史销售总额", "total_sales"]].forEach(([key, label, field]) => {
+        const summary = result[key];
+        const m = summary && typeof summary === "object" ? summary.metrics : null;
+        if (m && typeof m === "object" && !Array.isArray(m) && m[field] != null) {
+          const v = formatMoneyText(m[field], m.currency);
+          if (v !== null) history.push({ label, value: v });
+        }
+      });
+      Object.keys(result).forEach((key) => {
+        if (/^history_/.test(key)) {
+          const v = scalarText(result[key]);
+          if (v !== null) history.push({ label: "历史总额", value: v });
+        }
+      });
     }
-    const salesSummary = result.sales_report_summary;
-    if (salesSummary && typeof salesSummary === "object") {
-      const m = (salesSummary.metrics && typeof salesSummary.metrics === "object") ? salesSummary.metrics : {};
-      push("历史销售总额", m.total_sales != null ? `${m.total_sales}${m.currency ? ` ${m.currency}` : ""}` : null);
+    const ref = result.historical_reference;
+    if (ref && typeof ref === "object") {
+      pushMetrics(ref.metrics);
+      Object.values(ref).forEach((v) => { if (v && typeof v === "object") pushMetrics(v.metrics); });
     }
-    Object.keys(result).forEach((key) => {
-      if (/history|historical|all_time/.test(key)) push("历史总额", result[key]);
-    });
     return history;
   }
   function cardHeadline(card, payload) {
@@ -359,12 +442,34 @@
     const meta = (c.meta && typeof c.meta === "object") ? c.meta
       : ((result.meta && typeof result.meta === "object") ? result.meta : {});
     const reason = c.reason_code || result.reason_code || meta.reason_code || "";
-    const emptyWindow = reason === "ad_traffic_window_empty" || reason === "overview_only_no_settlements";
+    const hasData = cardHasData(c);
+    // overview_only_no_settlements 仅代表缺结算，不能推断无数据；has_data 优先。
+    const emptyWindow = !hasData && (result.period_status === "empty_window" ||
+      ["period_window_empty", "ad_window_empty", "ad_traffic_window_empty"].includes(reason));
     const period = periodText(c, payload);
     const inventory = inventoryFromCard(c);
     let conclusion = "";
+    const summaryMetrics = summaryMetricsFromCard(c);
+    const metricText = (label) => { const m = summaryMetrics.find((x) => x.label === label); return m ? m.value : null; };
     if (emptyWindow) {
-      conclusion = `期间无记录：${period} 近期窗口无明细，无法核实近期金额（不显示为 0）；历史全量见折叠参考。`;
+      conclusion = reason === "ad_window_empty" || /advertising/.test(c.title || "")
+        ? `该期间广告无记录，无法给出广告费用（无法核实近期金额，不代表花费为 0）；历史全量见折叠参考。`
+        : `该期间无记录，无法给出销售与利润数据（无法核实近期金额，不代表金额为 0）；历史全量见折叠参考。`;
+    } else if (hasData && summaryMetrics.length) {
+      const parts = [];
+      if (metricText("净销售额")) parts.push(`净销售额 ${metricText("净销售额")}`);
+      if (metricText("广告费")) parts.push(`广告费 ${metricText("广告费")}${summaryMetrics.some((m) => m.pending) ? "（待核验）" : ""}`);
+      if (metricText("ROAS")) parts.push(`ROAS ${metricText("ROAS")}`);
+      if (metricText("整体 ACOS") || metricText("ACOS")) parts.push(`ACOS ${metricText("整体 ACOS") || metricText("ACOS")}`);
+      conclusion = parts.length ? `${parts.join("，")}。` : "";
+      if (reason === "overview_only_no_settlements") {
+        const detail = result.comparison_detail || {};
+        const mixed = detail.sales_vs_ad_comparable === false &&
+          Array.isArray(detail.sales_currencies) && detail.sales_currencies.length > 1;
+        conclusion += mixed
+          ? "销售混币且缺结算与广告分摊依据，不可直接比较净利润与广告费。"
+          : "缺结算与广告分摊依据，无法给出净利润对比。";
+      }
     } else if (reason === "catalog_incomplete") {
       conclusion = "库存目录未读完，已停止补货建议，请限定店仓后重试。";
     } else if (inventory) {
@@ -379,8 +484,9 @@
       currency: currency || "币种未确认",
       source: scalarText(meta.source || result.source) || "来源未提供",
       missing: collectMissingFields(c),
-      history: historyFromCard(c),
+      history: historyFromCard(c, emptyWindow),
       emptyWindow,
+      hasData,
       inventory,
       reason,
     };
@@ -415,10 +521,9 @@
   function metricSources(card) {
     const result = cardResult(card);
     const out = [result];
-    ["selected_group", "ad_spend_summary", "summary", "metrics"].forEach((k) => {
+    ["ad_spend_summary", "summary"].forEach((k) => {
       if (result[k] && typeof result[k] === "object" && !Array.isArray(result[k])) out.push(result[k]);
     });
-    if (result.funnel && typeof result.funnel === "object") out.push(result.funnel);
     return out;
   }
   function firstReplySentence(reply) {
@@ -461,12 +566,26 @@
     const seenMetric = new Set();
     if (!headline.emptyWindow) {
       cards.forEach((c) => {
+        summaryMetricsFromCard(c).forEach((m) => {
+          const label = m.label === "整体 ACOS" ? "ACOS" : m.label;
+          if (seenMetric.has(label) || metrics.length >= 4) return;
+          metrics.push({ label, value: m.pending ? `${m.value}（待核验）` : m.value });
+          seenMetric.add(label);
+        });
+      });
+      cards.forEach((c) => {
         metricSources(c).forEach((src) => {
           METRIC_DEFS.forEach(([keys, label]) => {
             if (seenMetric.has(label) || metrics.length >= 4) return;
             for (const key of keys) {
-              const value = scalarText(src[key]);
-              if (value !== null) { metrics.push({ label, value }); seenMetric.add(label); break; }
+              const rawValue = scalarText(src[key]);
+              if (rawValue !== null) {
+                let value = rawValue;
+                if (label === "ACOS") value = formatPercentValue(rawValue);
+                else if (label === "ROAS" || label === "评分") value = formatRatioValue(rawValue);
+                else if (/费|利润|销售额|价格/.test(label)) value = formatMoneyText(rawValue, src.currency);
+                metrics.push({ label, value }); seenMetric.add(label); break;
+              }
             }
           });
         });
@@ -519,7 +638,7 @@
       headline.currency !== "币种未确认" ? `币种：${headline.currency}` : null,
       updated ? `更新时间：${updated}` : null,
     ].filter(Boolean);
-    const history = cards.flatMap((c) => historyFromCard(c));
+    const history = cards.flatMap((c) => historyFromCard(c, cardHeadline(c, p).emptyWindow));
     const hasFullReply = reply.length > 280 || (!cards.length && reply.length > 160);
     return {
       conclusion, metrics, inventoryLine,
@@ -1233,7 +1352,7 @@
     };
   }
 
-  const api = { mount, redactSensitiveText, formatDisplayValue, modeLabel, parseRichText, classifyChatFailure, cardHeadline, businessSummary };
+  const api = { mount, redactSensitiveText, formatDisplayValue, modeLabel, parseRichText, classifyChatFailure, cardHeadline, businessSummary, formatMoneyText, formatPercentValue, formatRatioValue, summaryMetricsFromCard };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
   } else {

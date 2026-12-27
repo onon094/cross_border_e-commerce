@@ -76,3 +76,13 @@ D:\Anaconda\Anaconda3\envs\ecommerce_agent\python.exe -X utf8 -m pytest -q tests
 - 修复 4 五项回归：诊断折叠恢复来源/数据源更新时间/工具调用时间/对话响应时间/完整性/审批/卡片标题/缺项原始码（含 store_id（店铺缺失/未绑定）卡片与顶层两处）；真实模型标识（真实 DeepSeek 模型/真实模型＋模拟业务数据，仅 real_model_succeeded 且非错误时）；追问等待补充信息状态保留；错误溯源保留。未删未放宽任何测试。
 - 验证：新增 tests/unit/test_04b8_MUSE_real_structure.py 用真实结构五句+无卡片样例先复现 4 failed/2 passed，修复后 6 passed；04b8 原 8 + 改版 6 + 真实结构 6 = 20 passed；04b7 回归 9 passed；node --check 通过。基线 test_agent_chat_ui.py 在云端 DOM shim 复刻 16 passed（1 项需后端集成未跑）；test_chat_demo_fixes_04b6.py 的 JS 断言脚本复刻全过（整文件需后端模块，待 Codex 组合复跑）。全量组合、本机 8526、真实 ERP 联调云端未跑，未冒充。
 - 截图：replay/fix-desktop.png（1280）、replay/fix-narrow.png（390），真实结构脱敏样例回放，人工核看库存数字可见、无 [object Object]、主视图无英文技术字段、回复简洁（未提交仓库）。
+
+## 二次返修（2026-12-27，Codex 二次复验后）
+
+- 验证数据：AGY 真实 /api/chat 完整 result_cards 响应样例（q1-q10，本地回放，未提交仓库）。先复现：q6 广告费误显分组 36516.74、ROAS/ACOS 长小数；q7/q8 有数据误报「期间无记录」；q3-q5 首句仅日期。
+- 修复 1 广告总额：汇总只认同期间同店同币种 `ad_report_summary.metrics`（[标签,值,备注] 数组），移除 selected_group/funnel 作为指标来源，禁止跨层取首个同名字段；q6 显示广告费 USD 101,081.93（待核验）、广告销售额 USD 421,174.48（待核验）、ACOS 24.00%、ROAS 4.17。分组金额不再冒充总额。
+- 修复 2 有数据误报：`overview_only_no_settlements` 仅代表缺结算；`period_status=has_data` 或汇总 source_count>0 优先判有数据。q7 首句「净销售额 USD 518,575.27，广告费 USD 140,985.01（待核验），ROAS 4.17，ACOS 24.00%。缺结算与广告分摊依据，无法给出净利润对比。」q8 混币明示不可直接比较。真实空窗（empty_window）才显示无记录，q3-q5 首句直接回答（无记录/无法给出，不代表为 0）。
+- 修复 3 格式：金额千分位+两位小数+币种；ACOS 后端给 24.00% 不重复换算、给 0.24 换算为 24.00%、给 24 按百分点；ROAS 两位小数；指标最多 4 个。
+- 新增测试 tests/unit/test_04b8_MUSE_q6_q8_real_sample.py（6 项，结构与关键值提取自真实样例最小 fixture，样例原文件不提交）；既有历史金额断言按千分位格式化等价更新 1 处，未放宽。全部 04b8 测试 26 passed，node --check 通过。
+- 截图：q6/q7 真实样例回放 replay/fix2-desktop.png（1280）、replay/fix2-narrow.png（390），已核看首屏直接回答、总额与 ROAS/ACOS 正确、无横向溢出；回放页含真实样例数据不提交仓库。
+- 未跑项：组合全量、本机 8526、真实 ERP 联调云端无法运行，待 Codex 复跑；集成仍 cherry-pick 改动文件勿整分支 merge。
