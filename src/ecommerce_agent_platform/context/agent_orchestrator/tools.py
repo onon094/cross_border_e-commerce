@@ -524,7 +524,8 @@ class AgentToolDispatcher:
                 "warehouse_id": arguments.get("warehouse_id"),
                 "sku_key": raw_sku,
             })
-        elif op == "list_replenishment_candidates":
+        elif op in {"list_replenishment_candidates", "list_snapshots"}:
+            # 外部模式偶发将无 SKU 清单请求路由到 list_snapshots 时，统一走店仓受控候选查询，绝不回退模拟快照
             result = SUPPLY.replenishment_candidates({
                 "mode": mode,
                 "store_id": arguments.get("store_id"),

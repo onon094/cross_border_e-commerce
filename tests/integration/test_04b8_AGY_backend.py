@@ -423,3 +423,142 @@ def test_tool_definitions_forbid_profit_on_single_ad_question() -> None:
     assert "view" in erp_defs["agent_profit_reconciliation"]["parameters"]["properties"]
     # dispatcher 默认存在且可导入
     assert AgentToolDispatcher() is not None
+
+
+def test_advertising_partial_pagination_blocks_recommendations_and_caps_rows(monkeypatch) -> None:
+    traffic_rows = [
+        {
+            "ad_id": f"AD-{i}",
+            "store_id": "MIMI Apparel US",
+            "currency": "USD",
+            "attribution_window_days": 7,
+            "impressions": 100,
+            "clicks": 10,
+            "orders": 1,
+            "spend": "10.00",
+            "revenue": "50.00",
+            "window_matured": True,
+        }
+        for i in range(25)
+    ]
+    spy = _PeriodGatewaySpy({
+        ("ad_traffic", "*"): envelope(
+            status="pending_verification",
+            data=traffic_rows,
+            mode="erp",
+            source="erp:/api/v1/ad-traffic",
+            completeness="partial",
+            is_mock=False,
+            reason_code="partial_pagination",
+            message="仅拉取 500/790 条记录",
+            extra_meta={"total": 790, "returned_count": 500, "pages_fetched": 5},
+        ),
+        ("ad_report", "filtered"): _report_env(
+            "ad_report",
+            source_count=360,
+            metrics=[["广告花费", "$101,081.93", "USD，当前筛选"]],
+            rows=[["2021-10-01", 180, "301,816.46", "MIMI Apparel US"]],
+        ),
+    })
+    monkeypatch.setattr(module_data, "get_gateway", lambda: spy)
+
+    res = module_data.advertising_operations({
+        "mode": "erp",
+        "start_date": "2021-09-17",
+        "end_date": "2021-10-01",
+        "store_id": "MIMI Apparel US",
+    })
+    assert res["status"] == "pending_verification"
+    assert res["recommendations_blocked"] is True
+    assert res["inventory_budget"] is None
+    assert res["experiment"] is None
+    assert len(res["rows"]) == 20
+    assert res["rows_total"] == 25
+    assert res["rows_truncated"] is True
+
+
+def test_scoped_replenishment_candidates_emits_stock_summary(monkeypatch) -> None:
+    class _ScopedGw:
+        def read(self, dataset: str, filters: dict[str, Any], mode: str) -> dict[str, Any]:
+            assert dataset == "inventory"
+            return envelope(
+                status="ok",
+                data=[
+                    {"sku_key": "SKU-ZERO", "store_id": "10", "store_name": "A03", "warehouse_id": "315", "warehouse_name": "W315", "quantity": 0, "available": 0, "store_match_status": "matched"},
+                    {"sku_key": "SKU-OK", "store_id": "10", "store_name": "A03", "warehouse_id": "315", "warehouse_name": "W315", "quantity": 14, "available": 14, "store_match_status": "matched"},
+                    {"sku_key": "SKU-UNBOUND", "store_id": None, "store_name": None, "warehouse_id": "315", "warehouse_name": "W315", "quantity": 0, "available": 0, "store_match_status": "pending_store_match"},
+                ],
+                mode="erp",
+                source="erp:/api/v1/inventory",
+                completeness="complete",
+                is_mock=False,
+                extra_meta={"total": 3, "returned_count": 3, "pages_fetched": 1},
+            )
+
+    monkeypatch.setattr("ecommerce_agent_platform.interface.web.adapters.gateway.get_gateway", lambda: _ScopedGw())
+    rt = SupplyChainRuntime()
+    res = rt.replenishment_candidates({"mode": "erp", "store_id": "A03"})
+    assert res["stock_summary"] == {
+        "total_rows": 3,
+        "matched_rows": 2,
+        "pending_store_match_rows": 1,
+        "unique_sku_count": 3,
+        "zero_available_rows": 2,
+        "zero_available_skus": ["SKU-ZERO", "SKU-UNBOUND"],
+    }
+
+
+def test_list_snapshots_routes_to_candidates_in_erp_mode(monkeypatch) -> None:
+    called: list[tuple[str, dict[str, Any]]] = []
+
+    def _fake_candidates(params: dict[str, Any]) -> dict[str, Any]:
+        called.append(("candidates", dict(params)))
+        return envelope(status="pending_verification", data=[], mode="erp", source="erp:inventory", completeness="complete", is_mock=False)
+
+    monkeypatch.setattr(
+        "ecommerce_agent_platform.interface.web.services.SUPPLY.replenishment_candidates",
+        _fake_candidates,
+    )
+    out = AgentToolDispatcher()._supply_chain_external(
+        {"operation": "list_snapshots", "warehouse_id": "322"},
+        "erp",
+    )
+    assert out.status == "pending_verification"
+    assert called == [("candidates", {"mode": "erp", "store_id": None, "warehouse_id": "322", "sku_key": None})]
+
+
+def test_advertising_compacts_large_keyword_dimensions_in_erp_mode(monkeypatch) -> None:
+    traffic_rows = [
+        {
+            "ad_id": f"AD-{i}",
+            "keyword": f"kw-{i}",
+            "store_id": "MIMI Apparel US",
+            "currency": "USD",
+            "attribution_window_days": 7,
+            "impressions": 100,
+            "clicks": 10,
+            "orders": 1,
+            "spend": "10.00",
+            "revenue": "50.00",
+            "window_matured": True,
+        }
+        for i in range(25)
+    ]
+    spy = _PeriodGatewaySpy({
+        ("ad_traffic", "*"): envelope(
+            status="pending_verification", data=traffic_rows, mode="erp", source="erp:/api/v1/ad-traffic",
+            completeness="partial", is_mock=False, reason_code="partial_pagination",
+            extra_meta={"total": 50, "returned_count": 25, "pages_fetched": 1},
+        ),
+        ("ad_report", "filtered"): _report_env(
+            "ad_report", source_count=25, metrics=[["广告花费", "$250.00", "USD"]],
+            rows=[["2021-10-01", 25, "1,250.00", "MIMI Apparel US"]],
+        ),
+    })
+    monkeypatch.setattr(module_data, "get_gateway", lambda: spy)
+    res = module_data.advertising_operations({
+        "mode": "erp", "start_date": "2021-09-17", "end_date": "2021-10-01", "store_id": "MIMI Apparel US",
+    })
+    assert res["diagnosis"]["dimensions_truncated"] is True
+    assert res["diagnosis"]["dimensions_total_counts"]["keyword"] == 25
+    assert len(res["diagnosis"]["dimensions"]["keyword"]) == 15

@@ -1136,6 +1136,30 @@ class SupplyChainRuntime:
                 item["warehouse_name"] = wh_name_val
             if item not in rows:
                 rows.append(item)
+        raw_inv_rows = [row for row in list(inventory.get("data") or []) if isinstance(row, dict)]
+        zero_available_skus: list[str] = []
+        unique_skus: list[str] = []
+        zero_available_rows = 0
+        for row in raw_inv_rows:
+            sku_v = str(row.get("sku_key") or row.get("sku") or "").strip()
+            if sku_v and sku_v not in unique_skus:
+                unique_skus.append(sku_v)
+            avail_v = row.get("available")
+            if isinstance(avail_v, (int, float)) and not isinstance(avail_v, bool) and avail_v <= 0:
+                zero_available_rows += 1
+                if sku_v and sku_v not in zero_available_skus:
+                    zero_available_skus.append(sku_v)
+        stock_summary = {
+            "total_rows": len(raw_inv_rows),
+            "matched_rows": sum(
+                1 for r in raw_inv_rows
+                if r.get("store_match_status") != "pending_store_match" and str(r.get("store_id") or "").strip()
+            ),
+            "pending_store_match_rows": len(pending_match_rows),
+            "unique_sku_count": len(unique_skus),
+            "zero_available_rows": zero_available_rows,
+            "zero_available_skus": zero_available_skus[:10],
+        }
         if not rows:
             return {
                 "status": "pending_verification" if pending_match_rows else "error",
@@ -1145,6 +1169,7 @@ class SupplyChainRuntime:
                 "warehouses": warehouses,
                 "skus": [],
                 "pending_match_rows": pending_match_rows,
+                "stock_summary": stock_summary,
                 "reason_code": "pending_store_match" if pending_match_rows else "catalog_empty",
                 "message": (
                     "已读取到库存记录，但 store_id 为 0/空且店名为空，均待匹配店铺后才能补货试算。"
@@ -1161,6 +1186,7 @@ class SupplyChainRuntime:
             "warehouses": warehouses,
             "skus": rows,
             "pending_match_rows": pending_match_rows,
+            "stock_summary": stock_summary,
             "meta": inventory.get("meta"),
         }
 
@@ -1319,7 +1345,7 @@ class SupplyChainRuntime:
             if (not wh_f or row.get("warehouse_id") == wh_f)
             and (not sku_f or row.get("sku_key") == sku_f)
         ]
-        return {
+        out_candidates: dict[str, Any] = {
             "status": "pending_verification",
             "mode": mode,
             "is_mock": mode == "mock",
@@ -1332,6 +1358,9 @@ class SupplyChainRuntime:
             "meta": cat.get("meta"),
             "message": f"已读取 {len(skus)} 条可选店仓 SKU 组合（另有 {len(pending_rows)} 条待匹配店铺记录）。需指定店仓与预算后按单 SKU 核算补货。",
         }
+        if isinstance(cat.get("stock_summary"), dict):
+            out_candidates["stock_summary"] = cat["stock_summary"]
+        return out_candidates
 
     def _combination_allowed(self, mode: str, store_id: str, warehouse_id: str, sku_key: str) -> dict[str, Any] | None:
         from ecommerce_agent_platform.interface.web.adapters.gateway import get_gateway

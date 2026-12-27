@@ -507,7 +507,10 @@ def advertising_operations(params: dict[str, Any]) -> dict[str, Any]:
     status_out = source_meta.get("status") or "ok"
     message_out = source_meta.get("message")
     reason_out = source_meta.get("reason_code")
-    recommendations_blocked = status_out in {"error", "stop"}
+    recommendations_blocked = (
+        status_out in {"error", "stop"}
+        or (mode == "erp" and (meta_out.get("completeness") == "partial" or reason_out == "partial_pagination"))
+    )
     if mode == "erp" and ad_report_result is not None and not _failed(ad_report_result):
         period_label = f"{period_info['start_date']} 至 {period_info['end_date']}" if period_info.get("start_date") else "未指定期间"
         origin_label = "显式指定" if period_info["origin"] == "explicit" else (f"默认近 {period_info['days']} 天" if period_info["origin"].startswith("default_recent_") else period_info["origin"])
@@ -557,15 +560,37 @@ def advertising_operations(params: dict[str, Any]) -> dict[str, Any]:
         reason_out = reason_out or "ad_traffic_window_empty"
         if not message_out:
             message_out = "当前日期窗口内广告明细（ad_traffic）无记录，已附 ad_report 汇总报表供核对；不给出扩量建议。"
+    rows_out = to_jsonable(scoped[:20] if (mode == "erp" and len(scoped) > 20) else scoped)
+    diagnosis_out = to_jsonable(diagnosis)
+    if mode == "erp" and isinstance(diagnosis_out, dict) and isinstance(diagnosis_out.get("dimensions"), dict):
+        dims = dict(diagnosis_out["dimensions"])
+        dim_totals: dict[str, int] = {}
+        dim_truncated = False
+        for d_name, d_val in dims.items():
+            if isinstance(d_val, dict) and len(d_val) > 15:
+                dim_totals[d_name] = len(d_val)
+                dims[d_name] = dict(list(d_val.items())[:15])
+                dim_truncated = True
+            elif isinstance(d_val, list) and len(d_val) > 15:
+                dim_totals[d_name] = len(d_val)
+                dims[d_name] = d_val[:15]
+                dim_truncated = True
+        if dim_truncated:
+            diagnosis_out = {
+                **diagnosis_out,
+                "dimensions": dims,
+                "dimensions_total_counts": dim_totals,
+                "dimensions_truncated": True,
+            }
     payload = {
         "status": status_out,
         "funnel": to_jsonable(funnel_report.to_dict()),
         "selected_group": None if selected is None else to_jsonable(selected.to_dict()),
-        "diagnosis": to_jsonable(diagnosis),
+        "diagnosis": diagnosis_out,
         "inventory_budget": to_jsonable(budget),
         "experiment": to_jsonable(experiment),
         "blocked_change": to_jsonable(blocked_proposal),
-        "rows": to_jsonable(scoped),
+        "rows": rows_out,
         "engine": "context.advertising_operations.funnel / decisions",
         "meta": meta_out,
         "reason_code": reason_out,
@@ -573,6 +598,9 @@ def advertising_operations(params: dict[str, Any]) -> dict[str, Any]:
         "recommendations_blocked": recommendations_blocked,
         "is_mock": is_mock,
     }
+    if mode == "erp" and len(scoped) > 20:
+        payload["rows_total"] = len(scoped)
+        payload["rows_truncated"] = True
     if mode == "erp":
         payload["period"] = period_info
         payload["period_status"] = ad_period_status or ("has_data" if records else "empty_window")
