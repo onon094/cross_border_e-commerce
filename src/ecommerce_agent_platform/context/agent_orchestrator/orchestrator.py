@@ -57,17 +57,24 @@ def _system_prompt(mode: str, external_modes: bool) -> str:
     elif mode == "erp" and external_modes:
         mode_rule = (
             "\n- 当前为已授权的教学 ERP 只读模式（erp）：无需 simulation_selected，可直接调用供应链、利润、广告、客服工具查询脱敏 ERP 数据。"
-            "优先支持：有哪些商品需要补货（list_replenishment_candidates）→ 限定店仓查库存（inventory_preview）→ 追问单 SKU 计算依据（replenishment_preview）。"
+            "供应链路由铁律：当用户消息已给出明确 SKU（如 MY-DEMO-R001-BL-S 或 SKU_REF_001 等临时标识）时，"
+            "无论问库存、数量/可用/预留，还是连带问是否需要补货，必须直接调用 inventory_preview（原样传入 sku_key，有店仓再传 store_id/warehouse_id），"
+            "严禁先调用 list_replenishment_candidates 扫全量库存目录；"
+            "仅在用户未提供具体 SKU 且询问哪些商品需要补货/候选清单时，才调用 list_replenishment_candidates。"
+            "若目录分页不完整（catalog_incomplete），如实展示已读取范围与未完成提示，绝不推断全局结论或误说没有商品。"
             "若编号以临时标识（如 SKU_REF_001）提供，必须原样传入 sku_key 参数，不要改写；"
-            "查得库存时明确展示总量（quantity）、可用量（available）、数据更新时间（updated_at）和来源（source），缺销量等字段仅阻止补货建议。"
+            "查得库存时必须保留零值（0）并明确展示总量（quantity）、可用量（available）、预留量（reserved）、数据更新时间（updated_at）和来源（source）；"
+            "store_id 为空或 pending_store_match 时必须明确提示店铺缺失/未绑定；缺销量等字段仅阻止补货建议。"
             "未配置 ERP 或 ERP 失败时如实报错，绝不改用报表导入或模拟数据；禁止下单、审批、退款、发消息或修改广告。"
         )
     elif mode == "import" and external_modes:
         mode_rule = (
             "\n- 当前为已授权的报表导入只读模式（import）：无需 simulation_selected，可直接调用供应链、利润、广告、客服工具查询已导入报表数据。"
-            "查库存请调用 inventory_preview（列出候选店仓可用 list_replenishment_candidates）。"
+            "当用户已给出明确 SKU（含 SKU_REF_001 等临时标识）时，必须直接调用 inventory_preview（原样传入 sku_key），"
+            "严禁先调用 list_replenishment_candidates 扫全量库存目录；仅在未给出 SKU 时才调用 list_replenishment_candidates。"
             "若编号以临时标识（如 SKU_REF_001）提供，必须原样传入 sku_key 参数，不要改写；"
-            "查得库存时必须明确展示总量（quantity）、可用量（available）、数据更新时间（updated_at）和来源（source）；缺销量、在途或报价仅阻止补货建议，不影响报告已查得的库存。"
+            "查得库存时必须保留零值（0）并明确展示总量（quantity）、可用量（available）、预留量（reserved）、数据更新时间（updated_at）和来源（source）；"
+            "缺销量、在途或报价仅阻止补货建议，不影响报告已查得的库存。"
             "严格区分 import_empty（数据集为空）、filter_no_match/import_no_match（筛选无匹配）、sku_identifier_corrupted（编号损坏/被遮蔽）和 invalid_combination（店仓组合不符）。绝不改用模拟数据。"
         )
     elif mode == "mock":

@@ -184,10 +184,13 @@ def tool_definitions(mode: str | None = None, *, external_modes: bool = False) -
             ofn = other.get("function") or {}
             if ofn.get("name") == "agent_supply_chain":
                 ofn["description"] = (
-                    f"查询{mode_label}只读供应链数据（支持 list_replenishment_candidates 发现候选店仓、"
-                    "inventory_preview 按店仓查库存、replenishment_preview 单 SKU 补货计算依据）。"
+                    f"查询{mode_label}只读供应链数据。"
+                    "已有明确 sku_key 时必须直接调用 inventory_preview（不得先调用 list_replenishment_candidates 扫描目录）；"
+                    "仅在未给出具体 SKU 且询问哪些商品需要补货时才调用 list_replenishment_candidates；"
+                    "店仓与预算齐全时可用 replenishment_preview 核验单 SKU 补货计算依据。"
                     "无需 simulation_selected；若 SKU 显示为 SKU_REF_001 等临时标识请原样传入 sku_key。"
-                    "查得库存时须展示总量、可用量、数据更新时间与来源，缺销量仅阻止补货建议；"
+                    "查得库存时须保留零值（0）并展示总量、可用量、预留量、数据更新时间与来源，店铺缺失须明确提示，缺销量仅阻止补货建议；"
+                    "分页不完整时须如实报告已读取范围，不得推断全局结论；"
                     "须区分 import_empty / filter_no_match / sku_identifier_corrupted / invalid_combination；"
                     "绝不回退其他模式或模拟、不生成订单、不提交审批。"
                 )
@@ -500,7 +503,16 @@ class AgentToolDispatcher:
         from ecommerce_agent_platform.interface.web.services import SUPPLY
 
         op = str(arguments.get("operation") or "replenishment_preview")
-        if op == "list_replenishment_candidates":
+        raw_sku = str(arguments.get("sku_key") or "").strip()
+        if op == "list_replenishment_candidates" and raw_sku:
+            # 明确给出 SKU 时直走 inventory_preview，严禁先扫全量库存目录
+            result = SUPPLY.inventory_preview({
+                "mode": mode,
+                "store_id": arguments.get("store_id"),
+                "warehouse_id": arguments.get("warehouse_id"),
+                "sku_key": raw_sku,
+            })
+        elif op == "list_replenishment_candidates":
             result = SUPPLY.replenishment_candidates({
                 "mode": mode,
                 "store_id": arguments.get("store_id"),

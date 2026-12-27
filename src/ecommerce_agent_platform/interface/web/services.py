@@ -1255,14 +1255,27 @@ class SupplyChainRuntime:
         }
 
     def replenishment_candidates(self, params: dict[str, Any]) -> dict[str, Any]:
-        """自然语言入口：回答「有哪些商品需要补货」，列出已有库存范围与待补充参数，绝不猜值。"""
+        """自然语言入口：有明确 SKU 时直查单品库存不扫目录；无 SKU 时列出已读范围与待补充参数，绝不猜值。"""
         mode = str(params.get("mode") or params.get("data_mode") or "erp").strip().lower()
-        cat = self.catalog({"mode": mode})
-        if cat.get("status") == "error":
-            return cat
         store_f = str(params.get("store_id") or "").strip()
         wh_f = str(params.get("warehouse_id") or "").strip()
         sku_f = str(params.get("sku_key") or "").strip()
+        if sku_f and mode in {"erp", "import"}:
+            return self.inventory_preview({
+                "mode": mode,
+                "store_id": store_f or None,
+                "warehouse_id": wh_f or None,
+                "sku_key": sku_f,
+            })
+        cat = self.catalog({"mode": mode})
+        if cat.get("status") == "error":
+            if cat.get("reason_code") == "catalog_incomplete":
+                out = dict(cat)
+                out.setdefault("candidates", [])
+                out.setdefault("catalog_empty", False)
+                out["next_step"] = "分页未读完，不能推断全局补货结论。请直接指定具体 SKU 查询库存，或缩小店仓范围后核验。"
+                return out
+            return cat
         skus = [
             row for row in (cat.get("skus") or [])
             if (not store_f or row.get("store_id") == store_f)
@@ -1289,18 +1302,87 @@ class SupplyChainRuntime:
         }
 
     def _combination_allowed(self, mode: str, store_id: str, warehouse_id: str, sku_key: str) -> dict[str, Any] | None:
-        catalog = self.catalog({"mode": mode})
-        if catalog.get("status") != "ok":
-            return catalog
+        from ecommerce_agent_platform.interface.web.adapters.gateway import get_gateway
+
+        scoped = get_gateway().read(
+            "inventory",
+            {"sku_key": sku_key, "store_id": store_id, "warehouse_id": warehouse_id, "limit": 100, "offset": 0},
+            mode,
+        )
+        if scoped.get("status") == "error":
+            if scoped.get("reason_code") in {"import_no_match", "filter_no_match"}:
+                return {
+                    "status": "error",
+                    "mode": mode,
+                    "is_mock": False,
+                    "draft": None,
+                    "recommendations_blocked": True,
+                    "reason_code": "invalid_combination",
+                    "message": "店铺、仓库与 SKU 组合不在当前库存记录中，已停止补货建议。",
+                    "sku_key": sku_key,
+                    "store_id": store_id,
+                    "warehouse_id": warehouse_id,
+                    "meta": scoped.get("meta") or {"mode": mode, "is_mock": False, "completeness": "missing", "missing_fields": [], "source": f"{mode}:inventory", "updated_at": None},
+                }
+            return {
+                "status": "error",
+                "mode": mode,
+                "is_mock": False,
+                "draft": None,
+                "recommendations_blocked": True,
+                "reason_code": scoped.get("reason_code") or "catalog_unavailable",
+                "message": scoped.get("message") or "无法读取目标 SKU 库存记录，已停止补货建议。",
+                "sku_key": sku_key,
+                "store_id": store_id,
+                "warehouse_id": warehouse_id,
+                "meta": scoped.get("meta") or {"mode": mode, "is_mock": False, "completeness": "missing", "missing_fields": [], "source": f"{mode}:inventory", "updated_at": None},
+                **({"error_detail_code": scoped["error_detail_code"]} if scoped.get("error_detail_code") else {}),
+            }
+
+        rows = [row for row in (scoped.get("data") or []) if isinstance(row, dict)]
         allowed = any(
-            isinstance(row, dict)
-            and row.get("store_id") == store_id
-            and row.get("warehouse_id") == warehouse_id
-            and row.get("sku_key") == sku_key
-            for row in (catalog.get("skus") or [])
+            str(row.get("store_id") or "").strip() == store_id
+            and str(row.get("warehouse_id") or row.get("wid") or row.get("warehouse_name") or "").strip() == warehouse_id
+            and str(row.get("sku_key") or row.get("sku") or "").strip() == sku_key
+            and row.get("store_match_status") != "pending_store_match"
+            for row in rows
         )
         if allowed:
             return None
+
+        meta = dict(scoped.get("meta") or {"mode": mode, "is_mock": False, "completeness": "missing", "missing_fields": [], "source": f"{mode}:inventory", "updated_at": None})
+        completeness = str(meta.get("completeness") or "missing")
+        if completeness != "complete":
+            returned_count = meta.get("returned_count")
+            if returned_count is None:
+                returned_count = len(rows)
+            total_count = meta.get("total")
+            pages_fetched = meta.get("pages_fetched")
+            range_desc = (
+                f"已读取 {returned_count}/{total_count} 条（共 {pages_fetched} 页，分页未读完）"
+                if (total_count is not None and pages_fetched is not None)
+                else (f"已读取 {returned_count}/{total_count} 条（分页未读完）" if total_count is not None else f"已读取 {returned_count} 条（分页未读完）")
+            )
+            return {
+                "status": "error",
+                "mode": mode,
+                "is_mock": False,
+                "draft": None,
+                "recommendations_blocked": True,
+                "catalog_empty": False,
+                "fetched_range": {
+                    "returned_count": returned_count,
+                    "total": total_count,
+                    "pages_fetched": pages_fetched,
+                    "complete": False,
+                },
+                "reason_code": "catalog_incomplete",
+                "message": f"目标 SKU 库存分页未读完：{range_desc}，并非没有商品，已停止补货建议。",
+                "sku_key": sku_key,
+                "store_id": store_id,
+                "warehouse_id": warehouse_id,
+                "meta": meta,
+            }
         return {
             "status": "error",
             "mode": mode,
@@ -1312,7 +1394,7 @@ class SupplyChainRuntime:
             "sku_key": sku_key,
             "store_id": store_id,
             "warehouse_id": warehouse_id,
-            "meta": catalog.get("meta") or {"mode": mode, "is_mock": False, "completeness": "missing", "missing_fields": [], "source": f"{mode}:inventory", "updated_at": None},
+            "meta": meta,
         }
 
     def suppliers(self, sku_key: str) -> dict[str, Any]:
