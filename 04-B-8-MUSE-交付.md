@@ -64,3 +64,5 @@ D:\Anaconda\Anaconda3\envs\ecommerce_agent\python.exe -X utf8 -m pytest -q tests
 - 测试：新增 `tests/unit/test_04b8_MUSE_redesign.py` 6 项，先复现 6 failed，修复后与 04b8 原 8 项、04b7 回归 9 项合计 **23 passed**；`node --check` 通过。含超长嵌套结果、零库存、缺项、部分分页、工具失败、长回复场景断言。
 - 改前/后截图（同五场景脱敏 fixture，未提交仓库）：改前 `replay/before-desktop.png`、`replay/before-narrow.png`；改后 `replay/after-desktop.png`（1280）、`replay/after-narrow.png`（390）；空态 `replay/empty-desktop.png`、`replay/empty-narrow.png`。人工核看：结论与限制首屏可见、无横向溢出、输入框不遮挡。
 - 未跑项不变：全仓库全量、本机 8526 实机、真实 ERP/DeepSeek 联调云端未跑，未冒充；AGY 后端未合入字段形态待真实样例复核。
+
+- 改版提交 SHA：`2f5baf9c637f805f9dc7fe28e620e855a4b69197`（本报告补 SHA 为其后一提交，分支头以 GitHub 为准）。
