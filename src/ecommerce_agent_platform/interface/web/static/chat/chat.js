@@ -32,14 +32,17 @@
     return { text, categories };
   }
 
+  // 改版：正文只展示标量。null/空串/空数组/嵌套对象一律隐藏（返回空串），
+  // 禁止 JSON.stringify 到正文；有效 0 保留为 "0"。
   function formatDisplayValue(value) {
-    if (value === null || value === undefined || value === "") return "未提供";
-    if (typeof value === "string") return redactSensitiveText(value).text;
-    try {
-      return redactSensitiveText(JSON.stringify(value, null, 2)).text;
-    } catch (_) {
-      return redactSensitiveText(String(value)).text;
-    }
+    if (value === null || value === undefined || value === "") return "";
+    if (typeof value === "object") return "";
+    if (typeof value === "boolean") return value ? "是" : "否";
+    return redactSensitiveText(String(value)).text;
+  }
+  function scalarText(value) {
+    const text = formatDisplayValue(value);
+    return text === "" ? null : text;
   }
 
   function modeLabel(mode) {
@@ -74,17 +77,32 @@
   function missingFieldLabel(value) {
     const raw = String(value == null ? "" : value).trim();
     const map = {
-      store_id: "store_id（店铺缺失/未绑定）",
-      warehouse_id: "warehouse_id（仓库缺失）",
-      sku_key: "sku_key（SKU 缺失）",
-      sales_orders: "sales_orders（销量数据缺失）",
-      shipments: "shipments（在途货件缺失）",
-      supplier_quotes: "supplier_quotes（供应商报价缺失）",
-      budget_cny: "budget_cny（预算缺失）",
-      safety_days: "safety_days（安全天数缺失）",
-      catalog_incomplete: "catalog_incomplete（库存目录分页未读完）",
+      store_id: "店铺未绑定（店铺缺失）",
+      warehouse_id: "仓库未确认",
+      sku_key: "SKU 未提供",
+      sales_orders: "销量数据",
+      shipments: "在途货件",
+      supplier_quotes: "供应商报价",
+      budget_cny: "预算",
+      safety_days: "安全天数",
+      catalog_incomplete: "库存目录未读完",
+      settlements: "结算数据",
+      ad_allocation: "广告费分摊依据",
+      ad_traffic_window: "近期广告明细",
+      ad_traffic_window_empty: "近期广告明细（期间无记录）",
+      overview_only_no_settlements: "结算与分摊依据",
+      ad_fee_attribution: "广告费分摊依据",
+      sales_orders_narrow_scope: "限定范围的销售订单",
+      start_date: "查询开始日期",
+      end_date: "查询结束日期",
+      store_id_or_sku_key_or_order_id: "店铺、SKU 或订单范围",
+      date_range_max_31_days: "不超过 31 天的日期范围",
+      profit_sources_incomplete: "利润来源数据",
+      settlements_unverified: "结算数据",
     };
-    return map[raw] || formatDisplayValue(raw);
+    if (map[raw]) return map[raw];
+    // 未知英文技术码不进主视图（原始码保留在诊断折叠）；中文原样保留。
+    return /[\u4e00-\u9fff]/.test(raw) ? formatDisplayValue(raw) : "其他核实依据";
   }
 
   function collectMissingFields(obj) {
@@ -92,7 +110,7 @@
     const seen = new Set();
     const push = (item) => {
       if (item === null || item === undefined || item === "") return;
-      const key = typeof item === "object" ? (item.label || item.name || item.field || JSON.stringify(item)) : String(item);
+      const key = typeof item === "object" ? (item.label || item.name || item.field || "") : String(item);
       const text = String(key).trim();
       if (text && !seen.has(text)) {
         seen.add(text);
@@ -103,7 +121,10 @@
       const meta = (obj.meta && typeof obj.meta === "object") ? obj.meta : {};
       const fields = (obj.fields && typeof obj.fields === "object" && !Array.isArray(obj.fields)) ? obj.fields : {};
       const fieldsMeta = (fields.meta && typeof fields.meta === "object") ? fields.meta : {};
-      [obj.missing_fields, obj.missing_info, meta.missing_fields, fields.missing_fields, fieldsMeta.missing_fields].forEach((arr) => {
+      const result = (obj.result && typeof obj.result === "object" && !Array.isArray(obj.result)) ? obj.result : {};
+      const resultMeta = (result.meta && typeof result.meta === "object") ? result.meta : {};
+      [obj.missing_fields, obj.missing_info, meta.missing_fields, fields.missing_fields, fieldsMeta.missing_fields,
+       result.missing_fields, resultMeta.missing_fields].forEach((arr) => {
         if (Array.isArray(arr)) arr.forEach(push);
       });
     }
@@ -114,10 +135,12 @@
     if (!card || typeof card !== "object") return null;
     const fields = (card.fields && typeof card.fields === "object" && !Array.isArray(card.fields)) ? card.fields : {};
     const meta = (card.meta && typeof card.meta === "object") ? card.meta : ((fields.meta && typeof fields.meta === "object") ? fields.meta : {});
+    const result = (card.result && typeof card.result === "object" && !Array.isArray(card.result)) ? card.result : {};
     const range = (card.fetched_range && typeof card.fetched_range === "object")
       ? card.fetched_range
-      : ((fields.fetched_range && typeof fields.fetched_range === "object") ? fields.fetched_range : null);
-    const reason = card.reason_code || fields.reason_code;
+      : ((result.fetched_range && typeof result.fetched_range === "object") ? result.fetched_range
+        : ((fields.fetched_range && typeof fields.fetched_range === "object") ? fields.fetched_range : null));
+    const reason = card.reason_code || result.reason_code || fields.reason_code;
     const returned = range && range.returned_count !== undefined && range.returned_count !== null ? range.returned_count : meta.returned_count;
     const total = range && range.total !== undefined && range.total !== null ? range.total : meta.total;
     const pages = range && range.pages_fetched !== undefined && range.pages_fetched !== null ? range.pages_fetched : meta.pages_fetched;
@@ -126,18 +149,24 @@
     const partial = !emptyWindow && !singleComplete && (reason === "catalog_incomplete" || reason === "partial_pagination" || (range && range.complete === false) || meta.completeness === "partial");
     if (!partial) return null;
     if (returned === undefined && total === undefined) return null;
-    const parts = [];
-    if (returned !== undefined && returned !== null && total !== undefined && total !== null) {
-      parts.push(`已读取 ${returned} / ${total} 条`);
-    } else if (returned !== undefined && returned !== null) {
-      parts.push(`已读取 ${returned} 条`);
+    const countText = (returned !== undefined && returned !== null && total !== undefined && total !== null)
+      ? `${returned} / ${total} 条` : `${returned} 条`;
+    const pagesText = (pages !== undefined && pages !== null) ? `（共 ${pages} 页）` : "";
+    const isAdDetail = card.title === "agent_advertising_operations" ||
+      Boolean(result.ad_report_summary) || /ad[-_]traffic/.test(String(meta.source || ""));
+    if (isAdDetail && reason !== "catalog_incomplete") {
+      // 明细分页与汇总完整性分开：500/790 是广告明细已读范围，不是汇总未读完。
+      const summaryComplete = result.ad_report_summary &&
+        result.ad_report_summary.completeness === "complete";
+      return `广告明细已读 ${countText}${pagesText}，明细分页未读完` +
+        (summaryComplete ? "，上方汇总金额不受明细分页影响" : "，汇总完整性见上方说明") +
+        "；下一步：如需逐条核对明细，请缩小日期范围或限定店铺后重试。";
     }
-    if (pages !== undefined && pages !== null) parts.push(`共 ${pages} 页`);
-    parts.push("分页未读完");
+    const parts = [`已读取 ${countText}${pagesText}`];
     if (reason === "catalog_incomplete" || card.catalog_empty === false || fields.catalog_empty === false) {
       parts.push("并非没有商品，已停止补货建议");
     }
-    return parts.join(" · ");
+    return `已读取范围（非完整目录）：${parts.join(" · ")}；下一步：限定店仓或收窄范围（店铺/类目/日期）后重试。`;
   }
 
   function statusLabel(status) {
@@ -176,12 +205,13 @@
   // 渲染时经 createElement+textContent 落 DOM，绝不拼接 HTML。
   function parseInlineSegments(text) {
     const segments = [];
-    const re = /\*\*([^*]+)\*\*/g;
+    const re = /\*\*([^*]+)\*\*|`([^`]+)`/g;
     let last = 0;
     let match;
     while ((match = re.exec(text)) !== null) {
       if (match.index > last) segments.push({ text: text.slice(last, match.index), bold: false });
-      segments.push({ text: match[1], bold: true });
+      if (match[1] !== undefined) segments.push({ text: match[1], bold: true });
+      else segments.push({ text: match[2], bold: false, code: true });
       last = match.index + match[0].length;
     }
     if (last < text.length) segments.push({ text: text.slice(last), bold: false });
@@ -210,7 +240,23 @@
     };
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
-      if (line.trim().startsWith("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      const heading = line.match(/^\s{0,3}(#{1,4})\s+(.+)$/);
+      const listItem = line.match(/^\s*(?:[-*+]|\d+[.)])\s+(.+)$/);
+      if (heading) {
+        flush();
+        blocks.push({ type: "heading", level: Math.min(heading[1].length + 2, 6), segments: parseInlineSegments(heading[2].trim()) });
+      } else if (listItem) {
+        flush();
+        const ordered = /^\s*\d/.test(line);
+        const items = [parseInlineSegments(listItem[1].trim())];
+        while (i + 1 < lines.length) {
+          const next = lines[i + 1].match(/^\s*(?:[-*+]|\d+[.)])\s+(.+)$/);
+          if (!next) break;
+          i += 1;
+          items.push(parseInlineSegments(next[1].trim()));
+        }
+        blocks.push({ type: "list", ordered, items });
+      } else if (line.trim().startsWith("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
         flush();
         const head = splitTableRow(line).map(parseInlineSegments);
         const rows = [];
@@ -232,6 +278,432 @@
     return blocks;
   }
 
+
+  // 返修：真实响应适配。contracts.to_dict 形态：result_cards[].title=工具名，
+  // 数据在 result/fields（items[]、selected_group、ad_report_summary、period 对象）。
+  const TOOL_NAMES = ["agent_supply_chain", "agent_profit_reconciliation",
+    "agent_advertising_operations", "agent_product_research", "agent_customer_service"];
+  function cardResult(card) {
+    const c = (card && typeof card === "object") ? card : {};
+    if (c.result && typeof c.result === "object" && !Array.isArray(c.result)) return c.result;
+    if (c.fields && typeof c.fields === "object" && !Array.isArray(c.fields)) return c.fields;
+    return {};
+  }
+  function periodText(card, payload) {
+    const c = card || {};
+    const result = cardResult(c);
+    const meta = (c.meta && typeof c.meta === "object") ? c.meta : {};
+    const resultMeta = (result.meta && typeof result.meta === "object") ? result.meta : {};
+    const tools = (payload && (payload.tool_calls || payload.tools)) || [];
+    const args = (Array.isArray(tools) && tools[0] && tools[0].arguments) || {};
+    const periodObj = [result.period, c.period, meta.period, resultMeta.period]
+      .find((v) => v && typeof v === "object");
+    let start = null;
+    let end = null;
+    if (periodObj) {
+      start = periodObj.start_date || periodObj.start || periodObj.from_date || null;
+      end = periodObj.end_date || periodObj.end || periodObj.to_date || null;
+    }
+    start = start || result.start_date || c.start_date || meta.start_date || args.period_start || args.start_date || null;
+    end = end || result.end_date || c.end_date || meta.end_date || args.period_end || args.end_date || null;
+    if (start || end) return `${start || "未确认"} 至 ${end || "未确认"}`;
+    const raw = [result.period, c.period, meta.period, result.window_label, result.query_period]
+      .find((v) => typeof v === "string" && v.trim());
+    return raw ? raw.trim() : "期间未确认";
+  }
+  function inventoryFromCard(card) {
+    const result = cardResult(card);
+    const items = Array.isArray(result.items) ? result.items
+      : (Array.isArray(result.candidates) ? result.candidates : []);
+    const item = items.find((x) => x && typeof x === "object" &&
+      (x.quantity !== undefined || x.available !== undefined || x.reserved !== undefined ||
+       x.total_quantity !== undefined || x.available_quantity !== undefined));
+    const src = item || result;
+    const has = ["quantity", "available", "reserved", "total_quantity",
+      "available_quantity", "reserved_quantity"].some((k) => src[k] !== undefined && src[k] !== null);
+    if (!has) return null;
+    const qty = (...keys) => {
+      for (const k of keys) if (src[k] !== undefined && src[k] !== null && src[k] !== "") return String(src[k]);
+      return null;
+    };
+    return {
+      sku: qty("sku_key", "sku"),
+      warehouse: qty("warehouse_name", "warehouse_id", "warehouse", "wid"),
+      warehouseIsName: Boolean(src.warehouse_name),
+      store: qty("store_id", "store"),
+      total: qty("total_quantity", "quantity", "total_qty"),
+      available: qty("available_quantity", "available", "available_qty"),
+      reserved: qty("reserved_quantity", "reserved", "reserved_qty"),
+    };
+  }
+
+  // 二次返修：汇总只认同期间同店同币种的 *_summary.metrics（[标签,值,备注] 数组），
+  // 禁止跨层取 selected_group/funnel 分组同名字段当总额。
+  function formatMoneyText(value, note) {
+    const raw = scalarText(value);
+    if (raw === null) return null;
+    const cur = (String(note || "").match(/\b(USD|CNY|EUR|GBP|JPY)\b/) || [])[1]
+      || (raw.match(/\b(USD|CNY|EUR|GBP|JPY)\b/) || [])[1] || null;
+    const num = Number(raw.replace(/[^0-9.\-]/g, ""));
+    if (!Number.isFinite(num) || !/[0-9]/.test(raw)) return raw;
+    const formatted = num.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return cur ? `${cur} ${formatted}` : formatted;
+  }
+  function formatPercentValue(value) {
+    const raw = scalarText(value);
+    if (raw === null) return null;
+    if (/%$/.test(raw.trim())) { // 后端已给百分数（如 24.00%），不重复换算
+      const n = Number(raw.replace(/[^0-9.\-]/g, ""));
+      return Number.isFinite(n) ? `${n.toFixed(2)}%` : raw;
+    }
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return raw;
+    // 小数比例（0.24）换算；大于 1 视为百分点（24 -> 24.00%）
+    return `${(Math.abs(n) <= 1 ? n * 100 : n).toFixed(2)}%`;
+  }
+  function formatRatioValue(value) {
+    const raw = scalarText(value);
+    if (raw === null) return null;
+    const n = Number(raw.replace(/[^0-9.\-]/g, ""));
+    return Number.isFinite(n) ? n.toFixed(2) : raw;
+  }
+  const SUMMARY_METRIC_ORDER = ["净销售额", "广告花费", "广告费", "广告销售额", "整体 ACOS", "ACOS", "ROAS", "订单量", "已履约", "订单原始金额"];
+  function summaryMetricsFromCard(card) {
+    const result = cardResult(card);
+    const out = [];
+    [["sales_report_summary", "销售"], ["ad_report_summary", "广告"]].forEach(([key]) => {
+      const summary = result[key];
+      if (!summary || typeof summary !== "object" || !Array.isArray(summary.metrics)) return;
+      const pending = summary.status === "pending_verification";
+      summary.metrics.forEach((row) => {
+        if (!Array.isArray(row) || row.length < 2) return;
+        const label = scalarText(row[0]);
+        const rawValue = scalarText(row[1]);
+        if (!label || rawValue === null || rawValue === "") return;
+        let value;
+        if (/ACOS/i.test(label)) value = formatPercentValue(rawValue);
+        else if (/ROAS/i.test(label)) value = formatRatioValue(rawValue);
+        else if (/订单量|已履约/.test(label)) value = formatRatioValue(rawValue).replace(/\.00$/, "");
+        else value = formatMoneyText(rawValue, row[2]);
+        if (value === null) return;
+        out.push({ label: label === "广告花费" ? "广告费" : label, value,
+          pending: pending && /广告/.test(label), sourceCount: summary.source_count });
+      });
+    });
+    out.sort((a, b) => {
+      const ia = SUMMARY_METRIC_ORDER.indexOf(a.label); const ib = SUMMARY_METRIC_ORDER.indexOf(b.label);
+      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+    });
+    return out;
+  }
+  function cardHasData(card) {
+    const result = cardResult(card);
+    if (result.period_status === "has_data") return true;
+    return summaryMetricsFromCard(card).some((m) => Number(m.sourceCount) > 0);
+  }
+  function historyFromCard(card, includeSummaryAsHistory) {
+    const result = cardResult(card);
+    const history = [];
+    const pushMetrics = (metrics) => {
+      if (!Array.isArray(metrics)) return;
+      metrics.forEach((row) => {
+        if (!Array.isArray(row) || row.length < 2) return;
+        const label = scalarText(row[0]); const raw = scalarText(row[1]);
+        if (!label || raw === null || raw === "") return;
+        let value;
+        if (/ACOS/i.test(label)) value = formatPercentValue(raw);
+        else if (/ROAS/i.test(label)) value = formatRatioValue(raw);
+        else value = formatMoneyText(raw, row[2]);
+        if (value !== null) history.push({ label: `历史${label}`, value });
+      });
+    };
+    if (includeSummaryAsHistory) {
+      // 空窗时汇总/历史字段只进折叠参考，不进主视图
+      [["ad_report_summary", "历史广告费总额", "total_spend"],
+       ["sales_report_summary", "历史销售总额", "total_sales"]].forEach(([key, label, field]) => {
+        const summary = result[key];
+        const m = summary && typeof summary === "object" ? summary.metrics : null;
+        if (m && typeof m === "object" && !Array.isArray(m) && m[field] != null) {
+          const v = formatMoneyText(m[field], m.currency);
+          if (v !== null) history.push({ label, value: v });
+        }
+      });
+      Object.keys(result).forEach((key) => {
+        if (/^history_/.test(key)) {
+          const v = scalarText(result[key]);
+          if (v !== null) history.push({ label: "历史总额", value: v });
+        }
+      });
+    }
+    const ref = result.historical_reference;
+    if (ref && typeof ref === "object") {
+      pushMetrics(ref.metrics);
+      Object.values(ref).forEach((v) => { if (v && typeof v === "object") pushMetrics(v.metrics); });
+    }
+    return history;
+  }
+  function cardHeadline(card, payload) {
+    const c = (card && typeof card === "object") ? card : {};
+    const result = cardResult(c);
+    const meta = (c.meta && typeof c.meta === "object") ? c.meta
+      : ((result.meta && typeof result.meta === "object") ? result.meta : {});
+    const reason = c.reason_code || result.reason_code || meta.reason_code || "";
+    const hasData = cardHasData(c);
+    // overview_only_no_settlements 仅代表缺结算，不能推断无数据；has_data 优先。
+    const emptyWindow = !hasData && (result.period_status === "empty_window" ||
+      ["period_window_empty", "ad_window_empty", "ad_traffic_window_empty"].includes(reason));
+    const period = periodText(c, payload);
+    const inventory = inventoryFromCard(c);
+    let conclusion = "";
+    const summaryMetrics = summaryMetricsFromCard(c);
+    const metricText = (label) => { const m = summaryMetrics.find((x) => x.label === label); return m ? m.value : null; };
+    if (emptyWindow) {
+      conclusion = reason === "ad_window_empty" || /advertising/.test(c.title || "")
+        ? `该期间广告无记录，无法给出广告费用（无法核实近期金额，不代表花费为 0）；历史全量见折叠参考。`
+        : `该期间无记录，无法给出销售与利润数据（无法核实近期金额，不代表金额为 0）；历史全量见折叠参考。`;
+    } else if (hasData && summaryMetrics.length) {
+      const parts = [];
+      if (metricText("净销售额")) parts.push(`净销售额 ${metricText("净销售额")}`);
+      if (metricText("广告费")) parts.push(`广告费 ${metricText("广告费")}${summaryMetrics.some((m) => m.pending) ? "（待核验）" : ""}`);
+      if (metricText("ROAS")) parts.push(`ROAS ${metricText("ROAS")}`);
+      if (metricText("整体 ACOS") || metricText("ACOS")) parts.push(`ACOS ${metricText("整体 ACOS") || metricText("ACOS")}`);
+      conclusion = parts.length ? `${parts.join("，")}。` : "";
+      if (reason === "overview_only_no_settlements") {
+        const detail = result.comparison_detail || {};
+        const mixed = detail.sales_vs_ad_comparable === false &&
+          Array.isArray(detail.sales_currencies) && detail.sales_currencies.length > 1;
+        conclusion += mixed
+          ? "销售混币且缺结算与广告分摊依据，不可直接比较净利润与广告费。"
+          : "缺结算与广告分摊依据，无法给出净利润对比。";
+      }
+    } else if (reason === "catalog_incomplete") {
+      conclusion = "库存目录未读完，已停止补货建议，请限定店仓后重试。";
+    } else if (inventory) {
+      conclusion = "已查到该 SKU 的库存（见下方数字）。";
+    }
+    const currency = scalarText(result.currency || result.currency_requested || meta.currency ||
+      (result.ad_report_summary && result.ad_report_summary.metrics && result.ad_report_summary.metrics.currency));
+    return {
+      conclusion,
+      period,
+      scope: scalarText(result.scope || meta.scope) || "范围未确认",
+      currency: currency || "币种未确认",
+      source: scalarText(meta.source || result.source) || "来源未提供",
+      missing: collectMissingFields(c),
+      history: historyFromCard(c, emptyWindow),
+      emptyWindow,
+      hasData,
+      inventory,
+      reason,
+    };
+  }
+
+  const METRIC_DEFS = [
+    [["net_profit", "profit_amount", "profit"], "利润"],
+    [["spend", "ad_spend", "ad_cost", "advertising_cost"], "广告费"],
+    [["roas"], "ROAS"],
+    [["acos"], "ACOS"],
+    [["revenue", "sales_amount", "attributed_sales"], "销售额"],
+    [["orders_count", "order_count", "sales_orders_count"], "销售订单"],
+    [["price", "sale_price"], "价格"],
+    [["rating", "score"], "评分"],
+  ];
+  const SOURCE_LABELS = {
+    "erp:ad_traffic": "ERP 广告数据", "erp:profit": "ERP 利润数据",
+    "erp:profit+ad": "ERP 利润与广告数据", "erp:inventory": "ERP 库存数据",
+    "erp:profit_reconciliation": "ERP 利润数据",
+    "erp:sales_report+ad_report+exchange_rates": "ERP 销售与广告汇总",
+  };
+  function friendlySource(value) {
+    const text = scalarText(value);
+    if (!text) return null;
+    if (SOURCE_LABELS[text]) return SOURCE_LABELS[text];
+    if (/inventory/.test(text)) return "ERP 库存数据";
+    if (/ad[-_]traffic|ad[-_]report/.test(text)) return "ERP 广告数据";
+    if (/sales[-_]report/.test(text)) return "ERP 销售数据";
+    if (/profit|sales/.test(text)) return "ERP 利润数据";
+    if (/^erp:/.test(text) || text.includes("/api/")) return "教学 ERP 数据";
+    return text;
+  }
+  function metricSources(card) {
+    const result = cardResult(card);
+    const out = [result];
+    ["ad_spend_summary", "summary"].forEach((k) => {
+      if (result[k] && typeof result[k] === "object" && !Array.isArray(result[k])) out.push(result[k]);
+    });
+    return out;
+  }
+  function firstReplySentence(reply) {
+    const lines = String(reply || "").split("\n")
+      .map((x) => x.replace(/^#+\s*/, "").replace(/\*\*/g, "").trim()).filter(Boolean);
+    for (const line of lines) {
+      if (/历史.*(总额|全量)|技术说明/.test(line)) continue;
+      return line.length > 160 ? `${line.slice(0, 160)}…` : line;
+    }
+    return "";
+  }
+  function businessSummary(payload) {
+    const p = (payload && typeof payload === "object") ? payload : {};
+    const cards = Array.isArray(p.result_cards) ? p.result_cards
+      : (Array.isArray(p.cards) ? p.cards : (Array.isArray(p.results) ? p.results : []));
+    const card = cards[0] || {};
+    const headline = cardHeadline(card, p);
+    const reply = scalarText(p.reply || p.text || p.answer || "") || "";
+    const isError = p.status === "error" || p.status === "stop";
+    const resultMessage = scalarText(cardResult(card).message);
+    let conclusion;
+    if (isError && !cards.length) {
+      conclusion = `业务失败：${scalarText(p.message || p.detail) || "服务端返回业务失败，未自动切换数据模式。"}`;
+    } else if (headline.conclusion) {
+      conclusion = headline.conclusion;
+    } else if (firstReplySentence(reply)) {
+      conclusion = firstReplySentence(reply);
+    } else if (resultMessage) {
+      conclusion = resultMessage;
+    } else if (cards.length) {
+      conclusion = "已收到查询结果，关键数字见下方；缺项补齐前不作确定结论。";
+    } else {
+      conclusion = "服务已返回，但没有提供文字回复。";
+    }
+    if (TOOL_NAMES.includes(conclusion.trim())) {
+      conclusion = firstReplySentence(reply) || resultMessage || "已收到查询结果，关键数字见下方。";
+    }
+    // 仓库查询等主视图不露接口路径：来源路径换友好名称（原始证据保留折叠诊断 JSON）。
+    conclusion = conclusion
+      .replace(/来源\s*erp:\/api\/v1\/inventory/g, "来源：ERP 库存数据")
+      .replace(/erp:\/api\/v1\/[a-z-]+/g, (m) => friendlySource(m) || "教学 ERP 数据")
+      .replace(/\/api\/v1\/[a-z-]+/g, "教学 ERP 接口");
+    if (conclusion.length > 160) conclusion = `${conclusion.slice(0, 160)}…`;
+    const metrics = [];
+    const seenMetric = new Set();
+    if (!headline.emptyWindow) {
+      cards.forEach((c) => {
+        summaryMetricsFromCard(c).forEach((m) => {
+          const label = m.label === "整体 ACOS" ? "ACOS" : m.label;
+          if (seenMetric.has(label) || metrics.length >= 4) return;
+          metrics.push({ label, value: m.pending ? `${m.value}（待核验）` : m.value });
+          seenMetric.add(label);
+        });
+      });
+      cards.forEach((c) => {
+        metricSources(c).forEach((src) => {
+          METRIC_DEFS.forEach(([keys, label]) => {
+            if (seenMetric.has(label) || metrics.length >= 4) return;
+            for (const key of keys) {
+              const rawValue = scalarText(src[key]);
+              if (rawValue !== null) {
+                let value = rawValue;
+                if (label === "ACOS") value = formatPercentValue(rawValue);
+                else if (label === "ROAS" || label === "评分") value = formatRatioValue(rawValue);
+                else if (/费|利润|销售额|价格/.test(label)) value = formatMoneyText(rawValue, src.currency);
+                metrics.push({ label, value }); seenMetric.add(label); break;
+              }
+            }
+          });
+        });
+      });
+    }
+    let inventoryLine = null;
+    const invCard = cards.find((c) => inventoryFromCard(c));
+    if (invCard) {
+      const inv = inventoryFromCard(invCard);
+      const warehouseName = inv.warehouse
+        ? (inv.warehouseIsName ? inv.warehouse : `仓库 ${inv.warehouse}`) : "仓库未确认";
+      const qtyText = (v) => (v === null ? "未知" : `${v} 件`);
+      inventoryLine = `${inv.sku || "该 SKU"} · ${warehouseName}。可用 ${qtyText(inv.available)}｜总量 ${qtyText(inv.total)}｜预留 ${qtyText(inv.reserved)}。`;
+      if (!inv.store) inventoryLine += "店铺未绑定，暂不能判断是否补货。";
+    }
+    const listItems = [];
+    cards.forEach((c) => {
+      const result = cardResult(c);
+      [result.candidates, result.products, c && c.items].forEach((arr) => {
+        if (!Array.isArray(arr)) return;
+        arr.forEach((item) => {
+          if (!item || typeof item !== "object") return;
+          if (item.quantity !== undefined || item.available !== undefined) return; // 库存行走 inventoryLine
+          const name = scalarText(item.title || item.name || item.sku_key || item.sku || item.question);
+          if (!name) return;
+          const extras = [scalarText(item.price), scalarText(item.rating) ? `评分 ${scalarText(item.rating)}` : null,
+            scalarText(item.suggestion || item.advice), scalarText(item.pending_action)].filter(Boolean);
+          listItems.push(extras.length ? `${name} · ${extras.join(" · ")}` : name);
+        });
+      });
+    });
+    // 整合前优化：首句已直答的金额/数值不在指标卡重复展示。
+    for (let i = metrics.length - 1; i >= 0; i -= 1) {
+      const bare = String(metrics[i].value).replace(/（待核验）$/, "").trim();
+      const numeric = (bare.match(/[0-9][0-9,]*\.[0-9]{2}/g) || []);
+      if (bare && conclusion.includes(bare)) metrics.splice(i, 1);
+      else if (numeric.length && numeric.every((n) => conclusion.includes(n))) metrics.splice(i, 1);
+    }
+    const missingRaw = [];
+    collectMissingFields(p).concat(cards.flatMap((c) => collectMissingFields(c)))
+      .forEach((m) => { if (!missingRaw.includes(m)) missingRaw.push(m); });
+    const rangeLineEarly = cards.map((c) => formatFetchedRange(c)).find(Boolean) || null;
+    const missingLabels = [...new Set(missingRaw
+      .filter((m) => !(rangeLineEarly && m === "catalog_incomplete"))
+      .map(missingFieldLabel))];
+    const missingNote = missingLabels.length
+      ? `还缺：${missingLabels.join("、")}，补齐后才能确认。` : null;
+    const rangeLine = rangeLineEarly;
+    let nextStep = null;
+    // 分页范围与下一步已合并进 rangeLine 一条提示，不再单独重复。
+    if (rangeLine) nextStep = null;
+    else if (missingRaw.includes("store_id")) nextStep = "下一步：先绑定店铺，再判断是否补货。";
+    else if (missingRaw.some((m) => /settlement|ad_allocation|ad_fee/.test(m))) {
+      nextStep = "下一步：补齐结算与广告分摊依据后，再看利润对比。";
+    } else if (headline.emptyWindow) nextStep = "下一步：确认查询日期范围后重试近期数据。";
+    const meta = (card.meta && typeof card.meta === "object") ? card.meta : {};
+    const updated = scalarText(card.updated_at || meta.updated_at || p.updated_at);
+    // 来源注明店铺与实际币种集合（混币按集合显示，不只写请求币种）。
+    const storeNames = [];
+    const currencies = [];
+    const addStore = (v) => { const t = scalarText(v); if (t && !storeNames.includes(t)) storeNames.push(t); };
+    const addCurrency = (v) => {
+      (Array.isArray(v) ? v : [v]).forEach((x) => {
+        const t = scalarText(x);
+        if (t && /^[A-Z]{3}$/.test(t) && !currencies.includes(t)) currencies.push(t);
+      });
+    };
+    cards.forEach((c) => {
+      const r = cardResult(c);
+      const periodObj = (r.period && typeof r.period === "object") ? r.period : {};
+      addStore(periodObj.store_name); addStore(r.store_name);
+      if (r.scope === "aggregate_overview" || (c.meta && c.meta.scope === "aggregate_overview")) addStore("全店铺汇总");
+      addCurrency(periodObj.currency);
+      ["sales_report_summary", "ad_report_summary"].forEach((k) => {
+        if (r[k] && typeof r[k] === "object") addCurrency(r[k].currencies);
+      });
+      const detail = r.comparison_detail || {};
+      addCurrency(detail.sales_currencies); addCurrency(detail.ad_currencies);
+    });
+    ((p.tool_calls || p.tools) || []).forEach((t) => {
+      const a = (t && t.arguments) || {};
+      if (a.store_id && !/^[0-9]+$/.test(String(a.store_id))) addStore(a.store_id);
+    });
+    if (!currencies.length && headline.currency !== "币种未确认") addCurrency(headline.currency);
+    currencies.sort();
+    const sourceParts = [
+      friendlySource(meta.source || headline.source) ? `来源：${friendlySource(meta.source || headline.source)}` : null,
+      storeNames.length ? `店铺：${storeNames.join("、")}` : null,
+      cards.length ? `查询期间：${headline.period}` : null,
+      currencies.length ? `币种：${currencies.join("/")}` : null,
+      updated ? `更新时间：${updated}` : null,
+    ].filter(Boolean);
+    const history = cards.flatMap((c) => historyFromCard(c, cardHeadline(c, p).emptyWindow));
+    const hasFullReply = reply.length > 280 || (!cards.length && reply.length > 160);
+    return {
+      conclusion, metrics, inventoryLine,
+      listItems: listItems.slice(0, 3), listMore: Math.max(0, listItems.length - 3),
+      listAll: listItems,
+      sourceLine: sourceParts.join(" · "),
+      missingNote, nextStep, rangeLine, history,
+      hasFullReply,
+      isError,
+      isMock: p.is_mock === true || p.mode === "mock" || meta.mode === "mock",
+    };
+  }
+
   function mount(container, options) {
     if (!container || !container.ownerDocument) throw new TypeError("需要提供有效的挂载容器");
     const doc = container.ownerDocument;
@@ -246,6 +718,7 @@
     let busy = false;
     let destroyed = false;
     let activeController = null;
+    let keepStateText = "";
 
     function el(tag, className, text) {
       const item = doc.createElement(tag);
@@ -267,7 +740,8 @@
 
     function appendSegments(parent, segments) {
       segments.forEach((seg) => {
-        if (seg.bold) parent.appendChild(el("strong", "", seg.text));
+        if (seg.code) parent.appendChild(el("code", "ac-rich-code", seg.text));
+        else if (seg.bold) parent.appendChild(el("strong", "", seg.text));
         else parent.appendChild(doc.createTextNode(seg.text));
       });
     }
@@ -298,6 +772,18 @@
           table.appendChild(tbody);
           wrap.appendChild(table);
           parent.appendChild(wrap);
+        } else if (block.type === "heading") {
+          const h = el(`h${block.level || 4}`, "ac-rich-h");
+          appendSegments(h, block.segments);
+          parent.appendChild(h);
+        } else if (block.type === "list") {
+          const list = el(block.ordered ? "ol" : "ul", "ac-rich-list");
+          block.items.forEach((item) => {
+            const li = el("li", "");
+            appendSegments(li, item);
+            list.appendChild(li);
+          });
+          parent.appendChild(list);
         } else {
           const para = el("p", "ac-rich-p");
           appendSegments(para, block.segments);
@@ -323,7 +809,7 @@
     const brand = el("div", "ac-brand-mark", "C");
     brand.setAttribute("aria-hidden", "true");
     const titleGroup = el("div", "ac-title-group");
-    titleGroup.append(el("h1", "ac-title", "跨境电商 Agent 平台"), el("p", "ac-subtitle", "商家对话 · 结果可追溯 · 高风险操作需审批"));
+    titleGroup.append(el("h1", "ac-title", "跨境电商 Agent"));
     const topSpacer = el("div", "ac-top-spacer");
     const network = el("div", "ac-network");
     network.setAttribute("role", "status");
@@ -332,7 +818,9 @@
     const networkLabel = network.querySelector(".ac-network-label");
     const modeWrap = el("div", "ac-select-wrap");
     const modeLabelElement = el("label", "", "数据模式");
+    modeLabelElement.htmlFor = "ac-mode-select";
     const modeSelect = el("select", "ac-mode-select");
+    modeSelect.id = "ac-mode-select";
     modeSelect.setAttribute("aria-label", "选择数据模式");
     Object.entries(MODES).forEach(([value, label]) => {
       const option = el("option", "", label);
@@ -345,19 +833,12 @@
     resetButton.setAttribute("aria-label", "开始新对话并清除当前对话内容");
     topbar.append(brand, titleGroup, topSpacer, network, modeWrap, resetButton);
 
-    const notice = el("div", "ac-notice");
-    notice.setAttribute("role", "note");
-    notice.append(el("span", "ac-notice-icon", "!"));
-    const noticeText = el("div", "");
-    noticeText.append(el("strong", "", "隐私与安全提示："), doc.createTextNode("买家邮箱、电话和地址会在发送前自动遮蔽。买家消息和外部文档内容按不可信数据展示，不会作为操作指令执行。"));
-    notice.appendChild(noticeText);
+    const notice = el("details", "ac-safety-fold");
+    notice.appendChild(el("summary", "", "隐私与安全提示：发送前自动遮蔽买家邮箱、电话与地址；高风险操作只给建议、需审批。"));
+    notice.appendChild(el("p", "", "买家消息和外部文档内容按不可信数据展示，不会作为操作指令执行。采购、广告调整、退款和发送消息只展示建议或待审批草稿，此界面不提供执行按钮。"));
 
     const content = el("div", "ac-content");
-    const pageHead = el("div", "ac-page-head");
-    const pageTitleGroup = el("div", "");
-    pageTitleGroup.append(el("h2", "", "对话工作台"), el("p", "", "自然语言发起分析；逐项查看工具调用、结果来源与审批状态。"));
-    const modeChip = el("span", "ac-mode-chip");
-    pageHead.append(pageTitleGroup, modeChip);
+    const modeChip = el("span", "ac-mode-chip ac-sr-only");
 
     const layout = el("div", "ac-layout");
     const chatPanel = el("section", "ac-panel ac-chat-panel");
@@ -374,13 +855,13 @@
     messages.setAttribute("aria-live", "polite");
 
     const welcome = el("div", "ac-welcome");
-    welcome.append(el("div", "ac-welcome-icon", "✦"), el("h3", "", "你想先了解什么？"), el("p", "", "描述业务问题即可。若缺少店铺、SKU 或日期等必要信息，工作台会先追问，不会替你猜测。"));
+    welcome.append(el("h3", "", "你想先了解什么？"), el("p", "", "直接提问即可；缺店铺、SKU 或日期时会先追问，不替你猜。"));
     const prompts = el("div", "ac-prompts");
-    ["查一个 SKU 的库存和补货建议", "对比近期利润与广告费用", "汇总客服退货原因"].forEach((text) => {
-      const prompt = button("ac-prompt", text);
+    ["最近广告费用是多少？", "查询近期销售和利润情况", "最近有哪些商品需要补货？"].forEach((text) => {
+      const prompt = button("ac-prompt ac-quick", text);
       prompt.addEventListener("click", () => {
         input.value = text;
-        input.focus();
+        form.requestSubmit();
       });
       prompts.appendChild(prompt);
     });
@@ -389,46 +870,35 @@
 
     const form = el("form", "ac-compose");
     const composeBox = el("div", "ac-compose-box");
+    const inputLabel = el("label", "ac-sr-only", "输入业务问题");
+    inputLabel.htmlFor = "ac-chat-input";
     const input = el("textarea", "ac-input");
+    input.id = "ac-chat-input";
     input.setAttribute("aria-label", "输入业务问题");
     input.setAttribute("placeholder", "输入问题；按 Enter 发送，Shift + Enter 换行");
     input.rows = 2;
     const sendButton = el("button", "ac-send", "发送");
     sendButton.type = "submit";
     sendButton.setAttribute("aria-label", "发送问题");
-    composeBox.append(input, sendButton);
+    composeBox.append(inputLabel, input, sendButton);
     const composeFoot = el("div", "ac-compose-foot");
-    composeFoot.append(el("span", "", "提交前会在本机遮蔽邮箱、电话与明确标注的地址"), el("span", "", "结果与动作以服务端实际响应为准"));
+    composeFoot.append(el("span", "", "Enter 发送 · Shift+Enter 换行"));
     form.append(composeBox, composeFoot);
     chatPanel.append(panelHead, messages, form);
 
-    const aside = el("aside", "ac-side");
-    const stagesPanel = el("section", "ac-panel");
-    stagesPanel.append(el("h3", "", "处理过程"));
-    const stages = el("ol", "ac-stage-list");
-    ["识别问题与必要信息", "调用获准的业务工具", "返回结果、来源和更新时间"].forEach((text, index) => {
-      const item = el("li", "");
-      item.append(el("span", "ac-stage-number", String(index + 1)), el("span", "", text));
-      stages.appendChild(item);
-    });
-    stagesPanel.appendChild(stages);
-    const safetyPanel = el("section", "ac-panel ac-safe-note");
-    safetyPanel.append(el("h3", "", "审批与安全边界"), el("p", "", "采购、广告调整、退款和发送消息只展示建议或待审批草稿。此界面不提供执行按钮。外部文档、买家消息和工具输出仅作为数据呈现。"));
-    const backendPanel = el("section", "ac-panel");
-    backendPanel.append(el("h3", "", "服务状态"), el("p", "", "DeepSeek 请求由服务端处理。密钥不进入浏览器；服务不可用时会显示明确原因，数据模式不会自动切换。"));
-    // 04-B-7：ERP 配置状态与实测连通分开展示（configured 不代表已联网）。
+    const aside = el("aside", "ac-erp-bar");
     const erpBox = el("div", "ac-erp-status");
     erpBox.setAttribute("role", "status");
     erpBox.setAttribute("aria-live", "polite");
-    const erpConfigLine = el("p", "ac-erp-line", "ERP 配置状态：检测中…");
-    const erpProbeLine = el("p", "ac-erp-line", "ERP 实测连通：尚未实测（配置就绪不代表已联网）");
-    const erpRefresh = button("ac-btn ac-erp-refresh", "刷新 ERP 状态");
+    const erpConfigLine = el("span", "ac-erp-line", "ERP 配置状态：检测中…");
+    const erpProbeLine = el("span", "ac-erp-line", "ERP 实测连通：尚未实测（配置就绪不代表已联网）");
+    const erpRefresh = button("ac-btn ac-erp-refresh", "刷新");
+    erpRefresh.setAttribute("aria-label", "刷新 ERP 状态");
     erpBox.append(erpConfigLine, erpProbeLine, erpRefresh);
-    backendPanel.appendChild(erpBox);
-    aside.append(stagesPanel, safetyPanel, backendPanel);
-    layout.append(chatPanel, aside);
-    content.append(pageHead, layout);
-    const footer = el("footer", "ac-footer", "仅展示本次服务端响应；缺失来源或更新时间时会明确标注。模拟数据始终带有模拟标记。任何高风险业务动作均须沿用既有审批流程。");
+    aside.appendChild(erpBox);
+    layout.append(chatPanel);
+    content.append(aside, layout);
+    const footer = el("footer", "ac-footer", "结果以服务端实际响应为准；模拟数据带模拟标记。");
     app.append(topbar, notice, content, footer);
     container.appendChild(app);
 
@@ -498,7 +968,7 @@
       modeSelect.disabled = value;
       resetButton.disabled = value;
       conversationState.classList.toggle("is-busy", value);
-      conversationStateText.textContent = value ? "处理中" : "等待提问";
+      conversationStateText.textContent = value ? "处理中" : (keepStateText || "等待提问");
       sendButton.textContent = value ? "处理中…" : "发送";
     }
     function scrollToLatest() {
@@ -590,287 +1060,209 @@
       parent.appendChild(tags);
     }
     function renderSources(parent, sources) {
+      // 改版：来源去重、友好名称，不堆接口路径/英文状态码/JSON。
       const list = Array.isArray(sources) ? sources : (sources ? [sources] : []);
-      if (!list.length) return;
+      const seen = new Set();
+      const items = [];
+      list.forEach((source) => {
+        let name = null;
+        let extra = null;
+        if (source && typeof source === "object") {
+          name = friendlySource(source.name || source.source || source.title);
+          if (source.freshness === "stale") extra = "缓存（已过期）";
+          else if (source.cached === true || source.from_cache === true) extra = "缓存";
+          else if (source.freshness === "live") extra = "实时";
+          if (source.updated_at) extra = extra ? `${extra} · ${source.updated_at}` : String(source.updated_at);
+        } else {
+          name = friendlySource(source);
+        }
+        if (!name) return;
+        const text = extra ? `${name} · ${extra}` : name;
+        if (seen.has(text)) return;
+        seen.add(text);
+        items.push(text);
+      });
+      if (!items.length) return;
       const sourceList = el("div", "ac-source-list");
       sourceList.setAttribute("aria-label", "数据来源");
-      list.forEach((source) => {
-        let value = source;
-        if (source && typeof source === "object") {
-          const name = source.name || source.source || source.title || source.url || source.path;
-          if (name) {
-            const parts = [String(name)];
-            const srcMode = source.source_mode || "";
-            if (srcMode) parts.push(srcMode);
-            else if (source.freshness === "stale") parts.push("缓存（已过期）");
-            else if (source.freshness === "fresh" && source.cached === true) parts.push("缓存（有效）");
-            else if (source.cached === true) parts.push("缓存");
-            else if (source.from_cache === true) parts.push("缓存");
-            else if (source.freshness === "live") parts.push("实时");
-            if (source.status) parts.push(statusLabel(source.status));
-            if (source.error_code && source.error_code !== "ok") parts.push(`错误码：${source.error_code}`);
-            if (source.updated_at) parts.push(`采集时间：${source.updated_at}`);
-            if (source.reused_session_result === true) parts.push("复用本会话结果");
-            value = parts.join(" · ");
-          } else {
-            value = JSON.stringify(source);
-          }
-        }
-        sourceList.appendChild(el("div", "ac-source-item", formatDisplayValue(value)));
-      });
+      items.forEach((text) => sourceList.appendChild(el("div", "ac-source-item", text)));
       parent.appendChild(sourceList);
     }
     function sourceUpdateLabel(sources) {
       const list = Array.isArray(sources) ? sources : (sources ? [sources] : []);
       return list
         .filter((source) => source && typeof source === "object" && source.updated_at)
-        .map((source) => `${source.name || source.source || "数据源"}：${source.updated_at}`)
+        .map((source) => `${friendlySource(source.name || source.source) || "数据源"}：${source.updated_at}`)
         .join("；") || null;
     }
+    const TOOL_LABELS = {
+      agent_supply_chain: "库存与补货查询", agent_profit_reconciliation: "利润查询",
+      agent_advertising_operations: "广告查询", agent_product_research: "选品查询",
+      agent_customer_service: "客服查询",
+    };
     function renderTool(tool, index, parent) {
-      const details = el("details", "ac-tool");
-      const summary = el("summary", "");
-      const name = tool && (tool.name || tool.tool || tool.label) ? (tool.name || tool.tool || tool.label) : `工具 ${index + 1}`;
+      // 改版：工具过程只留名称/状态/一句话，不展示调用参数与结果 JSON。
+      const row = el("div", "ac-tool-row");
+      const rawName = tool && (tool.name || tool.tool || tool.label) ? String(tool.name || tool.tool || tool.label) : "";
+      const name = TOOL_LABELS[rawName] || rawName || `工具 ${index + 1}`;
       const status = tool && (tool.status || tool.state) ? (tool.status || tool.state) : "completed";
-      summary.append(el("span", "ac-tool-name", formatDisplayValue(name)), el("span", "ac-tool-status", statusLabel(status)));
-      details.appendChild(summary);
-      const body = el("div", "ac-tool-content");
-      const args = tool && (tool.arguments !== undefined ? tool.arguments : (tool.input !== undefined ? tool.input : tool.params));
-      if (args !== undefined) {
-        body.appendChild(el("div", "ac-tool-status", "调用参数（仅展示）"));
-        body.appendChild(el("pre", "ac-tool-block", formatDisplayValue(args)));
-      }
-      const result = tool && (tool.result !== undefined ? tool.result : tool.output);
-      if (result !== undefined) {
-        body.appendChild(el("div", "ac-tool-status", "工具结果"));
-        body.appendChild(el("pre", "ac-tool-block", formatDisplayValue(result)));
-      }
-      if (tool && tool.message) body.appendChild(el("div", "ac-tool-block", formatDisplayValue(tool.message)));
-      if (!body.childNodes.length) body.appendChild(el("div", "ac-tool-status", "未提供调用详情"));
-      details.appendChild(body);
-      parent.appendChild(details);
+      row.append(el("span", "ac-tool-name", rawName && TOOL_LABELS[rawName] ? `${name}（${rawName}）` : name), el("span", "ac-tool-status", statusLabel(status)));
+      const message = scalarText(tool && tool.message);
+      if (message) row.appendChild(el("span", "ac-tool-msg", message));
+      parent.appendChild(row);
     }
     function renderCard(card, index, parent, responseMode) {
-      const meta = (card && card.meta && typeof card.meta === "object") ? card.meta : {};
-      const sourceValue = card && card.sources !== undefined ? card.sources : (card && card.source !== undefined ? card.source : meta.source);
-      const updated = card && card.updated_at !== undefined ? card.updated_at : meta.updated_at;
-      const sourceUpdated = sourceUpdateLabel(sourceValue);
-      const completeness = card && card.completeness !== undefined ? card.completeness : meta.completeness;
-      const mode = card && card.mode ? card.mode : (meta.mode || responseMode);
-      const isMock = card && card.is_mock === true || meta.is_mock === true || mode === "mock";
-      const approval = card && card.approval_status ? card.approval_status : (card && card.approval && card.approval.status ? card.approval.status : null);
-      const status = card && card.status ? card.status : null;
-      const title = card && (card.title || card.name || card.label) ? (card.title || card.name || card.label) : `结果 ${index + 1}`;
-      const cardEl = el("section", "ac-result-card");
-      cardEl.setAttribute("aria-label", `结果卡片：${formatDisplayValue(title)}`);
-      const head = el("div", "ac-result-head");
-      const headText = el("div", "");
-      headText.appendChild(el("h4", "ac-result-title", formatDisplayValue(title)));
-      if (card && (card.summary || card.description || card.reply)) headText.appendChild(el("p", "ac-result-summary", formatDisplayValue(card.summary || card.description || card.reply)));
-      const headTags = el("div", "ac-tags");
-      if (status) headTags.appendChild(makeTag(statusLabel(status), status === "error" || status === "stop" ? "is-error" : (status === "pending_verification" ? "is-warn" : "is-ok")));
-      if (approval) headTags.appendChild(makeTag(`审批：${statusLabel(approval)}`, /pending|待/.test(String(approval)) ? "is-warn" : ""));
-      if (isMock) headTags.appendChild(makeTag("模拟数据", "is-mock"));
-      head.append(headText, headTags);
-      const body = el("div", "ac-result-body");
-      const metaTags = [];
-      if (completeness) metaTags.push({ text: `完整性：${statusLabel(completeness)}`, variant: completeness === "partial" || completeness === "missing" ? "is-warn" : "" });
-      if (mode) metaTags.push({ text: `模式：${modeLabel(mode)}`, variant: mode === "mock" ? "is-mock" : "" });
-      if (metaTags.length) appendStatusTags(body, metaTags);
-      const fields = card && card.fields;
-      if (Array.isArray(fields) && fields.length) {
-        const grid = el("div", "ac-result-fields");
-        fields.forEach((field) => {
-          const box = el("div", "ac-field");
-          const label = field && typeof field === "object" ? (field.label || field.name || field.key || "字段") : "字段";
-          const value = field && typeof field === "object" ? field.value : field;
-          box.append(el("span", "ac-field-label", formatDisplayValue(label)), el("span", "ac-field-value", formatDisplayValue(value)));
-          grid.appendChild(box);
-        });
-        body.appendChild(grid);
-      } else if (fields && typeof fields === "object") {
-        const grid = el("div", "ac-result-fields");
-        Object.entries(fields).forEach(([label, value]) => {
-          const box = el("div", "ac-field");
-          box.append(el("span", "ac-field-label", formatDisplayValue(label)), el("span", "ac-field-value", formatDisplayValue(value)));
-          grid.appendChild(box);
-        });
-        body.appendChild(grid);
-      }
-      const missing = collectMissingFields(card);
-      const rangeSummary = formatFetchedRange(card);
-      if (rangeSummary) {
-        const rangeBox = el("div", "ac-followup");
-        rangeBox.append(el("strong", "", "已读取范围（非完整目录）"), el("div", "", rangeSummary));
-        body.appendChild(rangeBox);
-      }
-      if (missing.length) {
-        const note = el("div", "ac-followup");
-        note.appendChild(el("strong", "", "缺失字段 / 待核实提示"));
-        const list = el("ul", "");
-        missing.forEach((field) => list.appendChild(el("li", "", missingFieldLabel(field))));
-        note.appendChild(list);
-        body.appendChild(note);
-      }
-      const metadata = el("dl", "ac-meta-list");
-      const displayedSource = Array.isArray(sourceValue) && sourceValue.length === 0 ? null : sourceValue;
-      [["来源", displayedSource], ["数据源更新时间", sourceUpdated], ["工具调用时间", updated], ["完整性", completeness]].forEach(([label, value]) => {
-        const display = value === null || value === undefined || value === "" ? (label === "数据源更新时间" ? "数据源更新时间未提供" : (label === "来源" ? "来源未提供" : "未提供")) : formatDisplayValue(value);
-        metadata.append(el("dt", "", label), el("dd", "", display));
-      });
-      body.appendChild(metadata);
-      renderSources(body, sourceValue);
-      cardEl.append(head, body);
+      // 改版：单卡只渲染业务摘要（结论/指标<=4/库存行/列表3行/来源一行/缺项一条）。
+      const summary = businessSummary({ result_cards: [card || {}], mode: responseMode });
+      const cardEl = el("section", "ac-summary");
+      cardEl.setAttribute("aria-label", "业务摘要");
+      renderSummaryBody(cardEl, summary);
       parent.appendChild(cardEl);
     }
-    function renderFollowup(parent, payload) {
-      const question = payload.follow_up_question || payload.followup_question || payload.question || "";
-      const list = collectMissingFields(payload);
-      const cards = payload.result_cards || payload.cards || payload.results || [];
-      if (Array.isArray(cards)) {
-        cards.forEach((card) => {
-          collectMissingFields(card).forEach((item) => {
-            if (!list.includes(item)) list.push(item);
-          });
+    function renderSummaryBody(parent, summary) {
+      const conclusion = el("div", "ac-conclusion");
+      renderRichText(conclusion, summary.conclusion);
+      parent.appendChild(conclusion);
+      if (summary.inventoryLine) parent.appendChild(el("p", "ac-inventory-line", summary.inventoryLine));
+      if (summary.metrics.length) {
+        const grid = el("div", "ac-metrics");
+        summary.metrics.forEach((metric) => {
+          const box = el("div", "ac-metric");
+          box.append(el("span", "ac-metric-label", metric.label), el("span", "ac-metric-value", metric.value));
+          grid.appendChild(box);
         });
+        parent.appendChild(grid);
       }
-      if (!question && !list.length) return;
-      const isClarification = Boolean(question) || payload.status === "clarification_needed";
-      const box = el("div", "ac-followup");
-      box.appendChild(el("strong", "", isClarification ? "需要补充信息" : "缺失字段 / 待核实提示"));
-      if (question) box.appendChild(el("div", "", formatDisplayValue(question)));
-      if (list.length) {
-        const ul = el("ul", "");
-        list.forEach((item) => {
-          ul.appendChild(el("li", "", missingFieldLabel(item)));
+      if (summary.listItems.length) {
+        const list = el("ul", "ac-summary-list");
+        summary.listItems.forEach((item) => list.appendChild(el("li", "", item)));
+        parent.appendChild(list);
+        if (summary.listMore > 0) {
+          const more = el("details", "ac-fold");
+          more.appendChild(el("summary", "", `展开其余 ${summary.listMore} 项`));
+          const rest = el("ul", "ac-summary-list");
+          summary.listAll.slice(3).forEach((item) => rest.appendChild(el("li", "", item)));
+          more.appendChild(rest);
+          parent.appendChild(more);
+        }
+      }
+      if (summary.rangeLine) parent.appendChild(el("p", "ac-note-line", summary.rangeLine));
+      if (summary.missingNote) parent.appendChild(el("p", "ac-note-line is-warn", summary.missingNote));
+      if (summary.nextStep) parent.appendChild(el("p", "ac-next-step", summary.nextStep));
+      if (summary.sourceLine) parent.appendChild(el("p", "ac-source-line", summary.sourceLine));
+      if (summary.history.length) {
+        const hist = el("details", "ac-fold");
+        hist.appendChild(el("summary", "", "查看历史汇总（历史总额，非近期）"));
+        summary.history.forEach((item) => {
+          hist.appendChild(el("div", "ac-history-item", `${item.label}：${item.value}`));
         });
-        box.appendChild(ul);
+        parent.appendChild(hist);
       }
-      parent.appendChild(box);
-      if (question) input.setAttribute("placeholder", formatDisplayValue(question));
     }
-    function appendTraceAndSourceDetails(parent, payload, responseMode) {
+    function renderFollowup(parent, payload) {
+      const question = scalarText(payload.follow_up_question || payload.followup_question || payload.question);
+      if (!question) return;
+      const box = el("div", "ac-note-line is-warn");
+      box.append(el("strong", "", "需要补充信息："), doc.createTextNode(question));
+      parent.appendChild(box);
+      input.setAttribute("placeholder", question);
+    }
+    function appendDiagnostics(parent, payload, responseMode) {
+      // 工具过程与脱敏诊断统一折叠，普通视图不堆原始 JSON。
+      const details = el("details", "ac-fold ac-diagnostics");
+      details.appendChild(el("summary", "", "查看诊断信息（工具过程与原始数据）"));
       const tools = payload.tools || payload.tool_calls || payload.calls || [];
       if (Array.isArray(tools) && tools.length) {
         const toolSection = el("section", "ac-tools");
         toolSection.setAttribute("aria-label", "工具调用过程");
         toolSection.appendChild(el("div", "ac-message-label", `工具调用过程 · ${tools.length} 项`));
         tools.forEach((tool, index) => renderTool(tool || {}, index, toolSection));
-        parent.appendChild(toolSection);
+        details.appendChild(toolSection);
       }
-      const cards = payload.result_cards || payload.cards || payload.results || [];
-      if (Array.isArray(cards) && cards.length) {
-        const results = el("section", "ac-results");
-        results.setAttribute("aria-label", "结果卡片");
-        results.appendChild(el("div", "ac-message-label", "结果卡片"));
-        cards.forEach((card, index) => renderCard(card || {}, index, results, responseMode));
-        parent.appendChild(results);
-      }
-      renderSources(parent, payload.sources || (payload.meta && payload.meta.sources));
-      if (payload.updated_at) {
-        const responseTime = el("dl", "ac-meta-list");
-        responseTime.append(el("dt", "", "对话响应时间"), el("dd", "", formatDisplayValue(payload.updated_at)));
-        parent.appendChild(responseTime);
-      }
+      renderSources(details, payload.sources || (payload.meta && payload.meta.sources));
+      const diag = el("dl", "ac-meta-list");
+      const srcList = Array.isArray(payload.sources) ? payload.sources : [];
+      const srcUpdated = srcList.find((x) => x && x.updated_at);
+      const toolList = Array.isArray(tools) ? tools : [];
+      const toolUpdated = toolList.find((x) => x && x.updated_at);
+      const cardList = Array.isArray(payload.result_cards) ? payload.result_cards : [];
+      const missingRaw = collectMissingFields(payload)
+        .concat(cardList.flatMap((c) => collectMissingFields(c)));
+      const rows = [
+        ["来源", srcList.length ? [...new Set(srcList.map((x) => friendlySource(x && (x.source || x.name || x.label)) || "").filter(Boolean))].join("；") : "来源未提供"],
+        ["数据源更新时间", srcUpdated ? String(srcUpdated.updated_at) : "数据源更新时间未提供"],
+        ["工具调用时间", toolUpdated ? String(toolUpdated.updated_at) : "工具调用时间未提供"],
+        ["对话响应时间", payload.updated_at ? String(payload.updated_at) : "对话响应时间未提供"],
+        ["完整性", statusLabel(payload.completeness || (cardList[0] && cardList[0].completeness) || "complete")],
+        ["审批状态", statusLabel(payload.approval_status || "not_requested")],
+        ["结果卡片", cardList.length ? cardList.map((c) => String((c && c.title) || "")).filter(Boolean).join("；") : "无"],
+        ["缺失字段（原始）", [...new Set(missingRaw)].map((m) => m === "store_id" ? "store_id（店铺缺失/未绑定）" : m).join("、") || "无"],
+        ["缺失字段（卡片）", cardList.flatMap((c) => collectMissingFields(c))
+          .map((m) => m === "store_id" ? "store_id（店铺缺失/未绑定）" : m).join("、") || "无"],
+      ];
+      rows.forEach(([label, value]) => {
+        diag.append(el("dt", "", label), el("dd", "", formatDisplayValue(value) || value));
+      });
+      details.appendChild(diag);
+      appendRawJson(details, payload);
+      parent.appendChild(details);
+    }
+    function appendTraceAndSourceDetails(parent, payload, responseMode) {
+      appendDiagnostics(parent, payload, responseMode);
     }
     function renderResponse(payload) {
-      const message = makeMessage("assistant", "Cue 对话助手");
-      const reply = payload.reply || payload.answer || payload.follow_up_question || payload.message;
-      const bubble = el("div", "ac-message-bubble ac-rich");
-      if (reply) renderRichText(bubble, reply);
-      else bubble.textContent = "服务已返回，但没有提供文字回复。";
-      message.appendChild(bubble);
-      // 04-B-7：HTTP 200 业务失败与部分分页单独横幅，业务卡片仍优先展示。
+      const message = makeMessage("assistant", "助手");
+      const summary = businessSummary(payload);
+      const reply = scalarText(payload.reply || payload.answer || "") || "";
+      const box = el("div", "ac-summary");
+      renderSummaryBody(box, summary);
+      message.appendChild(box);
       if (payload.status === "error" || payload.status === "stop") {
         const banner = el("div", "ac-banner is-error");
         banner.setAttribute("role", "alert");
         banner.append(el("strong", "", "业务失败："), doc.createTextNode(
-          formatDisplayValue(payload.message || payload.error_code || payload.error || "服务端返回业务失败状态，未自动切换数据模式。")));
+          scalarText(payload.message || payload.error_code || payload.error) || "服务端返回业务失败状态，未自动切换数据模式。"));
         message.appendChild(banner);
       }
-      const completeness = payload.completeness || (payload.meta && payload.meta.completeness);
-      const isPaginatedPartial = (() => {
-        const cards = Array.isArray(payload.result_cards) ? payload.result_cards : [];
-        const pMeta = payload.meta && typeof payload.meta === "object" ? payload.meta : {};
-        const pReason = payload.reason_code || pMeta.reason_code;
-        if (pReason === "catalog_incomplete" || pReason === "partial_pagination") return true;
-        if (pMeta.fetched_range && pMeta.fetched_range.complete === false) return true;
-        if (cards.some((c) => {
-          const f = c && typeof c.fields === "object" && c.fields ? c.fields : {};
-          const r = (c && c.reason_code) || f.reason_code;
-          const fr = (c && c.fetched_range) || f.fetched_range;
-          return r === "catalog_incomplete" || r === "partial_pagination" || (fr && fr.complete === false);
-        })) return true;
-        if (completeness === "partial") {
-          if (pReason === "ad_traffic_window_empty" || pReason === "overview_only_no_settlements") return false;
-          const returned = pMeta.returned_count;
-          const total = pMeta.total;
-          if (returned !== undefined && total !== undefined && Number(returned) >= Number(total)) return false;
-          const missing = collectMissingFields(payload);
-          if (missing.length > 0 && returned === undefined && total === undefined) return false;
-          if (missing.length > 0 && cards.every((c) => {
-            const cm = (c && c.meta) || {};
-            const cr = cm.returned_count;
-            const ct = cm.total;
-            const fr = c && c.fetched_range;
-            return !(fr && fr.complete === false) && (cr === undefined || ct === undefined || Number(cr) >= Number(ct));
-          })) return false;
-          return true;
-        }
-        return false;
-      })();
-      if (isPaginatedPartial) {
+      const cards = Array.isArray(payload.result_cards) ? payload.result_cards : [];
+      const partial = !summary.rangeLine && cards.some((c) => formatFetchedRange(c));
+      if (partial && payload.status !== "error") {
         const banner = el("div", "ac-banner is-warn");
         banner.append(el("strong", "", "部分分页："), doc.createTextNode(
-          "数据分页未读完，以下为已读取范围内的结果，不代表完整目录或完整报表。"));
+          "数据分页未读完，以上为已读取范围内的结果，不代表完整目录或完整报表。"));
         message.appendChild(banner);
       }
-      const status = payload.status;
-      const responseMode = (payload.meta && payload.meta.mode) || payload.mode || modeSelect.value;
-      const responseTags = [];
-      if (status && status !== "ok") {
-        responseTags.push({ text: `处理状态：${statusLabel(status)}`, variant: status === "error" || status === "stop" ? "is-error" : "is-warn" });
+      const tags = [];
+      if (summary.isMock) tags.push({ text: "模拟数据", variant: "is-mock" });
+      if (payload.real_model_succeeded === true && payload.status !== "error" &&
+          !payload.error_code && payload.status !== "missing_api_key") {
+        tags.push({ text: summary.isMock ? "真实模型＋模拟业务数据" : "真实 DeepSeek 模型", variant: "is-ok" });
       }
-      if (payload.approval_status) {
-        const pendingApproval = /pending|not_submitted|not_requested/i.test(String(payload.approval_status));
-        responseTags.push({ text: `审批状态：${statusLabel(payload.approval_status)}`, variant: pendingApproval ? "is-warn" : "is-ok" });
+      if (payload.approval_status && /pending|not_submitted/i.test(String(payload.approval_status))) {
+        tags.push({ text: `审批：${statusLabel(payload.approval_status)}`, variant: "is-warn" });
       }
-      if (payload.is_mock === true || responseMode === "mock") responseTags.push({ text: "模拟数据", variant: "is-mock" });
-      if (payload.answer_source === "program_facts") {
-        responseTags.push({ text: "程序直接核算", variant: "is-ok" });
-      } else if (payload.answer_verified === false) {
-        responseTags.push({ text: "模型补充文字未通过校验 · 已展示程序核实结果", variant: "is-warn" });
-      } else if (payload.answer_verified === true) {
-        responseTags.push({ text: "AI 分析已通过证据校验", variant: "is-ok" });
+      if (tags.length) appendStatusTags(message, tags);
+      // 长回答且已有可靠结构化摘要时折叠完整正文；无卡片时正文即结论，不折叠截断。
+      if (summary.hasFullReply) {
+        const full = el("details", "ac-fold");
+        full.appendChild(el("summary", "", "查看完整回答"));
+        const fullBody = el("div", "ac-full-reply");
+        renderRichText(fullBody, reply);
+        full.appendChild(fullBody);
+        message.appendChild(full);
+      } else if (reply && !cards.length && reply !== summary.conclusion) {
+        const body = el("div", "ac-full-reply");
+        renderRichText(body, reply);
+        message.appendChild(body);
       }
-      if (
-        payload.real_model_succeeded === true &&
-        !payload.error_code &&
-        !payload.error &&
-        status !== "error" &&
-        status !== "missing_api_key" &&
-        status !== "timeout" &&
-        status !== "network_error" &&
-        status !== "provider_error" &&
-        status !== "http_error" &&
-        status !== "invalid_response"
-      ) {
-        if (payload.is_mock === true || responseMode === "mock") {
-          responseTags.push({ text: "真实模型＋模拟业务数据", variant: "is-mock" });
-        } else {
-          responseTags.push({ text: "真实 DeepSeek 模型", variant: "is-ok" });
-        }
-      }
-      if (responseTags.length) {
-        const statusWrap = el("div", "ac-results");
-        appendStatusTags(statusWrap, responseTags);
-        message.appendChild(statusWrap);
-      }
-      appendTraceAndSourceDetails(message, payload, responseMode);
       renderFollowup(message, payload);
-      appendRawJson(message, payload);
+      appendDiagnostics(message, payload, (payload.meta && payload.meta.mode) || payload.mode || modeSelect.value);
       input.setAttribute("placeholder", payload.follow_up_question ? formatDisplayValue(payload.follow_up_question) : "输入后续问题或补充信息…");
-      conversationStateText.textContent = status === "pending_verification" ? "待核实" : (status === "pending_approval" ? "待审批" : "已返回结果");
+      const status = payload.status;
+      keepStateText = status === "clarification_needed" ? "等待补充信息" : "";
+      conversationStateText.textContent = status === "pending_verification" ? "待核实"
+        : (status === "pending_approval" ? "待审批"
+        : (status === "clarification_needed" ? "等待补充信息" : "已返回结果"));
       scrollToLatest();
     }
     function isErrorPayload(payload) {
@@ -941,9 +1333,8 @@
           const info = errorMessage(code, payload.message || payload.detail || "", response.status, null, { payload });
           const errMessage = addError(info.body, info.title, info.help);
           const errMode = (payload.meta && payload.meta.mode) || payload.mode || requestMode;
-          appendTraceAndSourceDetails(errMessage, payload, errMode);
           renderFollowup(errMessage, payload);
-          appendRawJson(errMessage, payload);
+          appendDiagnostics(errMessage, payload, errMode);
           conversationStateText.textContent = "处理失败";
           scrollToLatest();
         } else {
@@ -1013,7 +1404,7 @@
     };
   }
 
-  const api = { mount, redactSensitiveText, formatDisplayValue, modeLabel, parseRichText, classifyChatFailure };
+  const api = { mount, redactSensitiveText, formatDisplayValue, modeLabel, parseRichText, classifyChatFailure, cardHeadline, businessSummary, formatMoneyText, formatPercentValue, formatRatioValue, summaryMetricsFromCard };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
   } else {
