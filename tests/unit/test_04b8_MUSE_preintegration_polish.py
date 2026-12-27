@@ -103,7 +103,11 @@ PAYLOADS = {
 }
 
 
-def run_node():
+# q7 是全店铺对照，明确给出后端范围，不从报表类型推断。
+PAYLOADS["q7"]["result_cards"][0]["result"].setdefault("comparison_detail", {})["store_scope"] = "all_stores"
+
+
+def run_node(payloads=PAYLOADS):
     node = shutil.which("node")
     assert node, "需要 node"
     script = """
@@ -115,7 +119,7 @@ for(const [k,v] of Object.entries(payloads)) out[k]=api.businessSummary(v);
 console.log(JSON.stringify(out));
 """
     tmp = ROOT / "tests/unit/_polish_payloads_tmp.json"
-    tmp.write_text(json.dumps(PAYLOADS, ensure_ascii=False), encoding="utf-8")
+    tmp.write_text(json.dumps(payloads, ensure_ascii=False), encoding="utf-8")
     try:
         r = subprocess.run([node, "-e", script, str(JS), str(tmp)],
                            capture_output=True, text=True, timeout=30)
@@ -181,3 +185,22 @@ def test_ad_detail_pagination_labeled_not_summary():
         assert "非完整目录" not in line
     assert "1000 / 1382" in out["q2"]["rangeLine"]
     assert "广告明细" not in out["q2"]["rangeLine"]
+
+def test_store_scope_from_result_not_aggregation_or_request():
+    from copy import deepcopy
+    payloads = {name: deepcopy(PAYLOADS["q7"]) for name in ("single", "unknown", "conflict")}
+    for name, payload in payloads.items():
+        profit, ad = [c["result"] for c in payload["result_cards"]]
+        detail = profit["comparison_detail"]
+        if name == "unknown":
+            detail.pop("store_scope")
+            payload["tool_calls"] = [{"arguments": {"store_id": "Requested only"}}]
+        else:
+            detail["store_scope"] = profit["period"]["store_name"] = "MIMI Apparel US"
+            ad["period"]["store_name"] = "Other Shop" if name == "conflict" else "MIMI Apparel US"
+    out = run_node(payloads)
+    line = out["single"]["sourceLine"]
+    assert line.count("MIMI Apparel US") == 1 and "全店铺" not in line
+    assert "店铺：" not in out["unknown"]["sourceLine"]
+    assert "无法合并比较" in out["conflict"]["conclusion"]
+    assert not out["conflict"]["metrics"]

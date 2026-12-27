@@ -658,7 +658,12 @@
     // 来源注明店铺与实际币种集合（混币按集合显示，不只写请求币种）。
     const storeNames = [];
     const currencies = [];
-    const addStore = (v) => { const t = scalarText(v); if (t && !storeNames.includes(t)) storeNames.push(t); };
+    const addStore = (value) => {
+      const text = scalarText(value);
+      if (!text) return;
+      const name = /^(all_stores|all|全部店铺|全店铺|全店铺汇总)$/i.test(text) ? "全店铺汇总" : text;
+      if (!storeNames.some((s) => s.toLowerCase() === name.toLowerCase())) storeNames.push(name);
+    };
     const addCurrency = (v) => {
       (Array.isArray(v) ? v : [v]).forEach((x) => {
         const t = scalarText(x);
@@ -669,7 +674,8 @@
       const r = cardResult(c);
       const periodObj = (r.period && typeof r.period === "object") ? r.period : {};
       addStore(periodObj.store_name); addStore(r.store_name);
-      if (r.scope === "aggregate_overview" || (c.meta && c.meta.scope === "aggregate_overview")) addStore("全店铺汇总");
+      // 汇总是报表类型，店铺范围以返回数据为准。
+      addStore((r.comparison_detail || {}).store_scope);
       addCurrency(periodObj.currency);
       ["sales_report_summary", "ad_report_summary"].forEach((k) => {
         if (r[k] && typeof r[k] === "object") addCurrency(r[k].currencies);
@@ -677,10 +683,10 @@
       const detail = r.comparison_detail || {};
       addCurrency(detail.sales_currencies); addCurrency(detail.ad_currencies);
     });
-    ((p.tool_calls || p.tools) || []).forEach((t) => {
-      const a = (t && t.arguments) || {};
-      if (a.store_id && !/^[0-9]+$/.test(String(a.store_id))) addStore(a.store_id);
-    });
+    if (storeNames.length > 1 && !isError) {
+      conclusion = "返回的店铺范围不一致，无法合并比较。请按店铺分别查看。";
+      metrics.length = 0;
+    }
     if (!currencies.length && headline.currency !== "币种未确认") addCurrency(headline.currency);
     currencies.sort();
     const sourceParts = [
