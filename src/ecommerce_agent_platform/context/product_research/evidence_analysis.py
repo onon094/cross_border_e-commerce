@@ -449,15 +449,37 @@ def _extract_json_object(answer: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def _render_claim_line(ref: str, field: str, gt_val: Any, gt_unit: str) -> str:
+def _build_ref_labels(facts: dict[str, Any]) -> dict[str, str]:
+    """从与真值索引相同的记录中提取程序渲染用的商品/来源标签。"""
+    labels: dict[str, str] = {}
+    for item in facts.get("candidates") or []:
+        asin = str(item.get("asin") or "").upper()
+        title = _clip(item.get("title"), 48)
+        if asin and title:
+            labels[f"ASIN:{asin}"] = title
+    for item in facts.get("details") or []:
+        asin = str(item.get("asin") or "").upper()
+        if not asin or item.get("status") != "ok":
+            continue
+        label = _clip(item.get("brand"), 32) or labels.get(f"ASIN:{asin}")
+        if label:
+            labels[f"DETAIL:{asin}"] = label
+    trend = facts.get("trend") or {}
+    if bool(trend.get("available")) and int(trend.get("point_count") or 0) > 0:
+        labels["TREND:google_trends"] = "Google Trends"
+    return labels
+
+
+def _render_claim_line(ref: str, field: str, gt_val: Any, gt_unit: str, ref_label: str | None = None) -> str:
     label = _FIELD_LABELS_ZH.get(field, field)
+    subject = f"{ref}（{ref_label}）" if ref_label else ref
     if field == "price":
-        return f"{ref} {label}={gt_val} {gt_unit}"
+        return f"{subject} {label}={gt_val} {gt_unit}"
     if field == "point_count":
-        return f"{ref} {label}={gt_val} 个"
+        return f"{subject} {label}={gt_val} 个"
     if field in {"review_count", "review_sample_count"}:
-        return f"{ref} {label}={gt_val} 条"
-    return f"{ref} {label}={gt_val}"
+        return f"{subject} {label}={gt_val} 条"
+    return f"{subject} {label}={gt_val}"
 
 
 def _verify_and_render_structured(
@@ -465,10 +487,11 @@ def _verify_and_render_structured(
     facts: dict[str, Any],
     gt_index: dict[str, dict[str, tuple[Any, str]]],
 ) -> tuple[bool, list[str], list[str], str]:
-    """校验结构化 JSON 输出并由程序直接渲染关键数值。"""
+    """校验结构化 JSON 输出：逐条绑定 statement 主体、evidence_refs、claims.ref 与 notes，并由程序渲染。"""
     violations: list[str] = []
     verified_refs: list[str] = []
     rendered_lines: list[str] = []
+    ref_labels = _build_ref_labels(facts)
     points = obj.get("summary_points")
     if not isinstance(points, list) or not points:
         return False, [], ["结构化回答缺少非空 summary_points"], ""
@@ -486,16 +509,25 @@ def _verify_and_render_structured(
         if not isinstance(claims_raw, list):
             violations.append("summary_points 项 claims 格式无效")
             continue
+
         pt_refs: list[str] = []
         for raw_ref in refs_raw:
-            ref = str(raw_ref or "").strip()
-            if ref.upper().startswith("ASIN:") or ref.upper().startswith("DETAIL:"):
-                ref = ref.split(":", 1)[0].upper() + ":" + ref.split(":", 1)[1].upper()
+            ref = _normalize_ref(str(raw_ref or "").strip())
             if ref not in gt_index:
                 violations.append(f"引用了不可用或不存在的证据 {ref}")
             else:
                 pt_refs.append(ref)
-                verified_refs.append(ref)
+        pt_refs_set = set(pt_refs)
+
+        # 逐条核对 statement 中出现的全部引用（防止虚构编号或未授权编号混入已核实正文）
+        stmt_refs = [_normalize_ref(r) for r in _ANY_REF_RE.findall(statement)]
+        stmt_refs_set = set(stmt_refs)
+        for s_ref in dict.fromkeys(stmt_refs):
+            if s_ref not in gt_index:
+                violations.append(f"statement 引用了不可用或不存在的证据 {s_ref}")
+            elif s_ref not in pt_refs_set:
+                violations.append(f"statement 引用了未列入本条 evidence_refs 的证据 {s_ref}")
+
         # statement 内禁止夹带未经 claims 校验的自由数字
         scrubbed_stmt = _ISO_DATE_RE.sub("", _ANY_REF_RE.sub("", statement))
         if _BARE_NUM_RE.search(scrubbed_stmt):
@@ -503,18 +535,20 @@ def _verify_and_render_structured(
         violations.extend(_check_global_policy_violations(statement, facts, bool(pt_refs)))
 
         claim_texts: list[str] = []
+        claim_refs_set: set[str] = set()
         for cl in claims_raw:
             if not isinstance(cl, dict):
                 violations.append("claims 项格式无效")
                 continue
-            ref = str(cl.get("ref") or "").strip()
-            if ref.upper().startswith("ASIN:") or ref.upper().startswith("DETAIL:"):
-                ref = ref.split(":", 1)[0].upper() + ":" + ref.split(":", 1)[1].upper()
+            ref = _normalize_ref(str(cl.get("ref") or "").strip())
             field = str(cl.get("field") or "").strip()
             val = cl.get("value")
             unit = _norm_unit(cl.get("unit"))
             if ref not in gt_index:
                 violations.append(f"claim 引用了不可用或不存在的证据 {ref}")
+                continue
+            if ref not in pt_refs_set:
+                violations.append(f"claim 引用 {ref} 不在本条 evidence_refs 中，禁止跨商品借值")
                 continue
             if field not in gt_index[ref]:
                 violations.append(f"{ref} 缺少或禁止声明字段 {field}")
@@ -539,9 +573,19 @@ def _verify_and_render_structured(
                 if field not in {"price", "rating", "review_count", "review_sample_count", "rank", "point_count"}:
                     violations.append(f"禁止字段 {field}")
                     continue
-            verified_refs.append(ref)
-            claim_texts.append(_render_claim_line(ref, field, gt_val, gt_unit))
+            claim_refs_set.add(ref)
+            claim_texts.append(_render_claim_line(ref, field, gt_val, gt_unit, ref_labels.get(ref)))
 
+        # 严格绑定主体、evidence_refs 与 claims.ref（阻断塞入无关引用绕过校验）
+        if claim_refs_set:
+            if stmt_refs_set and claim_refs_set != stmt_refs_set:
+                violations.append("statement 主体与 claims.ref 不一致（禁止跨商品借值或遗漏显式绑定）")
+            if pt_refs_set != (claim_refs_set | stmt_refs_set):
+                violations.append("evidence_refs 包含与本条声明或 claims 无关的引用")
+        elif stmt_refs_set and stmt_refs_set != pt_refs_set:
+            violations.append("statement 主体与本条 evidence_refs 不一致")
+
+        verified_refs.extend(pt_refs)
         line = f"- {statement}" if statement else "-"
         if claim_texts:
             line += " [已核实：" + "；".join(claim_texts) + "]"
@@ -549,8 +593,15 @@ def _verify_and_render_structured(
             line += " [证据：" + "、".join(dict.fromkeys(pt_refs)) + "]"
         rendered_lines.append(line)
 
+    verified_refs_set = set(verified_refs)
     notes = str(obj.get("notes") or "").strip()
     if notes:
+        note_refs = [_normalize_ref(r) for r in _ANY_REF_RE.findall(notes)]
+        for n_ref in dict.fromkeys(note_refs):
+            if n_ref not in gt_index:
+                violations.append(f"notes 引用了不可用或不存在的证据 {n_ref}")
+            elif n_ref not in verified_refs_set:
+                violations.append(f"notes 引用了未经 summary_points 核实的证据 {n_ref}")
         scrubbed_notes = _ISO_DATE_RE.sub("", _ANY_REF_RE.sub("", notes))
         if _BARE_NUM_RE.search(scrubbed_notes):
             violations.append("结构化 notes 夹带未经 claims 核验的自由数字")
