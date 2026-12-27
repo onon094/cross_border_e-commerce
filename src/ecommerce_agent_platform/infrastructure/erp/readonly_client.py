@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Callable
 
@@ -51,9 +51,33 @@ from ecommerce_agent_platform.infrastructure.erp.credential_store import (
 MAX_READ_RESPONSE_BYTES = 2 * 1024 * 1024
 DEFAULT_PAGE_SIZE = 100
 DEFAULT_MAX_PAGES = 10
+HARD_MAX_PAGES = 10
+HARD_PAGE_SIZE = 500
 DEFAULT_MAX_RECORDS = 1000
+HARD_MAX_RECORDS = 5000
 DEFAULT_SALES_ORDERS_MAX_RECORDS = 500
 HARD_SALES_ORDERS_MAX_RECORDS = 5000
+DEFAULT_HIGH_VOLUME_MAX_RECORDS = 500
+HARD_HIGH_VOLUME_MAX_RECORDS = 5000
+HIGH_VOLUME_DATASETS = frozenset({
+    "exchange_rates_history",
+    "accounts_receivable",
+    "ad_traffic",
+    "sales_returns",
+})
+
+_ENDPOINT_QUERY_ALLOWLISTS = {
+    "sales_report": frozenset(),
+    "ad_report": frozenset(),
+    "exchange_rates": frozenset(),
+    "exchange_rates_history": frozenset({"start_date", "end_date", "limit", "offset"}),
+    "ad_traffic": frozenset({"sku_key", "start_date", "end_date", "limit", "offset"}),
+    "sales_orders": frozenset({"sku_key", "sku", "store_id", "store_name", "start_date", "end_date", "date_from", "date_to", "order_id", "order_sn", "q", "limit", "offset"}),
+    "accounts_receivable": frozenset({"store_id", "store_name", "start_date", "end_date", "date_from", "date_to", "order_id", "order_sn", "limit", "offset"}),
+    "sales_returns": frozenset({"store_id", "store_name", "sku_key", "sku", "start_date", "end_date", "date_from", "date_to", "order_id", "order_sn", "limit", "offset"}),
+    "commercial_invoices": frozenset({"store_id", "store_name", "start_date", "end_date", "date_from", "date_to", "order_id", "order_sn", "limit", "offset"}),
+    "accounts_payable": frozenset({"store_id", "store_name", "start_date", "end_date", "date_from", "date_to", "order_id", "order_sn", "limit", "offset"}),
+}
 
 _SALES_ORDERS_NARROW_KEYS = frozenset(
     {
@@ -337,16 +361,21 @@ def _translate_filters_to_erp_params(
     if not filters:
         return {}
     params: dict[str, str] = {}
+    allowed = _ENDPOINT_QUERY_ALLOWLISTS.get(spec.dataset)
     for key, value in filters.items():
         if value is None:
             continue
-        if key == "sku_key":
+        if allowed is not None and key not in allowed:
+            continue
+        if key in ("limit", "offset") and not spec.paginated:
+            continue
+        if key in ("sku_key", "sku"):
             text = str(value)
             if text:
                 params["sku"] = text
                 if spec.dataset in ("products", "inventory", "suppliers", "replenishment"):
                     params.setdefault("match", "exact")
-        elif key == "store_id":
+        elif key in ("store_id", "store_name"):
             text = str(value)
             if text:
                 # 教学 ERP 多数接口用 store_name 过滤（inventory 同时支持 store_id）
@@ -356,10 +385,14 @@ def _translate_filters_to_erp_params(
             text = str(value)
             if text:
                 params["warehouse_name"] = text
-        elif key == "start_date":
+        elif key in ("start_date", "date_from"):
             params["date_from"] = str(value)
-        elif key == "end_date":
+        elif key in ("end_date", "date_to"):
             params["date_to"] = str(value)
+        elif key in ("order_id", "order_sn"):
+            text = str(value).strip()
+            if text:
+                params["order_sn"] = text
         elif key in ("limit", "offset"):
             if type(value) is not int or value < 0:
                 raise ErpReadOnlyConfigError(f"分页参数 {key} 必须为非负整数（实际：{value!r}）")
@@ -367,6 +400,54 @@ def _translate_filters_to_erp_params(
         else:
             params[str(key)] = str(value)
     return params
+
+
+def _has_narrow_date_window(params: Mapping[str, str], *, max_days: int = 31) -> bool:
+    start_raw = params.get("date_from")
+    end_raw = params.get("date_to")
+    if not start_raw or not end_raw:
+        return False
+    try:
+        start = date.fromisoformat(str(start_raw)[:10])
+        end = date.fromisoformat(str(end_raw)[:10])
+    except ValueError:
+        return False
+    return start <= end and (end - start).days <= max_days
+
+
+def _require_high_volume_scope(dataset: str, params: Mapping[str, str]) -> None:
+    if dataset == "exchange_rates_history" and not _has_narrow_date_window(params):
+        raise ErpReadOnlyConfigError(
+            "exchange_rates_history 数据量约 115 万条，必须限定有效的 date_from/date_to 且跨度不超过 31 天"
+        )
+    if dataset == "accounts_receivable":
+        has_order = bool(str(params.get("order_sn") or "").strip())
+        has_store_and_window = bool(str(params.get("store_name") or "").strip()) and _has_narrow_date_window(params)
+        if not has_order and not has_store_and_window:
+            raise ErpReadOnlyConfigError(
+                "accounts_receivable 数据量约 115 万条，必须按 order_sn 精确查询，或同时提供 store_id 与不超过 31 天的日期范围"
+            )
+    if dataset == "ad_traffic" and not _has_narrow_date_window(params):
+        raise ErpReadOnlyConfigError(
+            "ad_traffic 数据量较大，必须提供有效的 date_from/date_to 且跨度不超过 31 天；不支持 store_name 筛选"
+        )
+    if dataset == "sales_returns":
+        has_order = bool(str(params.get("order_sn") or "").strip())
+        has_store = bool(str(params.get("store_name") or "").strip())
+        has_sku = bool(str(params.get("sku") or "").strip())
+        if not has_order and not ((has_store or has_sku) and _has_narrow_date_window(params)):
+            raise ErpReadOnlyConfigError(
+                "sales_returns 数据量较大，必须按 order_sn 精确查询，或提供店铺/SKU 与不超过 31 天的日期范围"
+            )
+
+
+def _require_sales_orders_scope(params: Mapping[str, str]) -> None:
+    has_order = bool(str(params.get("order_sn") or "").strip())
+    has_selector = bool(str(params.get("store_name") or "").strip() or str(params.get("sku") or "").strip())
+    if not has_order and not (has_selector and _has_narrow_date_window(params)):
+        raise ErpReadOnlyConfigError(
+            "sales_orders 数据量约 115 万条，必须按 order_sn 精确查询，或提供店铺/SKU 与不超过 31 天的有效日期范围"
+        )
 
 
 class ErpReadOnlyClient:
@@ -717,6 +798,16 @@ class ErpReadOnlyClient:
         """执行单次只读 GET 并返回 JSON 对象（Decimal 保留精度，禁 float）。"""
         spec = _resolve_endpoint(dataset_or_path)
         query_params = _translate_filters_to_erp_params(spec, params)
+        if spec.paginated:
+            query_params.setdefault("limit", str(min(DEFAULT_PAGE_SIZE, HARD_PAGE_SIZE)))
+            query_params.setdefault("offset", "0")
+            limit = int(query_params["limit"])
+            if limit < 1 or limit > HARD_PAGE_SIZE:
+                raise ErpReadOnlyConfigError(f"单页读取 limit 必须在 1 到 {HARD_PAGE_SIZE} 之间")
+            if spec.dataset == "sales_orders":
+                _require_sales_orders_scope(query_params)
+            elif spec.dataset in HIGH_VOLUME_DATASETS:
+                _require_high_volume_scope(spec.dataset, query_params)
         return self._request_json(spec, query_params)
 
     def check_health(self) -> dict[str, Any]:
@@ -754,27 +845,31 @@ class ErpReadOnlyClient:
             raise ErpReadOnlyConfigError("offset 必须为非负整数")
         if type(max_pages) is not int or max_pages <= 0:
             raise ErpReadOnlyConfigError("max_pages 必须为正整数")
+        if max_pages > HARD_MAX_PAGES:
+            raise ErpReadOnlyConfigError(f"max_pages 不得超过 {HARD_MAX_PAGES}")
         if type(max_records) is not int or max_records <= 0:
             raise ErpReadOnlyConfigError("max_records 必须为正整数")
+        if max_records > HARD_MAX_RECORDS:
+            raise ErpReadOnlyConfigError(f"max_records 不得超过 {HARD_MAX_RECORDS}")
+        if limit > HARD_PAGE_SIZE:
+            raise ErpReadOnlyConfigError(f"limit 不得超过 {HARD_PAGE_SIZE}")
 
         base_params = _translate_filters_to_erp_params(spec, params)
         base_params.pop("limit", None)
         base_params.pop("offset", None)
 
-        # sales-orders 实测约 115 万条：强制携带收窄条件并限制单次读取上限
+        # sales-orders 实测约 115 万条：订单号精确筛选，或店铺/SKU + 窄日期范围。
         if spec.dataset == "sales_orders":
-            has_narrow_filter = any(
-                k in base_params and str(base_params[k]).strip()
-                for k in _SALES_ORDERS_NARROW_KEYS
-            )
-            if not has_narrow_filter:
-                raise ErpReadOnlyConfigError(
-                    "sales_orders 数据量约 115 万条，必须提供至少一项筛选条件"
-                    "（store_id / store_name / sku / q / date_from / date_to / order_sn）"
-                )
+            _require_sales_orders_scope(base_params)
             if max_records > HARD_SALES_ORDERS_MAX_RECORDS:
                 raise ErpReadOnlyConfigError(
                     f"sales_orders 单次 max_records 不得超过 {HARD_SALES_ORDERS_MAX_RECORDS}"
+                )
+        if spec.dataset in HIGH_VOLUME_DATASETS:
+            _require_high_volume_scope(spec.dataset, base_params)
+            if max_records > HARD_HIGH_VOLUME_MAX_RECORDS:
+                raise ErpReadOnlyConfigError(
+                    f"{spec.dataset} 单次 max_records 不得超过 {HARD_HIGH_VOLUME_MAX_RECORDS}"
                 )
 
         collected: list[dict[str, Any]] = []
@@ -899,6 +994,8 @@ class ErpReadOnlyClient:
             else (
                 DEFAULT_SALES_ORDERS_MAX_RECORDS
                 if spec.dataset == "sales_orders"
+                else DEFAULT_HIGH_VOLUME_MAX_RECORDS
+                if spec.dataset in HIGH_VOLUME_DATASETS
                 else DEFAULT_MAX_RECORDS
             )
         )

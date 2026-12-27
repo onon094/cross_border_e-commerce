@@ -7,13 +7,14 @@ from pathlib import Path
 from typing import Any
 
 from ecommerce_agent_platform.infrastructure.database.contracts import filter_error_detail_code
+from ecommerce_agent_platform.infrastructure.erp.readonly_client import ERP_READ_ENDPOINTS
 from ecommerce_agent_platform.infrastructure.imports.service import get_import_service
 
 from .envelope import envelope, error_envelope, now_iso
+from .money import MoneyReadError, decimal_string
 from .normalize import (
     extract_items,
     normalize_ad_traffic,
-    normalize_fx_history,
     normalize_inventory_rows,
     normalize_returns,
     normalize_sales_order_lines,
@@ -111,13 +112,18 @@ class DataGateway:
                     message=reason,
                     reason_code="sales_orders_filter_required",
                 )
-        try:
-            limit = parse_limit(filters.get("limit"))
-            offset = parse_offset(filters.get("offset"))
-        except ValueError as exc:
-            return error_envelope(mode=mode, source="gateway", message=str(exc), reason_code="invalid_pagination")
-        filters["limit"] = limit
-        filters["offset"] = offset
+        spec = ERP_READ_ENDPOINTS.get(dataset) if mode == "erp" else None
+        if spec is not None and not spec.paginated:
+            filters.pop("limit", None)
+            filters.pop("offset", None)
+        else:
+            try:
+                limit = parse_limit(filters.get("limit"))
+                offset = parse_offset(filters.get("offset"))
+            except ValueError as exc:
+                return error_envelope(mode=mode, source="gateway", message=str(exc), reason_code="invalid_pagination")
+            filters["limit"] = limit
+            filters["offset"] = offset
 
         if mode == "mock":
             return self._read_mock(dataset, filters)
@@ -199,7 +205,10 @@ class DataGateway:
                     return result
                 if isinstance(result, dict) and "data" in result and "meta" in result:
                     items = result.get("data") or []
-                    normalized, missing = self._normalize(dataset, items if isinstance(items, list) else [], source=source, is_mock=False)
+                    if isinstance(items, dict) and dataset in {"sales_report", "ad_report"}:
+                        normalized, missing = [items], []
+                    else:
+                        normalized, missing = self._normalize(dataset, items if isinstance(items, list) else [], source=source, is_mock=False)
                     meta = dict(result.get("meta") or {})
                     completeness = meta.get("completeness") or "complete"
                     status = result.get("status") or "ok"
@@ -231,7 +240,7 @@ class DataGateway:
                         updated_at=meta.get("updated_at"),
                         completeness=completeness,
                         is_mock=False,
-                        missing_fields=list(meta.get("missing_fields") or []) + missing,
+                        missing_fields=list(dict.fromkeys(list(meta.get("missing_fields") or []) + missing)),
                         reason_code=result.get("reason_code") or ("unverified_endpoint" if dataset in UNVERIFIED_DATASETS else None),
                         message=result.get("message") or (
                             "接口 18–26 无原始实测记录，字段按文档假设解析，待联调核实。"
@@ -244,7 +253,7 @@ class DataGateway:
                 path = DATASET_PATHS.get(dataset)
                 if path is None:
                     return error_envelope(mode="erp", source=source, message=f"未知数据集 {dataset}", reason_code="unknown_dataset")
-                raw = client.get(path, _erp_params(filters))
+                raw = client.get(path, _erp_params(filters, dataset=dataset))
             else:
                 return error_envelope(
                     mode="erp",
@@ -261,9 +270,15 @@ class DataGateway:
             )
         items, total, payload = extract_items(raw)
         items = _filter_items(items, filters)
-        offset = int(filters["offset"])
-        limit = int(filters["limit"])
-        page = items[offset: offset + limit] if total is None or len(items) > limit else items
+        spec = ERP_READ_ENDPOINTS.get(dataset)
+        if spec is not None and not spec.paginated:
+            offset = 0
+            limit = max(1, len(items))
+            page = items
+        else:
+            offset = int(filters["offset"])
+            limit = int(filters["limit"])
+            page = items[offset: offset + limit] if total is None or len(items) > limit else items
         # 若客户端已分页，items 即当前页
         if isinstance(payload, dict) and "items" in payload and payload.get("limit") is not None:
             page = items
@@ -310,11 +325,27 @@ class DataGateway:
         if dataset == "ad_traffic":
             return normalize_ad_traffic(rows, source=source, is_mock=is_mock)
         if dataset == "sales_returns":
-            return normalize_returns(rows, source=source, is_mock=is_mock)
+            normalized, missing = normalize_returns(rows, source=source, is_mock=is_mock)
+            for original, row in zip(rows, normalized):
+                row.update({key: value for key, value in original.items() if key not in row})
+                if row.get("warehouse_id") in (None, "") and original.get("wid") not in (None, ""):
+                    row["warehouse_id"] = original["wid"]
+            if rows:
+                if any(row.get("stage") not in (None, "") or row.get("status_text") not in (None, "") or row.get("status") not in (None, "") for row in rows):
+                    missing = [field for field in missing if field != "stage"]
+                if any(row.get("returned_units") not in (None, "") or row.get("received_qty") not in (None, "") for row in rows):
+                    missing = [field for field in missing if field != "returned_units"]
+                if any(row.get("application_units") not in (None, "") or row.get("requested_qty") not in (None, "") or row.get("qty") not in (None, "") for row in rows):
+                    missing = [field for field in missing if field != "application_units"]
+                if not any(row.get("warehouse_id") not in (None, "") or row.get("wid") not in (None, "") for row in rows):
+                    missing.append("warehouse_id")
+            else:
+                missing = []
+            return normalized, list(dict.fromkeys(missing))
         if dataset == "inventory":
             return normalize_inventory_rows(rows, source=source, is_mock=is_mock)
-        if dataset == "exchange_rates_history":
-            return normalize_fx_history(rows, source=source, is_mock=is_mock)
+        if dataset in {"exchange_rates", "exchange_rates_history"}:
+            return _normalize_fx_rows(rows, source=source, is_mock=is_mock)
         return rows, []
 
     def _source(self, dataset: str, mode: str) -> str:
@@ -324,8 +355,23 @@ class DataGateway:
         return f"{mode}:{dataset}"
 
 
-def _erp_params(filters: dict[str, Any]) -> dict[str, Any]:
+def _erp_params(filters: dict[str, Any], *, dataset: str | None = None) -> dict[str, Any]:
     params: dict[str, Any] = {}
+    allowed: set[str] | None = None
+    if dataset in {"sales_report", "ad_report", "exchange_rates"}:
+        allowed = set()
+    elif dataset == "exchange_rates_history":
+        allowed = {"start_date", "end_date", "limit", "offset"}
+    elif dataset == "ad_traffic":
+        allowed = {"sku_key", "start_date", "end_date", "limit", "offset"}
+    elif dataset == "sales_orders":
+        allowed = {"store_id", "sku_key", "start_date", "end_date", "order_id", "limit", "offset"}
+    elif dataset == "accounts_receivable":
+        allowed = {"store_id", "start_date", "end_date", "order_id", "limit", "offset"}
+    elif dataset in {"commercial_invoices", "accounts_payable"}:
+        allowed = {"store_id", "start_date", "end_date", "order_id", "limit", "offset"}
+    elif dataset == "sales_returns":
+        allowed = {"store_id", "sku_key", "start_date", "end_date", "order_id", "limit", "offset"}
     mapping = {
         "store_id": "store_id",
         "sku_key": "sku",
@@ -337,12 +383,58 @@ def _erp_params(filters: dict[str, Any]) -> dict[str, Any]:
         "order_id": "order_sn",
     }
     for src, dest in mapping.items():
+        if allowed is not None and src not in allowed:
+            continue
+        if dataset in {"sales_report", "ad_report"} and src in {"limit", "offset"}:
+            continue
         if filters.get(src) not in (None, ""):
             params[dest] = filters[src]
     for extra in ("kind", "granularity", "dimension", "store_name"):
+        if allowed is not None and extra not in allowed:
+            continue
         if filters.get(extra) not in (None, ""):
             params[extra] = filters[extra]
     return params
+
+
+def _normalize_fx_rows(
+    rows: list[dict[str, Any]], *, source: str, is_mock: bool
+) -> tuple[list[dict[str, Any]], list[str]]:
+    normalized: list[dict[str, Any]] = []
+    missing: list[str] = []
+    for index, raw in enumerate(rows, start=1):
+        base = raw.get("base_currency") or raw.get("from_currency")
+        quote = raw.get("quote_currency") or raw.get("to_currency")
+        rate_value = raw.get("rate") if raw.get("rate") is not None else raw.get("fx_rate")
+        effective_date = raw.get("effective_date") or raw.get("fx_date") or raw.get("date") or raw.get("rate_date")
+        try:
+            rate = decimal_string(rate_value, "rate")
+        except MoneyReadError:
+            rate = None
+            missing.append("fx_rate")
+        if base in (None, ""):
+            missing.append("from_currency")
+        if quote in (None, ""):
+            missing.append("to_currency")
+        if effective_date in (None, ""):
+            missing.append("fx_date")
+        direction = raw.get("fx_direction") or raw.get("direction")
+        normalized.append({
+            "record_id": raw.get("record_id") or raw.get("id") or f"FX-{index}",
+            "from_currency": base,
+            "to_currency": quote,
+            "fx_rate": rate,
+            "fx_direction": direction,
+            "fx_source": raw.get("fx_source") or raw.get("source") or source,
+            "fx_date": str(effective_date)[:10] if effective_date not in (None, "") else None,
+            "effective_date": str(effective_date)[:10] if effective_date not in (None, "") else None,
+            "source": source,
+            "is_mock": is_mock,
+            "base_currency": base,
+            "quote_currency": quote,
+            "rate": rate,
+        })
+    return normalized, list(dict.fromkeys(missing))
 
 
 def _filter_items(items: list[dict[str, Any]], filters: dict[str, Any]) -> list[dict[str, Any]]:

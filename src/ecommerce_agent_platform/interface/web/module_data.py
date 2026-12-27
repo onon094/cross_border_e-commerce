@@ -77,6 +77,25 @@ def _filters(params: dict[str, Any]) -> dict[str, Any]:
     return filters
 
 
+def _ad_read_filters(params: dict[str, Any]) -> dict[str, Any]:
+    filters = _filters(params)
+    if _mode(params) != "erp":
+        return filters
+    if params.get("start_date") or params.get("end_date"):
+        return filters
+    try:
+        window_days = int(str(params.get("window") or params.get("attribution_window_days") or "7").replace("天", "").replace("d", ""))
+    except ValueError:
+        return filters
+    if not 1 <= window_days <= 31:
+        return filters
+    end_day = date.today()
+    start_day = end_day - timedelta(days=window_days - 1)
+    filters["start_date"] = start_day.isoformat()
+    filters["end_date"] = end_day.isoformat()
+    return filters
+
+
 def _failed(result: dict[str, Any]) -> bool:
     return result.get("status") == "error"
 
@@ -102,7 +121,7 @@ def advertising_operations(params: dict[str, Any]) -> dict[str, Any]:
             message="当前为用户选择的模拟数据，结果已标注为模拟。",
         )
     else:
-        traffic = get_gateway().read("ad_traffic", _filters(params), mode)
+        traffic = get_gateway().read("ad_traffic", _ad_read_filters(params), mode)
         if _failed(traffic):
             traffic["recommendations_blocked"] = True
             return traffic
@@ -118,7 +137,7 @@ def advertising_operations(params: dict[str, Any]) -> dict[str, Any]:
             source_meta["status"] = "pending_verification"
             source_meta["message"] = "广告汇总读取失败，仅展示已取得的明细，不给出扩量建议。"
 
-    store = params.get("store_id") or params.get("store") or "store-A"
+    store = params.get("store_id") or params.get("store")
     sku = params.get("sku_key")
     currency = (params.get("currency") or "USD").upper()
     window = int(str(params.get("window") or params.get("attribution_window_days") or "7").replace("天", "").replace("d", ""))
@@ -264,7 +283,7 @@ def customer_service_workbench(params: dict[str, Any]) -> dict[str, Any]:
         status = "ok"
     else:
         orders = get_gateway().read("sales_orders", {**_filters(params), "store_id": store_id, "sku_key": sku_key, "start_date": start.isoformat(), "end_date": end.isoformat()}, mode)
-        returns = get_gateway().read("sales_returns", {**_filters(params), "store_id": store_id, "sku_key": sku_key}, mode)
+        returns = get_gateway().read("sales_returns", {**_filters(params), "store_id": store_id, "sku_key": sku_key, "start_date": start.isoformat(), "end_date": end.isoformat()}, mode)
         messages = get_gateway().read("customer_messages", {**_filters(params), "store_id": store_id, "sku_key": sku_key}, mode) if mode == "import" else {
             "status": "pending_verification",
             "data": [],
@@ -331,6 +350,107 @@ def customer_service_workbench(params: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _profit_row_missing_fields(orders, returns, ads, settlements) -> list[str]:
+    missing: set[str] = set()
+    order_rows = orders.get("data") if isinstance(orders.get("data"), list) else []
+    return_rows = returns.get("data") if isinstance(returns.get("data"), list) else []
+    ad_rows = ads.get("data") if isinstance(ads.get("data"), list) else []
+    settlement_rows = settlements.get("data") if isinstance(settlements.get("data"), list) else []
+
+    if not order_rows:
+        missing.add("sales_orders.records")
+    for row in order_rows:
+        if not isinstance(row, dict):
+            missing.add("sales_orders.record_shape")
+            continue
+        for field in ("order_id", "store_id", "sku_key", "business_date", "currency", "qty"):
+            if row.get(field) in (None, ""):
+                missing.add(f"sales_orders.{field}")
+        if row.get("business_date") not in (None, ""):
+            try:
+                date.fromisoformat(str(row["business_date"])[:10])
+            except ValueError:
+                missing.add("sales_orders.business_date")
+        try:
+            if type(row.get("qty")) is bool:
+                raise ValueError
+            int(row["qty"])
+        except (KeyError, TypeError, ValueError):
+            missing.add("sales_orders.qty")
+        for field in ("list_amount", "discount_amount", "collected_amount", "cogs_amount", "cogs_currency", "platform_fee", "fulfillment_fee"):
+            if row.get(field) in (None, ""):
+                missing.add(f"sales_orders.{field}")
+            elif field != "cogs_currency":
+                try:
+                    value = Decimal(str(row[field]))
+                    if not value.is_finite():
+                        missing.add(f"sales_orders.{field}")
+                except (ArithmeticError, TypeError, ValueError):
+                    missing.add(f"sales_orders.{field}")
+        if row.get("ad_fee") not in (None, ""):
+            try:
+                ad_fee = Decimal(str(row["ad_fee"]))
+                if not ad_fee.is_finite():
+                    missing.add("sales_orders.ad_fee")
+            except (ArithmeticError, TypeError, ValueError):
+                missing.add("sales_orders.ad_fee")
+
+    for row in return_rows:
+        if not isinstance(row, dict):
+            missing.add("sales_returns.record_shape")
+            continue
+        for field in ("event_id", "order_id", "store_id", "sku_key", "event_date", "currency", "refunded_amount", "returned_units"):
+            if row.get(field) in (None, ""):
+                missing.add(f"sales_returns.{field}")
+        if row.get("event_date") not in (None, ""):
+            try:
+                date.fromisoformat(str(row["event_date"])[:10])
+            except ValueError:
+                missing.add("sales_returns.event_date")
+        try:
+            refund = Decimal(str(row["refunded_amount"]))
+            if not refund.is_finite():
+                missing.add("sales_returns.refunded_amount")
+        except (KeyError, ArithmeticError, TypeError, ValueError):
+            missing.add("sales_returns.refunded_amount")
+        try:
+            if type(row.get("returned_units")) is bool:
+                raise ValueError
+            int(row["returned_units"])
+        except (KeyError, TypeError, ValueError):
+            missing.add("sales_returns.returned_units")
+
+    spend_rows = []
+    for row in ad_rows:
+        if not isinstance(row, dict):
+            missing.add("ad_traffic.record_shape")
+            continue
+        if row.get("spend") in (None, ""):
+            missing.add("ad_traffic.spend")
+        else:
+            spend_rows.append(row)
+    if spend_rows and (not order_rows or any(not isinstance(row, dict) or row.get("ad_fee") in (None, "") for row in order_rows)):
+        missing.add("sales_orders.ad_fee_attribution")
+
+    for row in settlement_rows:
+        if not isinstance(row, dict):
+            missing.add("settlements.record_shape")
+            continue
+        for field in ("record_id", "store_id", "currency", "amount", "transaction_type", "settlement_period", "side"):
+            if row.get(field) in (None, ""):
+                missing.add(f"settlements.{field}")
+        if row.get("side") not in ("expected", "actual"):
+            missing.add("settlements.side")
+        if row.get("amount") not in (None, ""):
+            try:
+                amount = Decimal(str(row["amount"]))
+                if not amount.is_finite():
+                    missing.add("settlements.amount")
+            except (ArithmeticError, TypeError, ValueError):
+                missing.add("settlements.amount")
+    return sorted(missing)
+
+
 def profit_from_mode(params: dict[str, Any], fallback) -> dict[str, Any]:
     mode = _mode(params)
     if mode == "mock":
@@ -354,10 +474,20 @@ def profit_from_mode(params: dict[str, Any], fallback) -> dict[str, Any]:
         )
 
     filters = _filters(params)
-    if not filters.get("store_id") and not filters.get("sku_key") and not filters.get("start_date"):
-        filters.setdefault("store_id", "store-A")
-        filters.setdefault("start_date", "2026-12-01")
-        filters.setdefault("end_date", "2026-12-15")
+    if mode == "erp" and not _has_bounded_profit_scope(filters):
+        missing_fields = _profit_scope_missing_fields(filters)
+        blocked = error_envelope(
+            mode=mode,
+            source="erp:profit_reconciliation",
+            message="ERP 利润查询必须提供不超过 31 天的有效日期范围，并指定店铺、SKU 或订单；未满足前不发起数据读取。",
+            reason_code="profit_filter_required",
+            missing_fields=missing_fields,
+        )
+        blocked["recommendations_blocked"] = True
+        blocked["reconciled"] = False
+        blocked["data_mode"] = mode
+        return blocked
+
     orders = get_gateway().read("sales_orders", filters, mode)
     report = get_gateway().read("sales_report", filters, mode)
     fx_latest = get_gateway().read("exchange_rates", filters, mode)
@@ -401,6 +531,51 @@ def profit_from_mode(params: dict[str, Any], fallback) -> dict[str, Any]:
             err["sources"] = {k: {"status": v.get("status"), "meta": v.get("meta"), "message": v.get("message")} for k, v in reads.items()}
             return err
 
+    incomplete_sources: list[str] = []
+    missing_fields: list[str] = []
+    for name, result in reads.items():
+        meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
+        source_missing = meta.get("missing_fields") or []
+        if result.get("status") != "ok" or meta.get("completeness") != "complete" or source_missing:
+            incomplete_sources.append(name)
+            missing_fields.extend(str(field) for field in source_missing if field not in (None, ""))
+    row_missing_fields = _profit_row_missing_fields(orders, returns, ads, settlements)
+    if row_missing_fields:
+        incomplete_sources.append("profit_row_fields")
+        missing_fields.extend(row_missing_fields)
+    if incomplete_sources:
+        source_details = {
+            k: {"status": v.get("status"), "meta": v.get("meta"), "message": v.get("message")}
+            for k, v in reads.items()
+        }
+        counts = {
+            "exchange_rates_count": len(fx_latest.get("data") or []) if isinstance(fx_latest.get("data"), list) else 0,
+            "commercial_invoices_count": len(invoices.get("data") or []) if isinstance(invoices.get("data"), list) else 0,
+            "accounts_receivable_count": len(receivables.get("data") or []) if isinstance(receivables.get("data"), list) else 0,
+            "accounts_payable_count": len(payables.get("data") or []) if isinstance(payables.get("data"), list) else 0,
+        }
+        pending = envelope(
+            status="pending_verification",
+            data=[],
+            mode=mode,
+            source=f"{mode}:profit_reconciliation",
+            updated_at=(orders.get("meta") or {}).get("updated_at"),
+            completeness="partial",
+            is_mock=False,
+            missing_fields=sorted(set(missing_fields)),
+            reason_code="profit_sources_incomplete",
+            message="利润所需来源存在 pending、partial、missing 或字段缺失；已停止利润计算与建议。",
+            extra_meta={"incomplete_sources": incomplete_sources, "sources": source_details},
+        )
+        pending["data_mode"] = mode
+        pending["recommendations_blocked"] = True
+        pending["reconciled"] = False
+        pending["finance_records"] = counts
+        pending["incomplete_sources"] = incomplete_sources
+        if ads.get("status") == "ok" and (ads.get("meta") or {}).get("completeness") == "complete":
+            pending["ad_spend_summary"] = _ad_spend_summary(ads)
+        return pending
+
     bundle = _profit_bundle(orders, returns, fx, ads, settlements, mode=mode)
     currency = (params.get("currency") or "USD").upper()
     query = DashboardQuery(
@@ -421,6 +596,7 @@ def profit_from_mode(params: dict[str, Any], fallback) -> dict[str, Any]:
         "accounts_receivable_count": len(receivables.get("data") or []) if isinstance(receivables.get("data"), list) else 0,
         "accounts_payable_count": len(payables.get("data") or []) if isinstance(payables.get("data"), list) else 0,
     }
+    payload["ad_spend_summary"] = _ad_spend_summary(ads)
     payload["reconciled"] = bool(settlements.get("status") == "ok" and analyzed.status.value == "ok")
     completeness = "complete"
     missing_fields: list[str] = []
@@ -447,8 +623,32 @@ def profit_from_mode(params: dict[str, Any], fallback) -> dict[str, Any]:
         "sources": {k: {"status": v.get("status"), "meta": v.get("meta"), "message": v.get("message")} for k, v in reads.items()},
     }
     payload["is_mock"] = False
-    payload["recommendations_blocked"] = payload["status"] in {"error", "stop"}
+    payload["recommendations_blocked"] = payload["status"] != "ok" or completeness != "complete"
     return payload
+
+
+def _has_bounded_profit_scope(filters: dict[str, Any], *, max_days: int = 31) -> bool:
+    if not any(str(filters.get(key) or "").strip() for key in ("store_id", "sku_key", "order_id")):
+        return False
+    try:
+        start = date.fromisoformat(str(filters.get("start_date") or "")[:10])
+        end = date.fromisoformat(str(filters.get("end_date") or "")[:10])
+    except ValueError:
+        return False
+    return start <= end and (end - start).days < max_days
+
+
+def _profit_scope_missing_fields(filters: dict[str, Any]) -> list[str]:
+    missing: list[str] = []
+    if not filters.get("start_date"):
+        missing.append("start_date")
+    if not filters.get("end_date"):
+        missing.append("end_date")
+    if not any(str(filters.get(key) or "").strip() for key in ("store_id", "sku_key", "order_id")):
+        missing.append("store_id_or_sku_key_or_order_id")
+    if not missing and not _has_bounded_profit_scope(filters):
+        missing.append("date_range_max_31_days")
+    return missing
 
 
 def knowledge_search_api(body: dict[str, Any]) -> dict[str, Any]:
@@ -563,35 +763,22 @@ def _bundle_from_sources(orders: dict[str, Any], returns: dict[str, Any], messag
 
 def _profit_bundle(orders, returns, fx, ads, settlements, *, mode: str) -> DatasetBundle:
     order_lines: list[OrderLine] = []
-    ad_fee_total = Decimal("0")
-    ad_currency = None
-    mixed_currency = False
-    for row in ads.get("data") or []:
-        if row.get("spend") is None:
-            continue
-        if ad_currency is None:
-            ad_currency = row.get("currency")
-        elif row.get("currency") and row.get("currency") != ad_currency:
-            mixed_currency = True
-        else:
-            ad_fee_total += Decimal(str(row["spend"]))
     for idx, line in enumerate(orders.get("data") or []):
-        occurred = line.get("occurred_at") or f"{line.get('business_date') or '2026-12-01'}T00:00:00+08:00"
+        occurred = line.get("occurred_at") or f"{line['business_date']}T00:00:00+08:00"
         if "T" not in str(occurred):
             occurred = f"{occurred}T00:00:00+08:00"
         parsed = datetime.fromisoformat(str(occurred).replace("Z", "+00:00"))
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
-        qty = int(line.get("qty") or 0)
-        currency = str(line.get("currency") or "")
-        ad_fee = None if mixed_currency else (format(ad_fee_total, "f") if ad_fee_total else line.get("ad_fee"))
+        qty = int(line["qty"])
+        currency = str(line["currency"])
         order_lines.append(OrderLine(
-            record_id=str(line.get("record_id") or f"OL-{idx+1}"),
-            order_id=str(line.get("order_id") or f"ORD-{idx+1}"),
-            store_id=str(line.get("store_id") or "store-A"),
-            sku_key=str(line.get("sku_key") or "UNKNOWN"),
-            warehouse_id=str(line.get("warehouse_id") or "UNKNOWN"),
-            business_date=date.fromisoformat(str(line.get("business_date") or "2026-12-01")[:10]),
+            record_id=str(line.get("record_id") or ""),
+            order_id=str(line.get("order_id") or ""),
+            store_id=str(line.get("store_id") or ""),
+            sku_key=str(line.get("sku_key") or ""),
+            warehouse_id=str(line.get("warehouse_id") or ""),
+            business_date=date.fromisoformat(str(line["business_date"])[:10]),
             occurred_at=parsed,
             currency=currency,
             qty=qty,
@@ -602,7 +789,7 @@ def _profit_bundle(orders, returns, fx, ads, settlements, *, mode: str) -> Datas
             cogs_currency=line.get("cogs_currency"),
             platform_fee=_dec(line.get("platform_fee")),
             fulfillment_fee=_dec(line.get("fulfillment_fee")),
-            ad_fee=_dec(ad_fee if idx == 0 else line.get("ad_fee")),
+            ad_fee=_dec(line.get("ad_fee")),
             fee_rate_version=line.get("fee_rate_version"),
             list_amount_minor=None,
             discount_amount_minor=None,
@@ -613,19 +800,19 @@ def _profit_bundle(orders, returns, fx, ads, settlements, *, mode: str) -> Datas
         ))
     refunds: list[RefundRecord] = []
     for idx, row in enumerate(returns.get("data") or []):
-        day = str(row.get("event_date") or "2026-12-01")[:10]
+        day = str(row["event_date"])[:10]
         refunds.append(RefundRecord(
-            record_id=str(row.get("event_id") or f"RF-{idx+1}"),
-            order_id=str(row.get("order_id") or f"ORD-{idx+1}"),
-            store_id=str(row.get("store_id") or "store-A"),
-            sku_key=str(row.get("sku_key") or "UNKNOWN"),
-            warehouse_id=str(row.get("warehouse_id") or "UNKNOWN"),
+            record_id=str(row.get("event_id") or ""),
+            order_id=str(row.get("order_id") or ""),
+            store_id=str(row.get("store_id") or ""),
+            sku_key=str(row.get("sku_key") or ""),
+            warehouse_id=str(row.get("warehouse_id") or ""),
             business_date=date.fromisoformat(day),
             occurred_at=datetime.fromisoformat(f"{day}T00:00:00+08:00"),
-            currency=str(row.get("currency") or ""),
+            currency=str(row["currency"]),
             refund_amount=_dec(row.get("refunded_amount")),
             refund_amount_minor=None,
-            qty=int(row.get("returned_units") or 0),
+            qty=int(row["returned_units"]),
             disposition=RefundDisposition.UNKNOWN,
             inspection_evidence=None,
             inventory_disposition_evidence=None,
@@ -650,9 +837,9 @@ def _profit_bundle(orders, returns, fx, ads, settlements, *, mode: str) -> Datas
     actual: list[SettlementRecord] = []
     for idx, row in enumerate(settlements.get("data") or []):
         rec = SettlementRecord(
-            record_id=str(row.get("record_id") or f"ST-{idx+1}"),
+            record_id=str(row.get("record_id") or ""),
             order_id=row.get("order_id"),
-            store_id=str(row.get("store_id") or "store-A"),
+            store_id=str(row.get("store_id") or ""),
             sku_key=row.get("sku_key"),
             transaction_type=row.get("transaction_type"),
             currency=row.get("currency"),
@@ -664,13 +851,17 @@ def _profit_bundle(orders, returns, fx, ads, settlements, *, mode: str) -> Datas
             occurred_at=None,
             source=str(row.get("source") or mode),
             is_mock=False,
-            side=str(row.get("side") or "actual"),
+            side=str(row.get("side") or ""),
         )
         if rec.side == "expected":
             expected.append(rec)
-        else:
+        elif rec.side == "actual":
             actual.append(rec)
-    dates = [line.business_date for line in order_lines] or [date(2026, 12, 1), date(2026, 12, 15)]
+        else:
+            raise ValueError("结算记录缺少有效 side，不能推断为 expected 或 actual")
+    if not order_lines:
+        raise ValueError("利润 bundle 缺少订单行，不能构造合成统计期间")
+    dates = [line.business_date for line in order_lines]
     return DatasetBundle(
         dataset_id=f"{mode}-bundle",
         is_mock=False,
@@ -689,3 +880,30 @@ def _dec(value: Any) -> Decimal | None:
     if value in (None, ""):
         return None
     return Decimal(str(value))
+
+
+def _ad_spend_summary(ads: dict[str, Any]) -> dict[str, Any]:
+    totals: dict[str | None, Decimal] = {}
+    counts: dict[str | None, int] = {}
+    missing_spend_records = 0
+    for row in ads.get("data") or []:
+        if not isinstance(row, dict):
+            continue
+        spend = _dec(row.get("spend"))
+        if spend is None:
+            missing_spend_records += 1
+            continue
+        raw_currency = row.get("currency")
+        currency = str(raw_currency).strip() if raw_currency not in (None, "") else None
+        totals[currency] = totals.get(currency, Decimal("0")) + spend
+        counts[currency] = counts.get(currency, 0) + 1
+    return {
+        "label": "广告费为汇总未分摊，不计入订单级利润",
+        "allocation_status": "unallocated_summary",
+        "totals": [
+            {"currency": currency, "spend": format(amount, "f"), "records": counts[currency]}
+            for currency, amount in sorted(totals.items(), key=lambda item: (item[0] is not None, item[0] or ""))
+        ],
+        "missing_spend_records": missing_spend_records,
+    }
+from datetime import timedelta
