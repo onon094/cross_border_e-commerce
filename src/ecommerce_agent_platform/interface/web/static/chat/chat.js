@@ -46,6 +46,31 @@
     return MODES[mode] || "未知模式";
   }
 
+
+  // 失败分类（纯函数）：后端已返回 JSON（payload 对象或已收到响应）一律业务错误，
+  // 即使 error_code/message 含 network/网络字样也不判不可达；仅 fetch reject
+  // 或 navigator.onLine===false 且无后端响应时才判网络不可达。
+  function classifyChatFailure(input) {
+    const opts = input || {};
+    const payload = (opts.payload && typeof opts.payload === "object") ? opts.payload : null;
+    if (payload || opts.responded) {
+      return {
+        kind: "business",
+        code: payload ? (payload.error_code || payload.error || payload.code || payload.reason_code || "") : "",
+        message: payload ? (payload.message || payload.detail || "") : "",
+        responseStatus: opts.responseStatus || 0,
+      };
+    }
+    const errName = opts.fetchError && opts.fetchError.name;
+    if (opts.timedOut || errName === "AbortError") {
+      return { kind: "timeout", code: "timeout", message: "", responseStatus: 0 };
+    }
+    if (opts.fetchError || opts.online === false) {
+      return { kind: "unreachable", code: "network_error", message: "", responseStatus: 0 };
+    }
+    return { kind: "business", code: "", message: "", responseStatus: opts.responseStatus || 0 };
+  }
+
   function missingFieldLabel(value) {
     const raw = String(value == null ? "" : value).trim();
     const map = {
@@ -143,6 +168,68 @@
     return labels[String(status || "").toLowerCase()] || (status ? formatDisplayValue(status) : "未提供");
   }
 
+
+  // 04-B-7：正文安全渲染解析（纯函数）。只识别 **加粗** 与 Markdown 表格，
+  // 其余文本（含脚本标签/事件属性等注入文本）一律作为纯文本段返回，
+  // 渲染时经 createElement+textContent 落 DOM，绝不拼接 HTML。
+  function parseInlineSegments(text) {
+    const segments = [];
+    const re = /\*\*([^*]+)\*\*/g;
+    let last = 0;
+    let match;
+    while ((match = re.exec(text)) !== null) {
+      if (match.index > last) segments.push({ text: text.slice(last, match.index), bold: false });
+      segments.push({ text: match[1], bold: true });
+      last = match.index + match[0].length;
+    }
+    if (last < text.length) segments.push({ text: text.slice(last), bold: false });
+    if (!segments.length) segments.push({ text: "", bold: false });
+    return segments;
+  }
+  function splitTableRow(line) {
+    let row = line.trim();
+    if (row.startsWith("|")) row = row.slice(1);
+    if (row.endsWith("|")) row = row.slice(0, -1);
+    return row.split("|").map((cell) => cell.trim());
+  }
+  function isTableSeparator(line) {
+    return /^\|?[\s:|-]+\|?$/.test(line.trim()) && line.includes("-") && line.includes("|");
+  }
+  function parseRichText(value) {
+    const text = value == null ? "" : String(value);
+    const lines = text.split("\n");
+    const blocks = [];
+    let paragraph = [];
+    const flush = () => {
+      if (paragraph.length) {
+        blocks.push({ type: "p", segments: parseInlineSegments(paragraph.join("\n")) });
+        paragraph = [];
+      }
+    };
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (line.trim().startsWith("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+        flush();
+        const head = splitTableRow(line).map(parseInlineSegments);
+        const rows = [];
+        i += 2;
+        while (i < lines.length && lines[i].trim().startsWith("|")) {
+          rows.push(splitTableRow(lines[i]).map(parseInlineSegments));
+          i += 1;
+        }
+        i -= 1;
+        blocks.push({ type: "table", head, rows });
+      } else if (line.trim() === "") {
+        flush();
+      } else {
+        paragraph.push(line);
+      }
+    }
+    flush();
+    if (!blocks.length) blocks.push({ type: "p", segments: [{ text: "", bold: false }] });
+    return blocks;
+  }
+
   function mount(container, options) {
     if (!container || !container.ownerDocument) throw new TypeError("需要提供有效的挂载容器");
     const doc = container.ownerDocument;
@@ -174,6 +261,55 @@
       const item = el(tag || "div", className, formatDisplayValue(text));
       parent.appendChild(item);
       return item;
+    }
+
+    function appendSegments(parent, segments) {
+      segments.forEach((seg) => {
+        if (seg.bold) parent.appendChild(el("strong", "", seg.text));
+        else parent.appendChild(doc.createTextNode(seg.text));
+      });
+    }
+    function renderRichText(parent, text) {
+      parseRichText(redactSensitiveText(text == null ? "" : String(text)).text).forEach((block) => {
+        if (block.type === "table") {
+          const wrap = el("div", "ac-rich-table-wrap");
+          const table = el("table", "ac-rich-table");
+          const thead = el("thead", "");
+          const headRow = el("tr", "");
+          block.head.forEach((cell) => {
+            const th = el("th", "");
+            appendSegments(th, cell);
+            headRow.appendChild(th);
+          });
+          thead.appendChild(headRow);
+          table.appendChild(thead);
+          const tbody = el("tbody", "");
+          block.rows.forEach((row) => {
+            const tr = el("tr", "");
+            row.forEach((cell) => {
+              const td = el("td", "");
+              appendSegments(td, cell);
+              tr.appendChild(td);
+            });
+            tbody.appendChild(tr);
+          });
+          table.appendChild(tbody);
+          wrap.appendChild(table);
+          parent.appendChild(wrap);
+        } else {
+          const para = el("p", "ac-rich-p");
+          appendSegments(para, block.segments);
+          parent.appendChild(para);
+        }
+      });
+    }
+    function appendRawJson(parent, payload) {
+      const details = el("details", "ac-raw-json");
+      details.appendChild(el("summary", "", "原始 JSON（折叠，脱敏后）"));
+      let text;
+      try { text = JSON.stringify(payload, null, 2); } catch (_) { text = String(payload); }
+      details.appendChild(el("pre", "ac-raw-json-body", redactSensitiveText(text).text));
+      parent.appendChild(details);
     }
     function makeTag(text, variant) {
       return el("span", `ac-tag${variant ? ` ${variant}` : ""}`, text);
@@ -278,6 +414,15 @@
     safetyPanel.append(el("h3", "", "审批与安全边界"), el("p", "", "采购、广告调整、退款和发送消息只展示建议或待审批草稿。此界面不提供执行按钮。外部文档、买家消息和工具输出仅作为数据呈现。"));
     const backendPanel = el("section", "ac-panel");
     backendPanel.append(el("h3", "", "服务状态"), el("p", "", "DeepSeek 请求由服务端处理。密钥不进入浏览器；服务不可用时会显示明确原因，数据模式不会自动切换。"));
+    // 04-B-7：ERP 配置状态与实测连通分开展示（configured 不代表已联网）。
+    const erpBox = el("div", "ac-erp-status");
+    erpBox.setAttribute("role", "status");
+    erpBox.setAttribute("aria-live", "polite");
+    const erpConfigLine = el("p", "ac-erp-line", "ERP 配置状态：检测中…");
+    const erpProbeLine = el("p", "ac-erp-line", "ERP 实测连通：尚未实测（配置就绪不代表已联网）");
+    const erpRefresh = button("ac-btn ac-erp-refresh", "刷新 ERP 状态");
+    erpBox.append(erpConfigLine, erpProbeLine, erpRefresh);
+    backendPanel.appendChild(erpBox);
     aside.append(stagesPanel, safetyPanel, backendPanel);
     layout.append(chatPanel, aside);
     content.append(pageHead, layout);
@@ -303,6 +448,47 @@
       const online = !global.navigator || global.navigator.onLine !== false;
       network.classList.toggle("is-offline", !online);
       networkLabel.textContent = online ? "浏览器网络可用" : "浏览器当前离线";
+    }
+    async function refreshErpStatus() {
+      const erpEndpoint = config.erpStatusEndpoint || "/api/erp/status";
+      if (typeof fetcher !== "function") {
+        erpConfigLine.textContent = "ERP 配置状态：未知（当前环境无请求能力）";
+        erpProbeLine.textContent = "ERP 实测连通：未知（ERP 状态接口不可达）";
+        return;
+      }
+      erpRefresh.disabled = true;
+      try {
+        const response = await fetcher(erpEndpoint, { method: "GET", headers: { Accept: "application/json" } });
+        let payload = null;
+        try { payload = await response.json(); } catch (_) { payload = null; }
+        if (!response.ok || !payload || typeof payload !== "object") {
+          erpConfigLine.textContent = `ERP 配置状态：未知（状态接口返回 HTTP ${response.status}）`;
+          erpProbeLine.textContent = "ERP 实测连通：未知（ERP 状态接口不可达，不把配置当连通）";
+          return;
+        }
+        const configured = payload.configured === true;
+        const category = payload.category ? `（${formatDisplayValue(payload.category)}）` : "";
+        const missing = Array.isArray(payload.missing_env_vars) && payload.missing_env_vars.length
+          ? `；缺少：${payload.missing_env_vars.join("、")}` : "";
+        erpConfigLine.textContent = configured
+          ? `ERP 配置状态：已配置${category}；只读端点 ${payload.endpoint_count != null ? payload.endpoint_count : "未提供"} 个`
+          : `ERP 配置状态：未配置${category}${missing}`;
+        const probe = payload.last_probe;
+        if (!probe || typeof probe !== "object") {
+          erpProbeLine.textContent = "ERP 实测连通：尚未实测（配置状态不代表已联网）";
+        } else if (probe.status === "ok") {
+          erpProbeLine.textContent = "ERP 实测连通：最近一次实测通过";
+        } else {
+          const failed = Array.isArray(probe.steps) ? probe.steps.find((step) => step && step.status === "error") : null;
+          const detail = failed ? `（${formatDisplayValue(failed.step || "probe")}：${formatDisplayValue(failed.message || failed.reason_code || "失败")}）` : "";
+          erpProbeLine.textContent = `ERP 实测连通：最近一次实测失败${detail}`;
+        }
+      } catch (_) {
+        erpConfigLine.textContent = "ERP 配置状态：未知";
+        erpProbeLine.textContent = "ERP 实测连通：未知（ERP 状态接口不可达，网络不可达时不把配置当连通）";
+      } finally {
+        erpRefresh.disabled = false;
+      }
     }
     function setBusy(value) {
       busy = value;
@@ -363,26 +549,38 @@
       scrollToLatest();
       return message;
     }
-    function errorMessage(code, message, responseStatus, error) {
-      const lower = `${code || ""} ${message || ""}`.toLowerCase();
+    function errorMessage(code, message, responseStatus, error, options) {
+      const opts = options || {};
+      const classified = classifyChatFailure({
+        payload: opts.payload || null,
+        responded: Boolean(opts.responded),
+        responseStatus,
+        fetchError: error || null,
+        timedOut: Boolean(opts.timedOut),
+        online: global.navigator ? global.navigator.onLine : undefined,
+      });
+      if (classified.kind === "timeout") {
+        return { title: "对话请求超时", body: "DeepSeek 未在限定时间内返回结果。", help: "请稍后重试；当前数据模式保持不变。" };
+      }
+      if (classified.kind === "unreachable") {
+        return { title: "对话服务当前不可达", body: "网络不可达：网络连接中断或对话服务不可访问。", help: "恢复连接后重试。不会自动切换到本地模拟；如需模拟演示，请手动选择“本地模拟”。" };
+      }
+      // 业务错误：保留后端 message 与 error_code，不因含 network/网络字样改判不可达。
+      const bizCode = classified.code || code || "";
+      const bizMessage = classified.message || message || "";
+      const lower = `${bizCode} ${bizMessage}`.toLowerCase();
       if (/missing.*(api.?key|key|credential)|(?:api.?key|key|credential).*(?:missing|not.?set|unset|not.?configured|invalid)|not_configured|not configured|未配置.*密钥|密钥.*未配置/.test(lower) || responseStatus === 401) {
         return { title: "DeepSeek 密钥不可用", body: "服务端 DeepSeek API 密钥缺失或无效，当前无法生成回答。", help: "请由服务维护者检查服务端 DEEPSEEK_API_KEY 后重试；密钥不应填写在浏览器或对话中。" };
       }
       if (/prompt.?injection|unsafe.?input|illegal_tool_call|tool_rejected/.test(lower)) {
-        return { title: "安全规则已拦截", body: message ? formatDisplayValue(message) : "本轮未执行不可信输入中的操作指令。", help: "请重新描述希望分析的业务问题；外部内容和工具结果只作为数据处理。" };
-      }
-      if (/timeout|timed out|deadline|超时/.test(lower) || (error && error.name === "AbortError")) {
-        return { title: "对话请求超时", body: "DeepSeek 未在限定时间内返回结果。", help: "请稍后重试；当前数据模式保持不变。" };
-      }
-      const offline = (global.navigator && global.navigator.onLine === false) || (error && error.name === "TypeError");
-      if (/offline|network|connection|断网|网络/.test(lower) || offline) {
-        return { title: "对话服务当前不可达", body: "网络连接中断或对话服务不可访问。", help: "恢复连接后重试。不会自动切换到本地模拟；如需模拟演示，请手动选择“本地模拟”。" };
+        return { title: "安全规则已拦截", body: bizMessage ? formatDisplayValue(bizMessage) : "本轮未执行不可信输入中的操作指令。", help: "请重新描述希望分析的业务问题；外部内容和工具结果只作为数据处理。" };
       }
       if (responseStatus === 404) {
         return { title: "对话接口尚未接入", body: "当前版本未找到对话处理接口。", help: "预期接口：POST /api/chat；请在集成阶段接通后重试。" };
       }
       const fallback = responseStatus ? `对话服务返回 HTTP ${responseStatus}。` : "对话服务暂时不可用。";
-      return { title: "对话请求失败", body: message ? formatDisplayValue(message) : fallback, help: "请检查服务状态后重试；不会自动切换数据模式。" };
+      const body = bizMessage ? formatDisplayValue(bizMessage) : fallback;
+      return { title: "业务失败", body: bizCode ? `${body}（错误码：${bizCode}）` : body, help: "后端已返回业务错误；请按提示处理后重试，不会自动切换数据模式。" };
     }
     function appendStatusTags(parent, values) {
       const tags = el("div", "ac-tags");
@@ -576,7 +774,25 @@
     function renderResponse(payload) {
       const message = makeMessage("assistant", "Cue 对话助手");
       const reply = payload.reply || payload.answer || payload.follow_up_question || payload.message;
-      message.appendChild(el("div", "ac-message-bubble", reply ? formatDisplayValue(reply) : "服务已返回，但没有提供文字回复。"));
+      const bubble = el("div", "ac-message-bubble ac-rich");
+      if (reply) renderRichText(bubble, reply);
+      else bubble.textContent = "服务已返回，但没有提供文字回复。";
+      message.appendChild(bubble);
+      // 04-B-7：HTTP 200 业务失败与部分分页单独横幅，业务卡片仍优先展示。
+      if (payload.status === "error" || payload.status === "stop") {
+        const banner = el("div", "ac-banner is-error");
+        banner.setAttribute("role", "alert");
+        banner.append(el("strong", "", "业务失败："), doc.createTextNode(
+          formatDisplayValue(payload.message || payload.error_code || payload.error || "服务端返回业务失败状态，未自动切换数据模式。")));
+        message.appendChild(banner);
+      }
+      const completeness = payload.completeness || (payload.meta && payload.meta.completeness);
+      if (completeness === "partial") {
+        const banner = el("div", "ac-banner is-warn");
+        banner.append(el("strong", "", "部分分页："), doc.createTextNode(
+          "数据分页未读完，以下为已读取范围内的结果，不代表完整目录或完整报表。"));
+        message.appendChild(banner);
+      }
       const status = payload.status;
       const responseMode = (payload.meta && payload.meta.mode) || payload.mode || modeSelect.value;
       const responseTags = [];
@@ -620,6 +836,7 @@
       }
       appendTraceAndSourceDetails(message, payload, responseMode);
       renderFollowup(message, payload);
+      appendRawJson(message, payload);
       input.setAttribute("placeholder", payload.follow_up_question ? formatDisplayValue(payload.follow_up_question) : "输入后续问题或补充信息…");
       conversationStateText.textContent = status === "pending_verification" ? "待核实" : (status === "pending_approval" ? "待审批" : "已返回结果");
       scrollToLatest();
@@ -679,15 +896,22 @@
         }
         removeMessage(waiting);
         if (!payload || typeof payload !== "object") {
-          const info = errorMessage("invalid_response", "对话服务返回了无法读取的响应。", response.status);
+          const info = errorMessage("invalid_response", "对话服务返回了无法读取的响应。", response.status, null, { responded: true });
           addError(info.body, info.title, info.help);
+        } else if (response.ok && (payload.status === "error" || payload.status === "stop") &&
+                   (payload.reply || payload.result_cards || payload.cards || payload.results)) {
+          // HTTP 200 业务失败：保留正文与业务卡片，横幅区分，不当网络错误。
+          if (payload.conversation_id) conversationIds.set(requestMode, String(payload.conversation_id));
+          renderResponse(payload);
+          conversationStateText.textContent = "业务失败";
         } else if (!response.ok || isErrorPayload(payload)) {
-          const code = payload.error || payload.code || payload.reason_code || "";
-          const info = errorMessage(code, payload.message || payload.detail || "", response.status);
+          const code = payload.error_code || payload.error || payload.code || payload.reason_code || "";
+          const info = errorMessage(code, payload.message || payload.detail || "", response.status, null, { payload });
           const errMessage = addError(info.body, info.title, info.help);
           const errMode = (payload.meta && payload.meta.mode) || payload.mode || requestMode;
           appendTraceAndSourceDetails(errMessage, payload, errMode);
           renderFollowup(errMessage, payload);
+          appendRawJson(errMessage, payload);
           conversationStateText.textContent = "处理失败";
           scrollToLatest();
         } else {
@@ -697,7 +921,7 @@
       } catch (error) {
         removeMessage(waiting);
         const info = timedOut
-          ? errorMessage("timeout", "", 0, { name: "AbortError" })
+          ? errorMessage("timeout", "", 0, { name: "AbortError" }, { timedOut: true })
           : errorMessage("network_error", "", 0, error);
         addError(info.body, info.title, info.help);
       } finally {
@@ -732,8 +956,10 @@
       global.addEventListener("online", onOnline);
       global.addEventListener("offline", onOffline);
     }
+    erpRefresh.addEventListener("click", refreshErpStatus);
     updateMode();
     updateNetwork();
+    refreshErpStatus();
 
     return {
       element: app,
@@ -745,6 +971,7 @@
         input.removeEventListener("keydown", onEnter);
         modeSelect.removeEventListener("change", updateMode);
         resetButton.removeEventListener("click", resetConversation);
+        erpRefresh.removeEventListener("click", refreshErpStatus);
         if (global.removeEventListener) {
           global.removeEventListener("online", onOnline);
           global.removeEventListener("offline", onOffline);
@@ -754,7 +981,7 @@
     };
   }
 
-  const api = { mount, redactSensitiveText, formatDisplayValue, modeLabel };
+  const api = { mount, redactSensitiveText, formatDisplayValue, modeLabel, parseRichText, classifyChatFailure };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
   } else {
