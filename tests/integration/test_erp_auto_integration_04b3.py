@@ -262,8 +262,17 @@ def test_probe_stops_on_tls_without_sending_credentials_and_all_26_endpoints():
     client = ErpReadOnlyClient(auth_config=cfg, http_sender=all_ok_sender)
     assert len(ERP_READ_ENDPOINTS) == 25
     assert DATASET_PATHS["products"] == "/api/v1/products"
+    from ecommerce_agent_platform.infrastructure.erp.readonly_client import (
+        ErpReadOnlyConfigError,
+        HIGH_VOLUME_DATASETS,
+    )
+
+    scoped_datasets = HIGH_VOLUME_DATASETS | {"sales_orders"}
+    for ds in sorted(HIGH_VOLUME_DATASETS):
+        with pytest.raises(ErpReadOnlyConfigError):
+            client.read_dataset(ds, {})
     for ds, spec in ERP_READ_ENDPOINTS.items():
-        flt = {"sku_key": "SKU-001", "store_id": "S01", "start_date": "2026-12-01", "end_date": "2026-12-10"} if ds == "sales_orders" else {}
+        flt = {"sku_key": "SKU-001", "store_id": "S01", "start_date": "2026-12-01", "end_date": "2026-12-10"} if ds in scoped_datasets else {}
         env = client.read_dataset(ds, flt)
         assert env["status"] == "ok" and env["meta"]["source"] == f"erp:{spec.path}"
     assert "POST /api/auth-server/oauth/access-token" in hit_paths

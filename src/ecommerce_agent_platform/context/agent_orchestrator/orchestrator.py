@@ -65,6 +65,9 @@ def _system_prompt(mode: str, external_modes: bool) -> str:
             "若编号以临时标识（如 SKU_REF_001）提供，必须原样传入 sku_key 参数，不要改写；"
             "查得库存时必须保留零值（0）并明确展示总量（quantity）、可用量（available）、预留量（reserved）、数据更新时间（updated_at）和来源（source）；"
             "store_id 为空或 pending_store_match 时必须明确提示店铺缺失/未绑定；缺销量等字段仅阻止补货建议。"
+            "财务与广告路由铁律：问近期整体销售/利润或“对比近期利润与广告费用”时，不要编造店铺或日期，直接调用 agent_profit_reconciliation（无筛选条件读取聚合报表 sales_report/ad_report/exchange_rates），"
+            "并可同步调用 agent_advertising_operations(operation=diagnose) 核对广告汇总（ad_report_summary）与近期窗口明细（ad_traffic）；"
+            "必须如实区分汇总口径与窗口明细、保留原始币种与缺项（如缺少 settlements/广告费分摊依据/订单窄范围），严禁混币种相加、把汇总广告费挂到单笔订单、宣称已对账或编造净利润/扩量建议。"
             "未配置 ERP 或 ERP 失败时如实报错，绝不改用报表导入或模拟数据；禁止下单、审批、退款、发消息或修改广告。"
         )
     elif mode == "import" and external_modes:

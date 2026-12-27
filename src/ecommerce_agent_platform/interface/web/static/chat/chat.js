@@ -118,11 +118,13 @@
       ? card.fetched_range
       : ((fields.fetched_range && typeof fields.fetched_range === "object") ? fields.fetched_range : null);
     const reason = card.reason_code || fields.reason_code;
-    const partial = reason === "catalog_incomplete" || (range && range.complete === false) || meta.completeness === "partial";
-    if (!partial) return null;
     const returned = range && range.returned_count !== undefined && range.returned_count !== null ? range.returned_count : meta.returned_count;
     const total = range && range.total !== undefined && range.total !== null ? range.total : meta.total;
     const pages = range && range.pages_fetched !== undefined && range.pages_fetched !== null ? range.pages_fetched : meta.pages_fetched;
+    const emptyWindow = reason === "ad_traffic_window_empty" || (Number(returned) === 0 && Number(total) === 0 && (!range || range.complete !== false));
+    const singleComplete = total !== undefined && total !== null && returned !== undefined && returned !== null && Number(returned) >= Number(total) && reason !== "catalog_incomplete" && reason !== "partial_pagination" && (!range || range.complete !== false);
+    const partial = !emptyWindow && !singleComplete && (reason === "catalog_incomplete" || reason === "partial_pagination" || (range && range.complete === false) || meta.completeness === "partial");
+    if (!partial) return null;
     if (returned === undefined && total === undefined) return null;
     const parts = [];
     if (returned !== undefined && returned !== null && total !== undefined && total !== null) {
@@ -787,7 +789,37 @@
         message.appendChild(banner);
       }
       const completeness = payload.completeness || (payload.meta && payload.meta.completeness);
-      if (completeness === "partial") {
+      const isPaginatedPartial = (() => {
+        const cards = Array.isArray(payload.result_cards) ? payload.result_cards : [];
+        const pMeta = payload.meta && typeof payload.meta === "object" ? payload.meta : {};
+        const pReason = payload.reason_code || pMeta.reason_code;
+        if (pReason === "catalog_incomplete" || pReason === "partial_pagination") return true;
+        if (pMeta.fetched_range && pMeta.fetched_range.complete === false) return true;
+        if (cards.some((c) => {
+          const f = c && typeof c.fields === "object" && c.fields ? c.fields : {};
+          const r = (c && c.reason_code) || f.reason_code;
+          const fr = (c && c.fetched_range) || f.fetched_range;
+          return r === "catalog_incomplete" || r === "partial_pagination" || (fr && fr.complete === false);
+        })) return true;
+        if (completeness === "partial") {
+          if (pReason === "ad_traffic_window_empty" || pReason === "overview_only_no_settlements") return false;
+          const returned = pMeta.returned_count;
+          const total = pMeta.total;
+          if (returned !== undefined && total !== undefined && Number(returned) >= Number(total)) return false;
+          const missing = collectMissingFields(payload);
+          if (missing.length > 0 && returned === undefined && total === undefined) return false;
+          if (missing.length > 0 && cards.every((c) => {
+            const cm = (c && c.meta) || {};
+            const cr = cm.returned_count;
+            const ct = cm.total;
+            const fr = c && c.fetched_range;
+            return !(fr && fr.complete === false) && (cr === undefined || ct === undefined || Number(cr) >= Number(ct));
+          })) return false;
+          return true;
+        }
+        return false;
+      })();
+      if (isPaginatedPartial) {
         const banner = el("div", "ac-banner is-warn");
         banner.append(el("strong", "", "部分分页："), doc.createTextNode(
           "数据分页未读完，以下为已读取范围内的结果，不代表完整目录或完整报表。"));

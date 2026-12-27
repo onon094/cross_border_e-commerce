@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -126,16 +126,17 @@ def advertising_operations(params: dict[str, Any]) -> dict[str, Any]:
             traffic["recommendations_blocked"] = True
             return traffic
         rows = traffic.get("data") or []
-        source_meta = traffic
-        report = get_gateway().read("ad_report", _filters(params), mode)
-        source_meta = dict(source_meta)
-        source_meta["ad_report"] = report
-        if _failed(report):
+        source_meta = dict(traffic)
+        ad_report_result = get_gateway().read("ad_report", _filters(params), mode)
+        source_meta["ad_report"] = ad_report_result
+        if _failed(ad_report_result):
             # 明细可用但汇总失败：标记 partial，不编造汇总建议
             source_meta["meta"] = dict(source_meta.get("meta") or {})
             source_meta["meta"]["completeness"] = "partial"
             source_meta["status"] = "pending_verification"
             source_meta["message"] = "广告汇总读取失败，仅展示已取得的明细，不给出扩量建议。"
+    if mode == "mock":
+        ad_report_result = None
 
     store = params.get("store_id") or params.get("store")
     sku = params.get("sku_key")
@@ -188,15 +189,25 @@ def advertising_operations(params: dict[str, Any]) -> dict[str, Any]:
             "attributed_sales": None if row.get("revenue") is None else Decimal(str(row.get("revenue"))),
         })
 
-    records = read_funnel_records(funnel_rows, source=source_name, is_mock=is_mock, collected_at=funnel_rows[0]["collected_at"] if funnel_rows else COLLECTED_AT)
-    report = calculate_funnel(records, source=source_name, is_mock=is_mock, collected_at=records[0].collected_at if records else COLLECTED_AT)
+    records = read_funnel_records(
+        funnel_rows,
+        source=source_name,
+        is_mock=is_mock,
+        collected_at=funnel_rows[0]["collected_at"] if funnel_rows else collected_at,
+    )
+    funnel_report = calculate_funnel(
+        records,
+        source=source_name if records else None,
+        is_mock=is_mock if records else None,
+        collected_at=records[0].collected_at if records else collected_at,
+    )
     diagnosis = diagnose_advertising(
         diagnose_rows,
         filters={"currency": currency, "attribution_window_days": window},
         source=source_name,
         is_mock=is_mock,
     )
-    selected = next((g for g in report.groups if g.currency == currency and g.attribution_window_days == window), None)
+    selected = next((g for g in funnel_report.groups if g.currency == currency and g.attribution_window_days == window), None)
     inventory = _inventory_hint(scoped)
     budget = None
     experiment = None
@@ -237,9 +248,23 @@ def advertising_operations(params: dict[str, Any]) -> dict[str, Any]:
             observation_period="7 天",
             limitations="样本可能不足，不伪造统计显著性；平台归因不等于因果增量",
         )
+    meta_out = dict(source_meta.get("meta") or {})
+    status_out = source_meta.get("status") or "ok"
+    message_out = source_meta.get("message")
+    reason_out = source_meta.get("reason_code")
+    if mode != "mock" and not records and ad_report_result is not None and not _failed(ad_report_result):
+        missing_out = list(dict.fromkeys(list(meta_out.get("missing_fields") or []) + ["ad_traffic_window_empty"]))
+        meta_out["missing_fields"] = missing_out
+        if meta_out.get("completeness") == "complete":
+            meta_out["completeness"] = "partial"
+        if status_out == "ok":
+            status_out = "pending_verification"
+        reason_out = reason_out or "ad_traffic_window_empty"
+        if not message_out:
+            message_out = "当前日期窗口内广告明细（ad_traffic）无记录，已附 ad_report 汇总报表供核对；不给出扩量建议。"
     payload = {
-        "status": source_meta.get("status") or "ok",
-        "funnel": to_jsonable(report.to_dict()),
+        "status": status_out,
+        "funnel": to_jsonable(funnel_report.to_dict()),
         "selected_group": None if selected is None else to_jsonable(selected.to_dict()),
         "diagnosis": to_jsonable(diagnosis),
         "inventory_budget": to_jsonable(budget),
@@ -247,12 +272,22 @@ def advertising_operations(params: dict[str, Any]) -> dict[str, Any]:
         "blocked_change": to_jsonable(blocked_proposal),
         "rows": to_jsonable(scoped),
         "engine": "context.advertising_operations.funnel / decisions",
-        "meta": source_meta.get("meta"),
-        "reason_code": source_meta.get("reason_code"),
-        "message": source_meta.get("message"),
-        "recommendations_blocked": source_meta.get("status") in {"error", "stop"},
+        "meta": meta_out,
+        "reason_code": reason_out,
+        "message": message_out,
+        "recommendations_blocked": status_out in {"error", "stop"},
         "is_mock": is_mock,
     }
+    if ad_report_result is not None:
+        ad_report_summary = _extract_report_summary(ad_report_result)
+        payload["ad_report_summary"] = ad_report_summary
+        payload["ad_report"] = {
+            "status": ad_report_result.get("status"),
+            "meta": ad_report_result.get("meta"),
+            "reason_code": ad_report_result.get("reason_code"),
+            "message": ad_report_result.get("message"),
+            "data_summary": ad_report_summary,
+        }
     if payload["recommendations_blocked"]:
         payload["inventory_budget"] = None
         payload["experiment"] = None
@@ -474,6 +509,8 @@ def profit_from_mode(params: dict[str, Any], fallback) -> dict[str, Any]:
         )
 
     filters = _filters(params)
+    if mode == "erp" and not _has_any_profit_scope_filter(filters):
+        return _erp_profit_overview(mode=mode, currency=(params.get("currency") or "USD").upper())
     if mode == "erp" and not _has_bounded_profit_scope(filters):
         missing_fields = _profit_scope_missing_fields(filters)
         blocked = error_envelope(
@@ -625,6 +662,137 @@ def profit_from_mode(params: dict[str, Any], fallback) -> dict[str, Any]:
     payload["is_mock"] = False
     payload["recommendations_blocked"] = payload["status"] != "ok" or completeness != "complete"
     return payload
+
+
+def _has_any_profit_scope_filter(filters: dict[str, Any]) -> bool:
+    return any(str(filters.get(key) or "").strip() for key in ("store_id", "sku_key", "order_id", "start_date", "end_date"))
+
+
+def _extract_report_summary(result: dict[str, Any], *, max_rows: int = 15) -> dict[str, Any]:
+    raw_data = result.get("data")
+    body = raw_data[0] if (isinstance(raw_data, list) and raw_data and isinstance(raw_data[0], dict)) else (raw_data if isinstance(raw_data, dict) else {})
+    meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
+    raw_summary = body.get("summary")
+    summary_out: Any = raw_summary
+    if isinstance(raw_summary, dict) and isinstance(raw_summary.get("rows"), list) and len(raw_summary["rows"]) > max_rows:
+        total_rows = len(raw_summary["rows"])
+        summary_out = {
+            **raw_summary,
+            "rows": raw_summary["rows"][:max_rows],
+            "total_rows": total_rows,
+            "truncated": True,
+            "truncation_note": f"仅展示最新 {max_rows}/{total_rows} 行摘要；完整计数与指标见 source_count 与 metrics。",
+        }
+    return {
+        "status": result.get("status"),
+        "source": meta.get("source"),
+        "updated_at": meta.get("updated_at"),
+        "completeness": meta.get("completeness"),
+        "source_count": body.get("source_count"),
+        "metrics": body.get("metrics"),
+        "summary": summary_out,
+        "missing_fields": list(meta.get("missing_fields") or []),
+        "reason_code": result.get("reason_code"),
+        "message": result.get("message"),
+    }
+
+
+def _exchange_rates_summary(result: dict[str, Any]) -> dict[str, Any]:
+    rows = result.get("data") if isinstance(result.get("data"), list) else []
+    rates = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        rates.append({
+            "base_currency": row.get("base_currency") or row.get("from_currency"),
+            "quote_currency": row.get("quote_currency") or row.get("to_currency"),
+            "rate": row.get("rate") if row.get("rate") is not None else row.get("fx_rate"),
+            "effective_date": row.get("effective_date") or row.get("fx_date"),
+            "source": row.get("fx_source") or row.get("source"),
+        })
+    meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
+    return {
+        "status": result.get("status"),
+        "source": meta.get("source"),
+        "updated_at": meta.get("updated_at"),
+        "count": len(rates),
+        "rates": rates,
+        "missing_fields": list(meta.get("missing_fields") or []),
+    }
+
+
+def _erp_profit_overview(*, mode: str, currency: str) -> dict[str, Any]:
+    """无筛选条件时仅读取非分页聚合报表与当前汇率，严禁全表扫描高容量明细表。"""
+    gateway = get_gateway()
+    sales_report = gateway.read("sales_report", {}, mode)
+    ad_report = gateway.read("ad_report", {}, mode)
+    fx_latest = gateway.read("exchange_rates", {}, mode)
+    reads = {
+        "sales_report": sales_report,
+        "ad_report": ad_report,
+        "exchange_rates": fx_latest,
+    }
+    for name, result in reads.items():
+        if result.get("status") == "error":
+            detail_code = result.get("error_detail_code") or (result.get("meta") or {}).get("error_detail_code")
+            err = error_envelope(
+                mode=mode,
+                source=str((result.get("meta") or {}).get("source") or name),
+                message=result.get("message") or f"{name} 读取失败，已停止利润与对账建议",
+                reason_code=result.get("reason_code") or "source_failed",
+                error_detail_code=detail_code,
+            )
+            err["recommendations_blocked"] = True
+            err["reconciled"] = False
+            err["data_mode"] = mode
+            err["sources"] = {k: {"status": v.get("status"), "meta": v.get("meta"), "message": v.get("message")} for k, v in reads.items()}
+            return err
+
+    missing_fields: list[str] = ["sales_orders_narrow_scope", "settlements", "ad_fee_attribution"]
+    for result in reads.values():
+        meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
+        for item in meta.get("missing_fields") or []:
+            if item not in (None, ""):
+                missing_fields.append(str(item))
+    updated_at = (
+        (sales_report.get("meta") or {}).get("updated_at")
+        or (ad_report.get("meta") or {}).get("updated_at")
+        or (fx_latest.get("meta") or {}).get("updated_at")
+    )
+    sales_summary = _extract_report_summary(sales_report)
+    ad_summary = _extract_report_summary(ad_report)
+    fx_summary = _exchange_rates_summary(fx_latest)
+    pending = envelope(
+        status="pending_verification",
+        data=[],
+        mode=mode,
+        source="erp:sales_report+ad_report+exchange_rates",
+        updated_at=updated_at,
+        completeness="partial",
+        is_mock=False,
+        missing_fields=sorted(set(missing_fields)),
+        reason_code="overview_only_no_settlements",
+        message=(
+            "已读取教学 ERP 聚合销售报表、广告报表及当前汇率；"
+            "订单/SKU 级净利润与对账需限定不超过 31 天的日期范围及店铺/SKU/订单，"
+            "且缺少平台结算明细与广告费分摊依据，严禁宣称已对账或编造净利润。"
+        ),
+        extra_meta={
+            "scope": "aggregate_overview",
+            "sources": {k: {"status": v.get("status"), "meta": v.get("meta"), "message": v.get("message")} for k, v in reads.items()},
+        },
+    )
+    pending["data_mode"] = mode
+    pending["scope"] = "aggregate_overview"
+    pending["currency_requested"] = currency
+    pending["recommendations_blocked"] = True
+    pending["reconciled"] = False
+    pending["is_mock"] = False
+    pending["sales_report_summary"] = sales_summary
+    pending["ad_report_summary"] = ad_summary
+    pending["exchange_rates_summary"] = fx_summary
+    pending["finance_records"] = {"exchange_rates_count": fx_summary["count"]}
+    return pending
 
 
 def _has_bounded_profit_scope(filters: dict[str, Any], *, max_days: int = 31) -> bool:
@@ -906,4 +1074,3 @@ def _ad_spend_summary(ads: dict[str, Any]) -> dict[str, Any]:
         ],
         "missing_spend_records": missing_spend_records,
     }
-from datetime import timedelta

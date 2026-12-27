@@ -94,6 +94,7 @@ _TOOLS: tuple[dict[str, Any], ...] = (
                     "dataset_id": {"type": "string", "enum": ["normal", "missing"]},
                     "store_id": {"type": "string"},
                     "sku_key": {"type": "string"},
+                    "order_id": {"type": "string"},
                     "currency": {"type": "string", "enum": ["USD", "CNY"]},
                     "period_start": {"type": "string", "description": "ISO 日期 YYYY-MM-DD"},
                     "period_end": {"type": "string", "description": "ISO 日期 YYYY-MM-DD"},
@@ -113,6 +114,12 @@ _TOOLS: tuple[dict[str, Any], ...] = (
                 "properties": {
                     "operation": {"type": "string", "enum": ["diagnose", "propose_change"]},
                     "records": {"type": "array", "items": {"type": "object"}},
+                    "store_id": {"type": "string"},
+                    "sku_key": {"type": "string"},
+                    "currency": {"type": "string", "enum": ["USD", "CNY"]},
+                    "window": {"type": "string"},
+                    "period_start": {"type": "string", "description": "ISO 日期 YYYY-MM-DD"},
+                    "period_end": {"type": "string", "description": "ISO 日期 YYYY-MM-DD"},
                     "change_type": {"type": "string", "enum": ["bid", "budget", "negative_keyword"]},
                     "target_id": {"type": "string"},
                     "proposed_value": {},
@@ -196,12 +203,14 @@ def tool_definitions(mode: str | None = None, *, external_modes: bool = False) -
                 )
             elif ofn.get("name") == "agent_profit_reconciliation":
                 ofn["description"] = (
-                    f"读取{mode_label}汇率、商业发票、应收应付、销售与广告数据进行只读利润/对账分析；"
-                    "缺结算明细时不得宣称已对账，失败不回退模拟。"
+                    f"读取{mode_label}销售报表、广告报表、汇率及（限定店/SKU/订单与<=31天日期时）订单与财务明细；"
+                    "问近期整体销售/利润时不要编造店铺或日期，直接不传筛选参数读取聚合报表；"
+                    "缺结算明细或广告分摊依据时不得宣称已对账或编造净利润，失败不回退模拟。"
                 )
             elif ofn.get("name") == "agent_advertising_operations":
                 ofn["description"] = (
-                    f"读取{mode_label}广告流量与日报并按币种与归因窗口独立分析；不改广告账户或投放，失败不回退模拟。"
+                    f"读取{mode_label}广告流量与汇总报表（ad_report_summary）并按币种与归因窗口独立分析；"
+                    "若窗口内无明细但有汇总报表，须如实说明；不改广告账户或投放，失败不回退模拟。"
                 )
             elif ofn.get("name") == "agent_customer_service":
                 ofn["description"] = (
@@ -566,6 +575,9 @@ class AgentToolDispatcher:
             "currency": arguments.get("currency") or "USD",
             "store_id": arguments.get("store_id") or "",
             "sku_key": arguments.get("sku_key") or "",
+            "order_id": arguments.get("order_id") or "",
+            "start_date": arguments.get("period_start") or "",
+            "end_date": arguments.get("period_end") or "",
         }
         result = sanitize_records_for_storage(
             profit_from_mode(params, lambda _params: {"status": "error", "message": "利润模块拒绝回退模拟"})
@@ -585,7 +597,20 @@ class AgentToolDispatcher:
         from ecommerce_agent_platform.infrastructure.database.sqlite_store import sanitize_records_for_storage
         from ecommerce_agent_platform.interface.web.module_data import advertising_operations
 
-        result = sanitize_records_for_storage(advertising_operations({"mode": mode, "currency": "USD", "window": "7"}))
+        ad_params: dict[str, Any] = {
+            "mode": mode,
+            "currency": arguments.get("currency") or "USD",
+            "window": arguments.get("window") or "7",
+        }
+        if arguments.get("store_id"):
+            ad_params["store_id"] = arguments["store_id"]
+        if arguments.get("sku_key"):
+            ad_params["sku_key"] = arguments["sku_key"]
+        if arguments.get("period_start"):
+            ad_params["start_date"] = arguments["period_start"]
+        if arguments.get("period_end"):
+            ad_params["end_date"] = arguments["period_end"]
+        result = sanitize_records_for_storage(advertising_operations(ad_params))
         meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
         source = meta.get("source") or f"{mode}:advertising"
         raw_status = result.get("status")
