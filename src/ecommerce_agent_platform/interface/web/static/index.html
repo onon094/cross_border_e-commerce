@@ -132,7 +132,7 @@ const S = {
   rTab: "overview", rStep: 7, rKeyword: "", rSale: "30.00", rFees: "15.00", rTarget: "6.00", rQuote: "8.00",
   rSearch: "", rFilter: "all", rSel: null, rQuestion: "",
 
-  scTab: "replenish", scSku: "white", scWindow: "auto", scBudget: "10000.00", scSupplier: null,
+  scTab: "replenish", scSku: "white", scWindow: "auto", scBudget: "10000.00", scSupplier: null, scSupplierRunId: null,
   scSkuKey: "", scWarehouse: "", scSafetyDays: "", scInvQuery: "",
   scSearch: "", scFilter: "all", scSel: null, scDrafts: [], scE2eId: "",
   audRole: "all", audRisk: "all", audLevel: "all", audStart: "", audEnd: "",
@@ -638,7 +638,7 @@ const LIVE = {
   on: false, checked: false, health: null,
   research: { normal: null, missing: null }, researchErr: null, rOnlineValidationErr: null,
   proxyStatus: null, rDetailBusy: null, rDetailErr: null, rAnalyzeBusy: false, rAnalyzeErr: null,
-  supply: null, supplyErr: null, supplyCatalog: null, supplyInv: null, supplyInvErr: null, scState: null,
+  supply: null, supplyErr: null, supplyCatalog: null, supplyInv: null, supplyInvErr: null, scState: null, scStateErr: null,
   profit: { key: null, data: null }, profitErr: null,
   ads: null, adsErr: null, cs: null, csErr: null, importResult: null, importErr: null,
   erpStatus: null,
@@ -788,11 +788,12 @@ async function loadSupply(){
       });
     }
     LIVE.supplyErr = (LIVE.supply && LIVE.supply.status === "error") ? (LIVE.supply.message || "读取失败") : null;
-  } catch (e){ LIVE.supplyErr = e.message; }
+  } catch (e){ LIVE.supply = null; LIVE.supplyErr = e.message; }
   await loadScState();
 }
 async function loadScState(){
-  try { LIVE.scState = await api("/api/supply-chain/state"); } catch (e){ /* 状态读取失败保留旧值 */ }
+  try { LIVE.scState = await api("/api/supply-chain/state"); LIVE.scStateErr = null; }
+  catch (e){ LIVE.scStateErr = (e && e.message) || "单据状态读取失败"; }
 }
 async function loadSupplyInventory(){
   const sku = (S.scInvQuery || "").trim();
@@ -1687,15 +1688,51 @@ function renderSupplyOrdersSection(blocked){
 function buildSupplyE2EModel(supplyData, orders, selectedId){
   const list = Array.isArray(orders) ? orders : [];
   const runId = (supplyData && supplyData.run_id) || null;
-  let order = null;
-  if (selectedId) order = list.find(o => o.approval_id === selectedId) || null;
-  if (!order && runId) order = list.find(o => o.run_id === runId) || null;
-  if (!order && list.length) order = list[list.length - 1];
+  const skuKey = (supplyData && ((supplyData.snapshot && supplyData.snapshot.sku_key) || supplyData.sku)) || null;
+  const isStopped = !!(supplyData && (supplyData.status === "stop" || supplyData.status === "error" || supplyData.recommendations_blocked));
+  const runOrder = runId ? (list.find(o => o && o.run_id === runId) || null) : null;
+  const staleSelection = !!(selectedId && (!runOrder || runOrder.approval_id !== selectedId));
+  const order = runOrder;
   const calc = (supplyData && supplyData.calculation) || null;
-  const qty = order ? order.qty : (calc && calc.suggested_qty != null ? calc.suggested_qty : null);
-  const supId = order ? order.supplier_id : (S.scSupplier || null);
   const receipt = (order && order.erp_receipt) || null;
   const poId = (receipt && receipt.po_id) || (order && order.approval && order.approval.executed_po_id) || null;
+  const roleText = r => (typeof roleLabel === "function" ? roleLabel(r) : (r || "—"));
+  if (!supplyData){
+    return {
+      viewMode:"current", order:null, poId:null, receipt:null, state:"NO_RUN", runId:null, skuKey:null,
+      isExecuted:false, isRejected:false, isPending:false, isApproved:false, isStopped:false,
+      stopReason:null, staleSelection: !!selectedId,
+      nodes:[
+        { label:"1. 补货试算（暂无当前结果）", cls:"" },
+        { label:"2. 选商（未选）", cls:"" },
+        { label:"3. 建单送审（未建单）", cls:"" },
+        { label:"4. 人工审批（未送审）", cls:"" },
+        { label:"5. 执行模拟写入", cls:"" },
+        { label:"6. 模拟回执（暂无）", cls:"" },
+        { label:"7. 到货跟踪（待接入）", cls:"" }
+      ]
+    };
+  }
+  if (isStopped && !order){
+    const stopReason = supplyData.message || (calc && calc.stop_reason) || "当前批次已停止或数据异常，禁止推进";
+    const stopState = supplyData.status === "error" ? "ERROR" : "STOPPED";
+    return {
+      viewMode:"current", order:null, poId:null, receipt:null, state:stopState, runId, skuKey,
+      isExecuted:false, isRejected:false, isPending:false, isApproved:false, isStopped:true,
+      stopReason, staleSelection,
+      nodes:[
+        { label:"1. 补货试算（已停止）", cls:"bad" },
+        { label:"2. 选商（已阻断）", cls:"" },
+        { label:"3. 建单送审（禁止推进）", cls:"" },
+        { label:"4. 人工审批（未送审）", cls:"" },
+        { label:"5. 执行模拟写入（禁止推进）", cls:"" },
+        { label:"6. 模拟回执（暂无）", cls:"" },
+        { label:"7. 到货跟踪（待接入）", cls:"" }
+      ]
+    };
+  }
+  const qty = order ? order.qty : (calc && calc.suggested_qty != null ? calc.suggested_qty : null);
+  const supId = order ? order.supplier_id : (runId && S.scSupplier && S.scSupplierRunId === runId ? S.scSupplier : null);
   const state = order ? String(order.state || "") : "NOT_SUBMITTED";
   const isRejected = state === "REJECTED";
   const isApproved = state === "APPROVED";
@@ -1703,7 +1740,7 @@ function buildSupplyE2EModel(supplyData, orders, selectedId){
   const isPending = state === "PENDING";
   const hasCalc = !!(order || (calc && supplyData.status === "ok"));
   const nextRole = (order && order.approval && order.approval.next_required_role_label) || "";
-  const rejRole = (order && order.approval && order.approval.rejected_by_role) ? roleLabel(order.approval.rejected_by_role) : "";
+  const rejRole = (order && order.approval && order.approval.rejected_by_role) ? roleText(order.approval.rejected_by_role) : "";
   const nodes = [
     { label:"1. 补货试算" + (qty != null ? "（" + qty + " 件）" : "（未试算）"), cls: hasCalc ? "done" : "" },
     { label:"2. 选商" + (supId ? "（" + supId + "）" : "（未选）"), cls: supId ? "done" : (hasCalc ? "cur" : "") },
@@ -1712,31 +1749,78 @@ function buildSupplyE2EModel(supplyData, orders, selectedId){
       cls: isPending ? "cur" : (isRejected ? "bad" : ((isApproved || isExecuted) ? "done" : "")) },
     { label: isExecuted ? "5. 已模拟执行" : (isApproved ? "5. 待执行模拟写入" : (isRejected ? "5. 已终止（禁止执行）" : "5. 执行模拟写入")),
       cls: isExecuted ? "done" : (isApproved ? "cur" : (isRejected ? "bad" : "")) },
-    { label: isExecuted ? ("6. 模拟回执 " + poId + (receipt && receipt.reused ? "（幂等复用）" : "")) : "6. 模拟回执（暂无）",
-      cls: isExecuted ? "done" : "" },
+    { label: isExecuted ? ("6. 模拟回执 " + poId + (receipt && receipt.reused ? "（幂等复用）" : "")) : (state === "EXECUTED" ? "6. 模拟回执（缺失待核实）" : "6. 模拟回执（暂无）"),
+      cls: isExecuted ? "done" : (state === "EXECUTED" ? "bad" : "") },
     { label:"7. 到货跟踪（待接入）", cls:"" }
   ];
-  return { order, poId, receipt, state, nodes, isExecuted, isRejected, isPending, isApproved, runId: (order && order.run_id) || runId };
+  return { viewMode:"current", order, poId, receipt, state, nodes, isExecuted, isRejected, isPending, isApproved, isStopped:false, stopReason:null, staleSelection, runId, skuKey };
+}
+function buildHistoricalOrderE2EModel(order){
+  if (!order) return null;
+  const receipt = order.erp_receipt || null;
+  const poId = (receipt && receipt.po_id) || (order.approval && order.approval.executed_po_id) || null;
+  const state = String(order.state || "");
+  const isRejected = state === "REJECTED";
+  const isApproved = state === "APPROVED";
+  const isExecuted = state === "EXECUTED" && !!poId;
+  const isPending = state === "PENDING";
+  const nextRole = (order.approval && order.approval.next_required_role_label) || "";
+  const rejRole = (order.approval && order.approval.rejected_by_role) ? roleLabel(order.approval.rejected_by_role) : "";
+  const nodes = [
+    { label:"1. 补货试算（" + (order.qty != null ? order.qty + " 件" : "—") + "）", cls:"done" },
+    { label:"2. 选商（" + (order.supplier_id || "—") + "）", cls:"done" },
+    { label:"3. 建单送审（" + (order.approval_id || "—") + "）", cls:"done" },
+    { label: isPending ? ("4. 待审批" + (nextRole ? " · " + nextRole : "")) : (isRejected ? ("4. 已驳回" + (rejRole ? " · " + rejRole : "")) : ((isApproved || isExecuted) ? "4. 审批已通过" : "4. 人工审批")),
+      cls: isPending ? "cur" : (isRejected ? "bad" : ((isApproved || isExecuted) ? "done" : "")) },
+    { label: isExecuted ? "5. 已模拟执行" : (isApproved ? "5. 待执行模拟写入" : (isRejected ? "5. 已终止（禁止执行）" : "5. 执行模拟写入")),
+      cls: isExecuted ? "done" : (isApproved ? "cur" : (isRejected ? "bad" : "")) },
+    { label: isExecuted ? ("6. 模拟回执 " + poId + (receipt && receipt.reused ? "（幂等复用）" : "")) : (state === "EXECUTED" ? "6. 模拟回执（缺失待核实）" : "6. 模拟回执（暂无）"),
+      cls: isExecuted ? "done" : (state === "EXECUTED" ? "bad" : "") },
+    { label:"7. 到货跟踪（待接入）", cls:"" }
+  ];
+  return { viewMode:"history", order, poId, receipt, state, nodes, isExecuted, isRejected, isPending, isApproved, isStopped:false, stopReason:null, staleSelection:false, runId:order.run_id || null, skuKey:order.sku_key || null };
 }
 function renderSupplyE2ETab(){
-  const orders = LIVE.on ? ((LIVE.scState && LIVE.scState.orders) || []) : [];
-  const m = buildSupplyE2EModel(LIVE.on ? LIVE.supply : null, orders, S.scE2eId);
+  const supplyData = LIVE.on ? LIVE.supply : null;
+  const stateFailed = !!(LIVE.on && LIVE.scStateErr);
+  const rawOrders = (LIVE.on && !stateFailed) ? ((LIVE.scState && LIVE.scState.orders) || []) : [];
+  const curRunId = (supplyData && supplyData.run_id) || null;
+  const curSku = (supplyData && ((supplyData.snapshot && supplyData.snapshot.sku_key) || supplyData.sku)) || "—";
+  const selectedHist = (!stateFailed && S.scE2eId) ? (rawOrders.find(x => x && x.approval_id === S.scE2eId) || null) : null;
+  const viewingHistory = !!(selectedHist && (!curRunId || selectedHist.run_id !== curRunId));
+  const staleSelectedId = !!(!stateFailed && S.scE2eId && !selectedHist);
+  const m = viewingHistory ? buildHistoricalOrderE2EModel(selectedHist) : buildSupplyE2EModel(supplyData, rawOrders, null);
   const o = m.order;
-  return '<section class="card"><div class="card-h"><h2>端到端采购进度</h2>' +
-    (o ? aprStateTag({ state: o.state === "EXECUTED" ? "APPROVED" : o.state, rawState: o.state, chain:[], done:[] }) : '<span class="tag neutral">尚未建单</span>') +
-    '</div><div class="card-b">' +
-    (orders.length > 1 ? '<div class="toolbar mb" style="padding:0;border:none"><label class="ctl">查看单据<select id="scE2eOrderSel">' + orders.map(x => '<option value="' + esc(x.approval_id) + '"' + (o && o.approval_id === x.approval_id ? " selected" : "") + '>' + esc(x.approval_id) + ' · ' + esc(x.run_id) + ' · ' + esc(x.supplier_id) + ' (' + esc(x.state) + ')</option>').join("") + '</select></label></div>' : "") +
+  const showSelector = !stateFailed && rawOrders.length > 0 && (rawOrders.length > 1 || rawOrders[0].run_id !== curRunId);
+  const headBadge = viewingHistory
+    ? '<span class="tag example">历史单据（只读）</span>'
+    : (m.isStopped
+      ? stag("stop", m.state === "ERROR" ? "读取异常" : "已停止")
+      : (o ? aprStateTag({ state: o.state === "EXECUTED" ? "APPROVED" : o.state, rawState: o.state, chain:[], done:[] }) : (m.state === "NO_RUN" ? '<span class="tag neutral">无当前结果</span>' : '<span class="tag neutral">尚未建单</span>')));
+  return '<section class="card"><div class="card-h"><h2>' + (viewingHistory ? "端到端进度 · 历史单据（只读）" : "端到端采购进度 · 当前试算") + '</h2>' + headBadge + '</div><div class="card-b">' +
+    (stateFailed ? '<div class="callout err mb"><b>审批单据状态读取失败：</b>' + esc(LIVE.scStateErr) + '（已禁止用历史单据替代当前批次结果，请刷新或重算）。</div>' : "") +
+    (staleSelectedId ? '<div class="callout pv mb">所选历史单已失效，已回到当前试算视图。</div>' : "") +
+    (viewingHistory ? '<div class="callout pv mb"><span>正在查看 <b>历史单 ' + esc(o.approval_id) + '</b>（批次 <span class="mono">' + esc(o.run_id || "—") + '</span> · SKU <span class="mono">' + esc(o.sku_key || "—") + '</span>），非当前试算（批次 <span class="mono">' + esc(curRunId || "无") + '</span> · SKU <span class="mono">' + esc(curSku) + '</span>）。</span></div>' : "") +
+    (showSelector ? '<div class="toolbar mb" style="padding:0;border:none"><label class="ctl">切换视图<select id="scE2eOrderSel">' +
+      '<option value=""' + (!viewingHistory ? " selected" : "") + '>当前试算' + (curRunId ? "（" + esc(curRunId) + " · " + esc(curSku) + "）" : "（暂无）") + '</option>' +
+      rawOrders.map(x => '<option value="' + esc(x.approval_id) + '"' + (viewingHistory && o && o.approval_id === x.approval_id ? " selected" : "") + '>' + (x.run_id === curRunId ? "当前单 · " : "历史单 · ") + esc(x.approval_id) + ' · ' + esc(x.run_id) + ' · ' + esc(x.sku_key || "—") + ' (' + esc(x.state) + ')</option>').join("") +
+      '</select></label>' + (viewingHistory ? '<button class="btn sm" type="button" data-e2e-back="1">返回当前试算</button>' : "") + '</div>' : "") +
     '<div class="flow mb">' + m.nodes.map((n, idx) => (idx ? '<span class="arr">→</span>' : "") + '<span class="node ' + n.cls + '">' + esc(n.label) + '</span>').join("") + '</div>' +
-    (o ? '<dl class="kv mb">' +
-      '<dt>关联试算批次</dt><dd class="mono">' + esc(o.run_id || "—") + '</dd>' +
-      '<dt>审批单号</dt><dd class="mono">' + esc(o.approval_id) + '</dd>' +
-      '<dt>供应商 / 金额</dt><dd>' + esc(o.supplier_id) + ' · ' + esc(thousands(o.total_amount_cny)) + ' CNY（预算 ' + esc(thousands(o.budget_cny)) + ' CNY' + (o.over_budget ? "，超 " + esc(thousands(o.over_budget_amount_cny)) + " CNY" : "") + '）</dd>' +
-      '<dt>模拟 PO 回执</dt><dd>' + (m.isExecuted ? ('<span class="mono">' + esc(m.poId) + '</span> · ' + esc(fmtTime(m.receipt && m.receipt.occurred_at)) + (m.receipt && m.receipt.reused ? "（幂等复用）" : "")) : (m.isRejected ? '<span class="unk">已驳回，禁止生成回执</span>' : '<span class="unk">尚未执行</span>')) + '</dd>' +
-      '<dt>到货跟踪</dt><dd><span class="unk">待接入（暂无模拟或真实到货数据）</span></dd>' +
-    '</dl>' : '<div class="callout info mb">当前尚无采购单记录。请先完成「试算补货」并在「供应商与计划」选择合规供应商后送审。</div>') +
+    (m.isStopped
+      ? '<div class="callout stop mb"><b>当前批次已停止（' + esc(m.runId || "—") + ' · ' + esc(m.skuKey || "—") + '）：</b>' + esc(m.stopReason) + '（禁止推进选商、建单或执行）。</div>'
+      : (o ? '<dl class="kv mb">' +
+        '<dt>视图类型</dt><dd>' + (viewingHistory ? '<span class="tag example">历史单据只读</span>' : '<span class="tag ok">当前试算对应单据</span>') + '</dd>' +
+        '<dt>关联试算批次</dt><dd class="mono">' + esc(o.run_id || "—") + '</dd>' +
+        '<dt>SKU</dt><dd class="mono">' + esc(o.sku_key || "—") + '</dd>' +
+        '<dt>审批单号</dt><dd class="mono">' + esc(o.approval_id) + '</dd>' +
+        '<dt>供应商 / 金额</dt><dd>' + esc(o.supplier_id) + ' · ' + esc(thousands(o.total_amount_cny)) + ' CNY（预算 ' + esc(thousands(o.budget_cny)) + ' CNY' + (o.over_budget ? "，超 " + esc(thousands(o.over_budget_amount_cny)) + " CNY" : "") + '）</dd>' +
+        '<dt>模拟 PO 回执</dt><dd>' + (m.isExecuted ? ('<span class="mono">' + esc(m.poId) + '</span> · ' + esc(fmtTime(m.receipt && m.receipt.occurred_at)) + (m.receipt && m.receipt.reused ? "（幂等复用）" : "")) : (m.isRejected ? '<span class="unk">已驳回，禁止生成回执</span>' : '<span class="unk">尚未执行</span>')) + '</dd>' +
+        '<dt>到货跟踪</dt><dd><span class="unk">待接入（暂无模拟或真实到货数据）</span></dd>' +
+      '</dl>' : '<div class="callout info mb">' + (m.state === "NO_RUN" ? "暂无当前试算结果，请先在「试算补货」执行试算；不会自动展示历史单据。" : ('当前批次 <span class="mono">' + esc(m.runId || "—") + '</span>（SKU <span class="mono">' + esc(m.skuKey || "—") + '</span>）尚未建单，无旧供应商、审批单或模拟回执。')) + '</div>')) +
     (m.isRejected ? '<div class="callout stop mb">该审批单已被驳回，流程已终止，禁止执行模拟写入，也不会显示为已完成。</div>' : "") +
     '<div class="btn-row">' +
-      (o ? '<button class="btn primary sm" type="button" data-open-apr="' + esc(o.approval_id) + '">打开当前单据详情</button>' : '<button class="btn primary sm" type="button" data-subtab="supply" data-val="suppliers">去选供应商建单</button>') +
+      (viewingHistory ? '<button class="btn primary sm" type="button" data-e2e-back="1">返回当前试算</button>' : '') +
+      (o ? '<button class="btn' + (viewingHistory ? "" : " primary") + ' sm" type="button" data-open-apr="' + esc(o.approval_id) + '">打开' + (viewingHistory ? "历史单" : "当前单") + '详情</button>' : (!m.isStopped && m.state !== "NO_RUN" ? '<button class="btn primary sm" type="button" data-subtab="supply" data-val="suppliers">去选供应商建单</button>' : '')) +
       '<button class="btn sm" type="button" data-page="approvals">打开审批中心</button>' +
       '<button class="btn sm" type="button" data-open-unimpl="supply-arrival">到货跟踪缺口说明</button>' +
     '</div></div></section>';
@@ -2628,14 +2712,14 @@ async function downloadFrom(url, fallbackName, headers){
 async function switchMode(nextMode){
   Object.keys(REQ_SEQ).forEach(k => { REQ_SEQ[k] += 1; });
   S.dataMode = nextMode;
-  S.scSkuKey = ""; S.scWarehouse = ""; S.scSafetyDays = "";
+  S.scSkuKey = ""; S.scWarehouse = ""; S.scSafetyDays = ""; S.scSupplier = null; S.scSupplierRunId = null; S.scE2eId = "";
   S.store = nextMode === "mock" ? "store-A" : "";
   if (nextMode === "mock"){
     S.pfStart = "2026-12-01"; S.pfEnd = "2026-12-15";
     S.adStart = "2026-12-01"; S.adEnd = "2026-12-15";
   }
   LIVE.research = { normal:null, missing:null };
-  LIVE.supply = null; LIVE.supplyCatalog = null; LIVE.supplyInv = null; LIVE.supplyInvErr = null;
+  LIVE.supply = null; LIVE.supplyCatalog = null; LIVE.supplyInv = null; LIVE.supplyInvErr = null; LIVE.scStateErr = null;
   LIVE.profit = { key:null, data:null }; LIVE.ads = null; LIVE.cs = null;
   LIVE.researchErr = null; LIVE.supplyErr = null; LIVE.profitErr = null; LIVE.adsErr = null; LIVE.csErr = null;
   S.errMsg = { profit:null, ads:null };
@@ -2670,8 +2754,9 @@ function applyRouteTarget(raw){
     S.highlightSku = null;
   }
   if (S.page === "supply"){
-    if (params.get("sku") === "white" || params.get("sku") === "red") S.scSku = params.get("sku");
-    if (params.get("budget")) S.scBudget = params.get("budget");
+    if (params.get("sku") === "white" || params.get("sku") === "red"){ S.scSku = params.get("sku"); S.scE2eId = ""; S.scSupplier = null; S.scSupplierRunId = null; }
+    if (params.get("budget")){ S.scBudget = params.get("budget"); S.scE2eId = ""; S.scSupplier = null; S.scSupplierRunId = null; }
+    if (params.get("ds") || params.get("data_mode")){ S.scE2eId = ""; S.scSupplier = null; S.scSupplierRunId = null; }
   }
   if (S.page === "ads"){
     if (params.get("cur") === "USD" || params.get("cur") === "CNY") S.adCur = params.get("cur");
@@ -2761,7 +2846,7 @@ document.addEventListener("click", async (e) => {
       S.staleFlag.research = true;
       toast("已填入示例参数（确认来源后点击「开始调研」/「发起在线采集」运行）");
     } else if (pid === "supply"){
-      S.scSku = "white"; S.scBudget = "4000.00"; S.scTab = "replenish";
+      S.scSku = "white"; S.scBudget = "4000.00"; S.scTab = "replenish"; S.scE2eId = ""; S.scSupplier = null; S.scSupplierRunId = null;
       S.staleFlag.supply = true;
       toast("已填入示例参数（点击「试算补货」运行）");
     } else if (pid === "profit"){
@@ -2790,6 +2875,7 @@ document.addEventListener("click", async (e) => {
   if (t.dataset.ds){
     S.ds = t.dataset.ds;
     S.pfSel = null;
+    S.scE2eId = ""; S.scSupplier = null; S.scSupplierRunId = null;
     if (S.ds === "missing"){ S.rFees = ""; } else if (S.rFees === ""){ S.rFees = "15.00"; }
     if (LIVE.on) await loadPage();
     render();
@@ -2870,11 +2956,12 @@ document.addEventListener("click", async (e) => {
   }
 
   /* 供应链 */
-  if (t.dataset.sku){ S.scSku = t.dataset.sku; S.scSupplier = null; if (LIVE.on) await loadSupply(); S.staleFlag.supply = false; render(); return; }
-  if (t.id === "scApplyBudget"){ const el = $("#scBudget"); if (el) S.scBudget = el.value; if (LIVE.on) await loadSupply(); S.staleFlag.supply = false; render(); toast("已按预算上限 " + S.scBudget + " CNY 重算"); return; }
-  if (t.id === "scOverDemo"){ S.scBudget = "4000.00"; S.scSku = "white"; if (LIVE.on) await loadSupply(); S.staleFlag.supply = false; render(); toast("已将预算改为 4000.00 CNY：超预算转人工审批"); return; }
-  if (t.id === "scResetDemo"){ if (LIVE.on){ try { await apiPost("/api/supply-chain/reset", {}); } catch(err){} } S.scSupplier=null; S.scE2eId=""; S.aprSel=null; S.aprNotice=null; if (LIVE.on) await loadSupply(); render(); toast("已重置演示状态"); return; }
-  if (t.dataset.sup){ S.scSupplier = S.scSupplier === t.dataset.sup ? null : t.dataset.sup; render(); return; }
+  if (t.dataset.e2eBack){ S.scE2eId = ""; render(); return; }
+  if (t.dataset.sku){ S.scSku = t.dataset.sku; S.scSupplier = null; S.scSupplierRunId = null; S.scE2eId = ""; if (LIVE.on) await loadSupply(); S.staleFlag.supply = false; render(); return; }
+  if (t.id === "scApplyBudget"){ const el = $("#scBudget"); if (el) S.scBudget = el.value; S.scSupplier = null; S.scSupplierRunId = null; S.scE2eId = ""; if (LIVE.on) await loadSupply(); S.staleFlag.supply = false; render(); toast("已按预算上限 " + S.scBudget + " CNY 重算"); return; }
+  if (t.id === "scOverDemo"){ S.scBudget = "4000.00"; S.scSku = "white"; S.scSupplier = null; S.scSupplierRunId = null; S.scE2eId = ""; if (LIVE.on) await loadSupply(); S.staleFlag.supply = false; render(); toast("已将预算改为 4000.00 CNY：超预算转人工审批"); return; }
+  if (t.id === "scResetDemo"){ if (LIVE.on){ try { await apiPost("/api/supply-chain/reset", {}); } catch(err){} } S.scSupplier=null; S.scSupplierRunId=null; S.scE2eId=""; S.aprSel=null; S.aprNotice=null; LIVE.scStateErr=null; if (LIVE.on) await loadSupply(); render(); toast("已重置演示状态"); return; }
+  if (t.dataset.sup){ const next = S.scSupplier === t.dataset.sup ? null : t.dataset.sup; S.scSupplier = next; S.scSupplierRunId = next && LIVE.supply ? (LIVE.supply.run_id || null) : null; render(); return; }
   if (t.parentElement && t.parentElement.id === "scFilter"){ S.scFilter = t.dataset.f; render(); return; }
   if (t.id === "scBuildPo"){
     if (!S.scSupplier){ toast("请先在「供应商与计划」中选择一个合规供应商"); S.scTab = "suppliers"; render(); return; }
@@ -2882,7 +2969,7 @@ document.addEventListener("click", async (e) => {
       try {
         const r = await apiPost("/api/supply-chain/purchase-orders", { run_id:LIVE.supply.run_id, supplier_id:S.scSupplier });
         await loadScState();
-        if (r.order){ S.scE2eId = r.order.approval_id; render(); openDrawer(r.order.approval_id); toast("已生成模拟采购单并送审：" + r.order.approval_id); }
+        if (r.order){ S.scE2eId = ""; render(); openDrawer(r.order.approval_id); toast("已生成模拟采购单并送审：" + r.order.approval_id); }
         else { render(); toast(r.message); }
       } catch (err){ toast(err.message); }
     } else toast("离线静态回退，仅在后端连接后生成采购单");
@@ -3050,9 +3137,9 @@ document.addEventListener("change", async (e) => {
   if (el.id === "wkStatusSel"){ S.wkStatus = el.value; render(); return; }
   if (el.id === "aprRole"){ S.aprRole = el.value; return; }
   if (el.id === "aprUnauth"){ S.aprUnauth = el.checked; return; }
-  if (el.id === "scStoreSel"){ S.store = el.value; S.scWarehouse = ""; S.scSkuKey = ""; if (LIVE.on) await loadSupply(); render(); return; }
-  if (el.id === "scWarehouseSel"){ S.scWarehouse = el.value; S.scSkuKey = ""; if (LIVE.on) await loadSupply(); render(); return; }
-  if (el.id === "scSkuKeySel"){ S.scSkuKey = el.value; if (LIVE.on) await loadSupply(); render(); return; }
+  if (el.id === "scStoreSel"){ S.store = el.value; S.scWarehouse = ""; S.scSkuKey = ""; S.scSupplier = null; S.scSupplierRunId = null; S.scE2eId = ""; if (LIVE.on) await loadSupply(); render(); return; }
+  if (el.id === "scWarehouseSel"){ S.scWarehouse = el.value; S.scSkuKey = ""; S.scSupplier = null; S.scSupplierRunId = null; S.scE2eId = ""; if (LIVE.on) await loadSupply(); render(); return; }
+  if (el.id === "scSkuKeySel"){ S.scSkuKey = el.value; S.scSupplier = null; S.scSupplierRunId = null; S.scE2eId = ""; if (LIVE.on) await loadSupply(); render(); return; }
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape"){

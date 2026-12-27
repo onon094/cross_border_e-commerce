@@ -22,13 +22,16 @@ def _extract_js() -> str:
 
 
 def _extract_fn(js: str, name: str) -> str:
-    m = re.search(rf"function {re.escape(name)}\([^)]*\)\{{.*?\n\}}", js, re.S)
+    m_single = re.search(rf"^function {re.escape(name)}\([^)]*\)\{{[^\n]*\}}$", js, re.M)
+    if m_single:
+        return m_single.group(0)
+    m = re.search(rf"^function {re.escape(name)}\([^)]*\)\{{.*?\n\}}", js, re.S | re.M)
     assert m, f"function {name} not found"
     return m.group(0)
 
 
 def _run_node(code: str) -> dict:
-    proc = subprocess.run(["node", "-e", code], capture_output=True, text=True, encoding="utf-8", timeout=20)
+    proc = subprocess.run(["node", "-"], input=code, capture_output=True, text=True, encoding="utf-8", timeout=20)
     assert proc.returncode == 0, proc.stderr or proc.stdout
     return json.loads(proc.stdout)
 
@@ -132,6 +135,9 @@ def test_supply_chain_4900_swap_6000_route_replay_reject_e2e_and_audit():
         "supplyRaw": {
             "status": "ok", "run_id": r_4900["run_id"], "calculation": r_4900["calculation"],
         },
+        "supplyRaw6000": {
+            "status": "ok", "run_id": r_6000["run_id"], "calculation": r_6000["calculation"],
+        },
         "fastSup": fast_sup,
         "orders": [ex2["order"], rejected_order],
         "auditAll": audit_all,
@@ -151,7 +157,7 @@ const LIVE = {{ scState: {{ role_labels: {{ purchase_manager: "采购经理", fi
 const p = {payload};
 const prev = computeSupplierBudgetPreview(p.scData, p.fastSup);
 const e2eExec = buildSupplyE2EModel(p.supplyRaw, p.orders, p.orders[0].approval_id);
-const e2eRej = buildSupplyE2EModel(p.supplyRaw, p.orders, p.orders[1].approval_id);
+const e2eRej = buildSupplyE2EModel(p.supplyRaw6000, p.orders, p.orders[1].approval_id);
 const audHigh = filterAndAggregateAudit(p.auditAll, {{ role:"all", result:"all", level:"high", start:"", end:"" }});
 const audDate = filterAndAggregateAudit(p.auditAll, {{ role:"all", result:"all", level:"all", start:"2025-01-01", end:"2025-12-31" }});
 const audMed = filterAndAggregateAudit(p.auditAll, {{ role:"all", result:"ok", level:"medium", start:"", end:"" }});
@@ -325,3 +331,149 @@ console.log(JSON.stringify({{ emptyHtml, errHtml }}));
     assert "读取失败" in out["errHtml"]
     assert "模拟接口超时" in out["errHtml"]
     assert "TK-1001" not in out["errHtml"]
+
+
+def test_supply_e2e_no_cross_order_leak_and_history_isolation():
+    js = _extract_js()
+    # 核对切换批次/SKU/来源/样例/预算/重置均清空旧单据与选商绑定
+    for anchor in (
+        'S.scSkuKey = ""; S.scWarehouse = ""; S.scSafetyDays = ""; S.scSupplier = null; S.scSupplierRunId = null; S.scE2eId = "";',
+        'if (t.dataset.sku){ S.scSku = t.dataset.sku; S.scSupplier = null; S.scSupplierRunId = null; S.scE2eId = "";',
+        'if (t.id === "scApplyBudget"){ const el = $("#scBudget"); if (el) S.scBudget = el.value; S.scSupplier = null; S.scSupplierRunId = null; S.scE2eId = "";',
+        'if (t.id === "scOverDemo"){ S.scBudget = "4000.00"; S.scSku = "white"; S.scSupplier = null; S.scSupplierRunId = null; S.scE2eId = "";',
+        'if (t.id === "scResetDemo"){ if (LIVE.on){ try { await apiPost("/api/supply-chain/reset", {}); } catch(err){} } S.scSupplier=null; S.scSupplierRunId=null; S.scE2eId="";',
+        'catch (e){ LIVE.supply = null; LIVE.supplyErr = e.message; }',
+        'if (t.dataset.e2eBack){ S.scE2eId = ""; render(); return; }',
+        'if (el.id === "scStoreSel"){ S.store = el.value; S.scWarehouse = ""; S.scSkuKey = ""; S.scSupplier = null; S.scSupplierRunId = null; S.scE2eId = "";',
+        'if (el.id === "scWarehouseSel"){ S.scWarehouse = el.value; S.scSkuKey = ""; S.scSupplier = null; S.scSupplierRunId = null; S.scE2eId = "";',
+        'if (el.id === "scSkuKeySel"){ S.scSkuKey = el.value; S.scSupplier = null; S.scSupplierRunId = null; S.scE2eId = "";',
+    ):
+        assert anchor in js, f"Missing reset/guard: {anchor}"
+    assert 'S.ds = t.dataset.ds;\n    S.pfSel = null;\n    S.scE2eId = ""; S.scSupplier = null; S.scSupplierRunId = null;' in js
+    assert 'S.scTab = "replenish"; S.scE2eId = ""; S.scSupplier = null; S.scSupplierRunId = null;' in js
+
+    # 真实内存运行时构造 REQ-0001(已执行 SIM-PO-0001 + 重放)、REQ-0002(红S 72 未建单)、REQ-0003(缺销量 stop)、REQ-0004(驳回)、REQ-0005(error)
+    rt = services.SupplyChainRuntime()
+    r1 = rt.replenishment({"dataset": "normal", "sku": "white", "budget_cny": "4900.00", "mode": "mock"})
+    o1 = rt.build_and_submit({"run_id": r1["run_id"], "supplier_id": "SUP-FAST-02"})["order"]
+    rt.decide({"approval_id": o1["approval_id"], "action": "approve", "actor_role": "purchase_manager", "authorized": True, "note": "ok"})
+    rt.execute_erp({"approval_id": o1["approval_id"]})
+    replayed = rt.execute_erp({"approval_id": o1["approval_id"]})["order"]
+    orders_single = [replayed]
+
+    r2 = rt.replenishment({"dataset": "normal", "sku": "red", "budget_cny": "4000.00", "mode": "mock"})
+    r3 = rt.replenishment({"dataset": "missing", "sku": "white", "budget_cny": "4000.00", "mode": "mock"})
+    r4 = rt.replenishment({"dataset": "normal", "sku": "red", "budget_cny": "4000.00", "mode": "mock"})
+    o4 = rt.build_and_submit({"run_id": r4["run_id"], "supplier_id": "SUP-RD-01"})["order"]
+    rt.decide({"approval_id": o4["approval_id"], "action": "reject", "actor_role": "purchase_manager", "authorized": True, "note": "no"})
+    o4_rej = next(o for o in rt.state()["orders"] if o["approval_id"] == o4["approval_id"])
+    r5_err = {"status": "error", "run_id": "REQ-0005", "sku": "white", "message": "接口超时", "calculation": None}
+    o_exec_no_receipt = dict(replayed, run_id="REQ-0006", approval_id="SIM-APR-0006", erp_receipt=None, approval=dict(replayed["approval"], executed_po_id=None))
+    r6 = {"status": "ok", "run_id": "REQ-0006", "snapshot": {"sku_key": "store-A_T恤_白_M"}, "calculation": {"suggested_qty": 240}}
+
+    orders_shuffled = [o4_rej, o_exec_no_receipt, replayed]
+    payload = json.dumps({
+        "r1": r1, "r2": r2, "r3": r3, "r4": r4, "r5_err": r5_err, "r6": r6,
+        "ordersSingle": orders_single, "ordersShuffled": orders_shuffled,
+        "replayed": replayed, "o4Rej": o4_rej,
+    }, default=str, ensure_ascii=False)
+
+    code = f"""
+const S = {{ scSupplier: "SUP-FAST-02", scSupplierRunId: "REQ-0001", scE2eId: "" }};
+const LIVE = {{ on: true, supply: null, scState: {{ orders: [], role_labels: {{ purchase_manager: "采购经理" }} }}, scStateErr: null }};
+const STATUS = {{ ok:{{cls:"ok",ico:"✓",label:"可用"}}, pv:{{cls:"pv",ico:"!",label:"待核实"}}, stop:{{cls:"stop",ico:"⊘",label:"业务阻断"}}, err:{{cls:"err",ico:"✕",label:"运行异常"}}, unexec:{{cls:"neutral",ico:"—",label:"未执行"}} }};
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[c]));
+{_extract_fn(js, "roleLabel")}
+{_extract_fn(js, "thousands")}
+{_extract_fn(js, "fmtTime")}
+{_extract_fn(js, "stag")}
+{_extract_fn(js, "aprStateTag")}
+{_extract_fn(js, "buildSupplyE2EModel")}
+{_extract_fn(js, "buildHistoricalOrderE2EModel")}
+{_extract_fn(js, "renderSupplyE2ETab")}
+
+const p = {payload};
+const m_r1_null = buildSupplyE2EModel(p.r1, p.ordersSingle, null);
+const m_r1_id = buildSupplyE2EModel(p.r1, p.ordersSingle, p.replayed.approval_id);
+const m_r2_null = buildSupplyE2EModel(p.r2, p.ordersSingle, null);
+const m_r2_stale = buildSupplyE2EModel(p.r2, p.ordersSingle, p.replayed.approval_id);
+const m_r2_empty = buildSupplyE2EModel(p.r2, [], null);
+const m_r2_unknown = buildSupplyE2EModel(p.r2, p.ordersSingle, "SIM-APR-9999");
+const m_r3_null = buildSupplyE2EModel(p.r3, p.ordersSingle, null);
+const m_r3_stale = buildSupplyE2EModel(p.r3, p.ordersSingle, p.replayed.approval_id);
+const m_r5_err = buildSupplyE2EModel(p.r5_err, p.ordersShuffled, p.replayed.approval_id);
+const m_no_run = buildSupplyE2EModel(null, p.ordersShuffled, p.replayed.approval_id);
+const m_shuffled_r1 = buildSupplyE2EModel(p.r1, p.ordersShuffled, null);
+const m_shuffled_r4 = buildSupplyE2EModel(p.r4, p.ordersShuffled, null);
+const m_exec_no_po = buildSupplyE2EModel(p.r6, p.ordersShuffled, null);
+
+// renderSupplyE2ETab: 历史单只读视图 + 返回当前 + 状态加载失败 + 过期 ID
+LIVE.supply = p.r2;
+LIVE.scState.orders = p.ordersShuffled;
+S.scE2eId = p.replayed.approval_id;
+const htmlHistory = renderSupplyE2ETab();
+
+S.scE2eId = "";
+const htmlCurrent = renderSupplyE2ETab();
+
+S.scE2eId = "SIM-APR-9999";
+const htmlStaleId = renderSupplyE2ETab();
+
+S.scE2eId = p.replayed.approval_id;
+LIVE.scStateErr = "状态接口 503";
+const htmlStateFail = renderSupplyE2ETab();
+
+// 无 scSupplierRunId 的残留供应商也不得串入 REQ-0002
+S.scSupplier = "SUP-FAST-02";
+S.scSupplierRunId = null;
+const m_r2_stale_sup = buildSupplyE2EModel(p.r2, [], null);
+
+console.log(JSON.stringify({{
+  m_r1_null, m_r1_id, m_r2_null, m_r2_stale, m_r2_empty, m_r2_unknown,
+  m_r3_null, m_r3_stale, m_r5_err, m_no_run,
+  m_shuffled_r1, m_shuffled_r4, m_exec_no_po, m_r2_stale_sup,
+  htmlHistory, htmlCurrent, htmlStaleId, htmlStateFail
+}}));
+"""
+    out = _run_node(code)
+    # 1. REQ-0001 对照保持 SIM-PO-0001 与重放标识
+    assert out["m_r1_null"]["runId"] == "REQ-0001" and out["m_r1_null"]["state"] == "EXECUTED" and out["m_r1_null"]["poId"] == "SIM-PO-0001"
+    assert out["m_r1_id"]["runId"] == "REQ-0001" and out["m_r1_id"]["isExecuted"] is True and out["m_r1_id"]["staleSelection"] is False
+    assert any("幂等复用" in n["label"] for n in out["m_r1_id"]["nodes"])
+
+    # 2. REQ-0002 切红 S（72 件）在空列表、单历史单、旧 ID、未知 ID 下均不串单、无旧供应商/回执
+    for key in ("m_r2_null", "m_r2_stale", "m_r2_empty", "m_r2_unknown", "m_r2_stale_sup"):
+        m = out[key]
+        assert m["runId"] == "REQ-0002", key
+        assert m["state"] == "NOT_SUBMITTED", key
+        assert m["order"] is None and m["poId"] is None and m["isExecuted"] is False, key
+        assert m["nodes"][0]["label"] == "1. 补货试算（72 件）", key
+        assert "未选" in m["nodes"][1]["label"], key
+        assert "SIM-PO-0001" not in json.dumps(m["nodes"], ensure_ascii=False), key
+    assert out["m_r2_stale"]["staleSelection"] is True
+
+    # 3. REQ-0003 stop / REQ-0005 error / null 均不串历史单且禁止推进
+    for key, exp_state in (("m_r3_null", "STOPPED"), ("m_r3_stale", "STOPPED"), ("m_r5_err", "ERROR")):
+        m = out[key]
+        assert m["state"] == exp_state and m["isStopped"] is True, key
+        assert m["order"] is None and m["poId"] is None, key
+        assert m["nodes"][0]["cls"] == "bad" and "已停止" in m["nodes"][0]["label"], key
+        assert "禁止推进" in m["nodes"][2]["label"], key
+    assert out["m_no_run"]["state"] == "NO_RUN" and out["m_no_run"]["order"] is None and out["m_no_run"]["runId"] is None
+
+    # 4. 乱序多单精确按 run_id 匹配，驳回态终止，EXECUTED 缺回执标 bad
+    assert out["m_shuffled_r1"]["order"]["approval_id"] == replayed["approval_id"] and out["m_shuffled_r1"]["isExecuted"] is True
+    assert out["m_shuffled_r4"]["order"]["approval_id"] == o4_rej["approval_id"] and out["m_shuffled_r4"]["isRejected"] is True and out["m_shuffled_r4"]["isExecuted"] is False
+    assert out["m_exec_no_po"]["isExecuted"] is False and out["m_exec_no_po"]["nodes"][5]["cls"] == "bad"
+
+    # 5. 页面 HTML：历史单明确标识且有返回当前按钮；当前视图无旧单；状态失败不把历史标成当前；无重复 id
+    assert "历史单据（只读）" in out["htmlHistory"]
+    assert "返回当前试算" in out["htmlHistory"]
+    assert "REQ-0001" in out["htmlHistory"] and "REQ-0002" in out["htmlHistory"]
+    assert out["htmlHistory"].count('id="scE2eBackCurrent"') == 0
+    assert "当前批次" in out["htmlCurrent"] and "REQ-0002" in out["htmlCurrent"]
+    assert "尚未建单，无旧供应商、审批单或模拟回执" in out["htmlCurrent"]
+    assert "所选历史单已失效" in out["htmlStaleId"]
+    assert "审批单据状态读取失败" in out["htmlStateFail"]
+    assert "SIM-PO-0001" not in out["htmlStateFail"]
+
