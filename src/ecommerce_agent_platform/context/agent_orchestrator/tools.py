@@ -145,9 +145,36 @@ _TOOLS: tuple[dict[str, Any], ...] = (
 _TOOL_BY_NAME = {item["function"]["name"]: item for item in _TOOLS}
 
 
-def tool_definitions() -> list[dict[str, Any]]:
-    """Return fresh provider-schema copies for the five fixed allowlisted tools."""
-    return json.loads(json.dumps(_TOOLS))
+def tool_definitions(mode: str | None = None, *, external_modes: bool = False) -> list[dict[str, Any]]:
+    """Return fresh provider-schema copies for the five fixed allowlisted tools, tailored to mode."""
+    defs = json.loads(json.dumps(_TOOLS))
+    for item in defs:
+        fn = item.get("function") or {}
+        if fn.get("name") != "agent_product_research":
+            continue
+        if mode == "online" and external_modes:
+            fn["description"] = (
+                "在线调研指定关键词的 Amazon 搜索结果（US 站）及 Google Trends 相对热度。"
+                "当前为已授权的 online 模式，无需 simulation_selected，可直接调用。"
+                "若部分数据源受限（如趋势 HTTP 429），会保留已采集的 Amazon 商品、价格、来源与采集时间，"
+                "并明确标注趋势缺失、不做综合推荐；绝不要建议改用模拟数据代替真实数据。"
+                "仅只读查询不下单，不推断销量、不编造利润。"
+            )
+        elif mode == "mock":
+            fn["description"] = (
+                "运行指定关键词的离线模拟选品分析。当前为用户主动选择的模拟模式，"
+                "结果必须标明为模拟数据；不联网、不下单，供应商仅为线索。"
+            )
+        elif mode in {"erp", "import"}:
+            fn["description"] = (
+                "选品调研在教学 ERP / 报表导入模式下未接入在线采集或离线演示，不要自动调用或改用模拟数据。"
+            )
+        elif external_modes:
+            fn["description"] = (
+                "运行指定关键词的选品分析。在 mode=online 下可执行在线采集，或在用户显式选择模拟数据时执行离线分析；"
+                "不下单，供应商仅为线索。"
+            )
+    return defs
 
 
 def _now() -> str:
@@ -244,6 +271,49 @@ class AgentToolDispatcher:
 
     def __init__(self) -> None:
         self._online_session_results: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._online_session_latest: dict[str, tuple[str, str, str]] = {}
+
+    def latest_online_research(self, conversation_scope: str | None) -> dict[str, Any] | None:
+        if not conversation_scope:
+            return None
+        key = self._online_session_latest.get(conversation_scope)
+        if key is None or key not in self._online_session_results:
+            return None
+        return json.loads(json.dumps(self._online_session_results[key]))
+
+    def record_online_research_analysis(
+        self,
+        conversation_scope: str | None,
+        question: str,
+        answer: str,
+        *,
+        status: str,
+        model_called: bool,
+        answer_verified: bool,
+        updated_at: str,
+    ) -> None:
+        if not conversation_scope:
+            return
+        key = self._online_session_latest.get(conversation_scope)
+        if key is None or key not in self._online_session_results:
+            return
+        payload = self._online_session_results[key]
+        data = payload.setdefault("data", {})
+        if not isinstance(data, dict):
+            return
+        hist = list(data.get("analysis_history") or [])
+        hist.extend([
+            {"role": "user", "content": question, "updated_at": updated_at},
+            {
+                "role": "assistant",
+                "content": answer,
+                "model_called": bool(model_called),
+                "answer_verified": bool(answer_verified),
+                "status": status,
+                "updated_at": updated_at,
+            },
+        ])
+        data["analysis_history"] = hist[-12:]
 
     def dispatch(
         self,
@@ -340,6 +410,7 @@ class AgentToolDispatcher:
         if session_key is not None and session_key in self._online_session_results:
             payload = json.loads(json.dumps(self._online_session_results[session_key]))
             reused = True
+            self._online_session_latest[conversation_scope] = session_key
         else:
             from ecommerce_agent_platform.interface.web.research_online import handle_online_research
 
@@ -350,31 +421,43 @@ class AgentToolDispatcher:
             })
             if session_key is not None and isinstance(payload, dict) and isinstance(payload.get("data"), dict):
                 self._online_session_results[session_key] = json.loads(json.dumps(payload))
+                self._online_session_latest[conversation_scope] = session_key
         data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
         if isinstance(payload.get("meta"), dict):
             payload["meta"]["reused_session_result"] = reused
+        sources_raw = [item for item in (data.get("sources") or []) if isinstance(item, dict)]
         sources = []
-        for item in data.get("sources") or []:
-            if isinstance(item, dict):
-                src_mode = item.get("mode")
-                sources.append({
-                    "label": item.get("source") or "online",
-                    "source": item.get("source"),
-                    "is_mock": False,
-                    "mode": "online",
-                    "source_mode": src_mode,
-                    "status": item.get("status"),
-                    "error_code": item.get("error_code"),
-                    "http_status": item.get("http_status"),
-                    "retry_after_seconds": item.get("retry_after_seconds"),
-                    "cached": bool(item.get("cached")) or src_mode == "缓存",
-                    "dependency_missing": item.get("dependency_missing"),
-                    "updated_at": item.get("collected_at"),
-                    "reused_session_result": reused,
-                })
+        for item in sources_raw:
+            src_mode = item.get("mode")
+            sources.append({
+                "label": item.get("source") or "online",
+                "source": item.get("source"),
+                "is_mock": False,
+                "mode": "online",
+                "source_mode": src_mode,
+                "status": item.get("status"),
+                "error_code": item.get("error_code"),
+                "http_status": item.get("http_status"),
+                "retry_after_seconds": item.get("retry_after_seconds"),
+                "cached": bool(item.get("cached")) or src_mode == "缓存",
+                "dependency_missing": item.get("dependency_missing"),
+                "updated_at": item.get("collected_at"),
+                "reused_session_result": reused,
+            })
         if not sources:
             sources = [{"label": (payload.get("meta") or {}).get("source") or "online:amazon+google_trends", "is_mock": False, "mode": "online", "reused_session_result": reused}]
-        status = "success" if payload.get("status") in {"ok", "pending_verification"} else "error"
+        has_ok_amazon = (
+            any(item.get("source") == "amazon" and item.get("status") == "ok" for item in sources_raw)
+            and bool(data.get("candidates"))
+        )
+        if payload.get("status") in {"ok", "pending_verification"}:
+            status = "success"
+        elif has_ok_amazon:
+            # Amazon 实时/缓存成功而趋势等源受限时，保留商品卡、采集时间与来源，不做综合推荐
+            data["recommendation"] = "待核实"
+            status = "pending_verification"
+        else:
+            status = "error"
         return ToolOutcome(status, json_safe(payload), tuple(sources), "not_requested")
 
     def _supply_chain_external(self, arguments: Mapping[str, Any], mode: str) -> ToolOutcome:

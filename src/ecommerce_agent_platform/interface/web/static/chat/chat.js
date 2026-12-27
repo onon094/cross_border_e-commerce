@@ -479,6 +479,11 @@
         responseTags.push({ text: `审批状态：${statusLabel(payload.approval_status)}`, variant: pendingApproval ? "is-warn" : "is-ok" });
       }
       if (payload.is_mock === true || responseMode === "mock") responseTags.push({ text: "模拟数据", variant: "is-mock" });
+      if (payload.answer_verified === false) {
+        responseTags.push({ text: "原答案未通过证据校验 · 仅展示程序核实结果", variant: "is-warn" });
+      } else if (payload.answer_verified === true) {
+        responseTags.push({ text: "已通过证据校验", variant: "is-ok" });
+      }
       if (
         payload.real_model_succeeded === true &&
         !payload.error_code &&
@@ -530,7 +535,11 @@
       scrollToLatest();
     }
     function isErrorPayload(payload) {
-      return payload && (payload.status === "error" || payload.error || payload.ok === false);
+      return payload && (
+        payload.status === "error" ||
+        payload.ok === false ||
+        (Boolean(payload.error) && payload.status !== "pending_verification")
+      );
     }
     async function submit(event) {
       event.preventDefault();

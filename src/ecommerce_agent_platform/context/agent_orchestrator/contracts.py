@@ -79,6 +79,8 @@ class AgentResponse:
     error_code: str | None = None
     conversation_id: str | None = None
     real_model_succeeded: bool = False
+    answer_verified: bool | None = None
+    verified_comparison: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         calls = [call.to_dict() for call in self.tool_calls]
@@ -123,4 +125,8 @@ class AgentResponse:
         }
         if self.error_code:
             payload["error"] = self.error_code
+        if self.answer_verified is not None:
+            payload["answer_verified"] = self.answer_verified
+        if self.verified_comparison is not None:
+            payload["verified_comparison"] = json_safe(self.verified_comparison)
         return payload

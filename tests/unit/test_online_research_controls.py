@@ -385,9 +385,13 @@ def test_collect_sources_handler_and_chat_partial_online_metadata(tmp_path: Path
     )
     orch = AgentOrchestrator(client=_FakeLLM(), dispatcher=AgentToolDispatcher(), external_modes=True)
     resp = orch.handle_turn("在线调研 pet water fountain", mode="online")
-    assert resp.status == "error"
-    assert resp.error_code == "data_read_failed"
+    assert resp.status == "pending_verification"
+    assert resp.error_code is None
+    assert resp.answer_verified is False
     assert "大规模备货" not in resp.text
+    assert "趋势" in resp.text
+    assert resp.tool_calls[0].result["data"]["candidates"]
+    assert resp.tool_calls[0].result["data"]["recommendation"] == "待核实"
     tr_sources = {s["source"]: s for s in resp.tool_calls[0].sources}
     assert tr_sources["google_trends"]["error_code"] == ERROR_RATE_LIMITED
     assert tr_sources["google_trends"]["http_status"] == 429
