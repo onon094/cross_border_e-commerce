@@ -91,18 +91,40 @@ class AgentResponse:
         for call in calls:
             call_sources = call["sources"]
             sources.extend(call_sources)
-            result_cards.append({
+            res = call["result"] if isinstance(call["result"], dict) else {}
+            res_meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
+            card_missing: list[str] = []
+            for item in list(res.get("missing_fields") or []) + list(res_meta.get("missing_fields") or []):
+                text = str(item)
+                if text and text not in card_missing:
+                    card_missing.append(text)
+            raw_comp = res_meta.get("completeness")
+            card_completeness = (
+                raw_comp
+                if raw_comp in {"complete", "partial", "missing"}
+                else ("complete" if call["status"] in {"success", "suggestion_only"} else "partial")
+            )
+            card: dict[str, Any] = {
                 "title": call["tool_name"],
                 "status": call["status"],
                 "result": call["result"],
                 "fields": call["result"],
+                "meta": res_meta,
+                "missing_fields": card_missing,
                 "sources": call_sources,
                 "updated_at": call["updated_at"],
-                "completeness": "complete" if call["status"] in {"success", "suggestion_only"} else "partial",
+                "completeness": card_completeness,
                 "approval_status": call["approval_status"],
                 "is_mock": call["mode"] == "mock" or any(item.get("is_mock") is True for item in call_sources),
                 "mode": call["mode"],
-            })
+            }
+            if res.get("reason_code"):
+                card["reason_code"] = res["reason_code"]
+            if isinstance(res.get("fetched_range"), dict):
+                card["fetched_range"] = res["fetched_range"]
+            if "catalog_empty" in res:
+                card["catalog_empty"] = res["catalog_empty"]
+            result_cards.append(card)
         completeness = "partial" if self.missing_fields or self.error_code else "complete"
         payload = {
             "status": self.status,

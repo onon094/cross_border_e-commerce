@@ -128,8 +128,8 @@ def test_chat_entrypoint_is_self_contained_and_uses_local_assets() -> None:
     page = HTML.read_text(encoding="utf-8")
     assert 'id="agent-chat"' in page
     assert 'data-api-url="/api/chat"' in page
-    assert 'href="chat.css"' in page
-    assert 'src="chat.js"' in page
+    assert 'href="/chat/chat.css"' in page
+    assert 'src="/chat/chat.js"' in page
     assert "对话工作台" in page
     source = JS.read_text(encoding="utf-8")
     assert "autoMount" in source

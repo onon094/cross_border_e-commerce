@@ -1049,6 +1049,18 @@ class SupplyChainRuntime:
             return err_payload
         completeness = str((inventory.get("meta") or {}).get("completeness") or "missing")
         if completeness != "complete":
+            inv_meta = dict(inventory.get("meta") or {"mode": mode, "is_mock": False, "completeness": completeness, "missing_fields": [], "source": f"{mode}:inventory", "updated_at": None})
+            returned_count = inv_meta.get("returned_count")
+            if returned_count is None:
+                returned_count = len(inventory.get("data") or [])
+            total_count = inv_meta.get("total")
+            pages_fetched = inv_meta.get("pages_fetched")
+            if total_count is not None and pages_fetched is not None:
+                range_desc = f"已读取 {returned_count}/{total_count} 条（共 {pages_fetched} 页，分页未读完）"
+            elif total_count is not None:
+                range_desc = f"已读取 {returned_count}/{total_count} 条（分页未读完）"
+            else:
+                range_desc = f"已读取 {returned_count} 条（总数未知，分页未读完）"
             return {
                 "status": "error",
                 "mode": mode,
@@ -1056,9 +1068,16 @@ class SupplyChainRuntime:
                 "stores": [],
                 "warehouses": [],
                 "skus": [],
+                "catalog_empty": False,
+                "fetched_range": {
+                    "returned_count": returned_count,
+                    "total": total_count,
+                    "pages_fetched": pages_fetched,
+                    "complete": False,
+                },
                 "reason_code": "catalog_incomplete",
-                "message": "库存目录分页未读完，不能把当前页当作完整可选范围，已停止补货建议。",
-                "meta": inventory.get("meta") or {"mode": mode, "is_mock": False, "completeness": completeness, "missing_fields": [], "source": f"{mode}:inventory", "updated_at": None},
+                "message": f"库存目录分页未读完：{range_desc}，并非没有商品。不能把已读范围当作完整可选目录，已停止补货建议。",
+                "meta": inv_meta,
             }
         rows = []
         pending_match_rows = []

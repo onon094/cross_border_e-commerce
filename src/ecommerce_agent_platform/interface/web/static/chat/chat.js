@@ -46,6 +46,73 @@
     return MODES[mode] || "未知模式";
   }
 
+  function missingFieldLabel(value) {
+    const raw = String(value == null ? "" : value).trim();
+    const map = {
+      store_id: "store_id（店铺缺失/未绑定）",
+      warehouse_id: "warehouse_id（仓库缺失）",
+      sku_key: "sku_key（SKU 缺失）",
+      sales_orders: "sales_orders（销量数据缺失）",
+      shipments: "shipments（在途货件缺失）",
+      supplier_quotes: "supplier_quotes（供应商报价缺失）",
+      budget_cny: "budget_cny（预算缺失）",
+      safety_days: "safety_days（安全天数缺失）",
+      catalog_incomplete: "catalog_incomplete（库存目录分页未读完）",
+    };
+    return map[raw] || formatDisplayValue(raw);
+  }
+
+  function collectMissingFields(obj) {
+    const out = [];
+    const seen = new Set();
+    const push = (item) => {
+      if (item === null || item === undefined || item === "") return;
+      const key = typeof item === "object" ? (item.label || item.name || item.field || JSON.stringify(item)) : String(item);
+      const text = String(key).trim();
+      if (text && !seen.has(text)) {
+        seen.add(text);
+        out.push(text);
+      }
+    };
+    if (obj && typeof obj === "object") {
+      const meta = (obj.meta && typeof obj.meta === "object") ? obj.meta : {};
+      const fields = (obj.fields && typeof obj.fields === "object" && !Array.isArray(obj.fields)) ? obj.fields : {};
+      const fieldsMeta = (fields.meta && typeof fields.meta === "object") ? fields.meta : {};
+      [obj.missing_fields, obj.missing_info, meta.missing_fields, fields.missing_fields, fieldsMeta.missing_fields].forEach((arr) => {
+        if (Array.isArray(arr)) arr.forEach(push);
+      });
+    }
+    return out;
+  }
+
+  function formatFetchedRange(card) {
+    if (!card || typeof card !== "object") return null;
+    const fields = (card.fields && typeof card.fields === "object" && !Array.isArray(card.fields)) ? card.fields : {};
+    const meta = (card.meta && typeof card.meta === "object") ? card.meta : ((fields.meta && typeof fields.meta === "object") ? fields.meta : {});
+    const range = (card.fetched_range && typeof card.fetched_range === "object")
+      ? card.fetched_range
+      : ((fields.fetched_range && typeof fields.fetched_range === "object") ? fields.fetched_range : null);
+    const reason = card.reason_code || fields.reason_code;
+    const partial = reason === "catalog_incomplete" || (range && range.complete === false) || meta.completeness === "partial";
+    if (!partial) return null;
+    const returned = range && range.returned_count !== undefined && range.returned_count !== null ? range.returned_count : meta.returned_count;
+    const total = range && range.total !== undefined && range.total !== null ? range.total : meta.total;
+    const pages = range && range.pages_fetched !== undefined && range.pages_fetched !== null ? range.pages_fetched : meta.pages_fetched;
+    if (returned === undefined && total === undefined) return null;
+    const parts = [];
+    if (returned !== undefined && returned !== null && total !== undefined && total !== null) {
+      parts.push(`已读取 ${returned} / ${total} 条`);
+    } else if (returned !== undefined && returned !== null) {
+      parts.push(`已读取 ${returned} 条`);
+    }
+    if (pages !== undefined && pages !== null) parts.push(`共 ${pages} 页`);
+    parts.push("分页未读完");
+    if (reason === "catalog_incomplete" || card.catalog_empty === false || fields.catalog_empty === false) {
+      parts.push("并非没有商品，已停止补货建议");
+    }
+    return parts.join(" · ");
+  }
+
   function statusLabel(status) {
     const labels = {
       ok: "正常",
@@ -294,6 +361,7 @@
       if (help) box.appendChild(el("span", "ac-error-help", help));
       message.appendChild(box);
       scrollToLatest();
+      return message;
     }
     function errorMessage(code, message, responseStatus, error) {
       const lower = `${code || ""} ${message || ""}`.toLowerCase();
@@ -429,12 +497,18 @@
         });
         body.appendChild(grid);
       }
-      const missing = card && (card.missing_fields || meta.missing_fields);
-      if (Array.isArray(missing) && missing.length) {
+      const missing = collectMissingFields(card);
+      const rangeSummary = formatFetchedRange(card);
+      if (rangeSummary) {
+        const rangeBox = el("div", "ac-followup");
+        rangeBox.append(el("strong", "", "已读取范围（非完整目录）"), el("div", "", rangeSummary));
+        body.appendChild(rangeBox);
+      }
+      if (missing.length) {
         const note = el("div", "ac-followup");
-        note.appendChild(el("strong", "", "结果不完整：以下信息缺失"));
+        note.appendChild(el("strong", "", "缺失字段 / 待核实提示"));
         const list = el("ul", "");
-        missing.forEach((field) => list.appendChild(el("li", "", formatDisplayValue(field))));
+        missing.forEach((field) => list.appendChild(el("li", "", missingFieldLabel(field))));
         note.appendChild(list);
         body.appendChild(note);
       }
@@ -451,22 +525,53 @@
     }
     function renderFollowup(parent, payload) {
       const question = payload.follow_up_question || payload.followup_question || payload.question || "";
-      const missing = payload.missing_fields || payload.missing_info || [];
-      const list = Array.isArray(missing) ? missing : (missing ? [missing] : []);
+      const list = collectMissingFields(payload);
+      const cards = payload.result_cards || payload.cards || payload.results || [];
+      if (Array.isArray(cards)) {
+        cards.forEach((card) => {
+          collectMissingFields(card).forEach((item) => {
+            if (!list.includes(item)) list.push(item);
+          });
+        });
+      }
       if (!question && !list.length) return;
+      const isClarification = Boolean(question) || payload.status === "clarification_needed";
       const box = el("div", "ac-followup");
-      box.appendChild(el("strong", "", "需要补充信息"));
+      box.appendChild(el("strong", "", isClarification ? "需要补充信息" : "缺失字段 / 待核实提示"));
       if (question) box.appendChild(el("div", "", formatDisplayValue(question)));
       if (list.length) {
         const ul = el("ul", "");
         list.forEach((item) => {
-          const label = item && typeof item === "object" ? (item.label || item.name || item.field || JSON.stringify(item)) : item;
-          ul.appendChild(el("li", "", formatDisplayValue(label)));
+          ul.appendChild(el("li", "", missingFieldLabel(item)));
         });
         box.appendChild(ul);
       }
       parent.appendChild(box);
-      input.setAttribute("placeholder", question ? formatDisplayValue(question) : "请补充缺少的信息…");
+      if (question) input.setAttribute("placeholder", formatDisplayValue(question));
+    }
+    function appendTraceAndSourceDetails(parent, payload, responseMode) {
+      const tools = payload.tools || payload.tool_calls || payload.calls || [];
+      if (Array.isArray(tools) && tools.length) {
+        const toolSection = el("section", "ac-tools");
+        toolSection.setAttribute("aria-label", "工具调用过程");
+        toolSection.appendChild(el("div", "ac-message-label", `工具调用过程 · ${tools.length} 项`));
+        tools.forEach((tool, index) => renderTool(tool || {}, index, toolSection));
+        parent.appendChild(toolSection);
+      }
+      const cards = payload.result_cards || payload.cards || payload.results || [];
+      if (Array.isArray(cards) && cards.length) {
+        const results = el("section", "ac-results");
+        results.setAttribute("aria-label", "结果卡片");
+        results.appendChild(el("div", "ac-message-label", "结果卡片"));
+        cards.forEach((card, index) => renderCard(card || {}, index, results, responseMode));
+        parent.appendChild(results);
+      }
+      renderSources(parent, payload.sources || (payload.meta && payload.meta.sources));
+      if (payload.updated_at) {
+        const responseTime = el("dl", "ac-meta-list");
+        responseTime.append(el("dt", "", "对话响应时间"), el("dd", "", formatDisplayValue(payload.updated_at)));
+        parent.appendChild(responseTime);
+      }
     }
     function renderResponse(payload) {
       const message = makeMessage("assistant", "Cue 对话助手");
@@ -513,28 +618,7 @@
         appendStatusTags(statusWrap, responseTags);
         message.appendChild(statusWrap);
       }
-      const tools = payload.tools || payload.tool_calls || payload.calls || [];
-      if (Array.isArray(tools) && tools.length) {
-        const toolSection = el("section", "ac-tools");
-        toolSection.setAttribute("aria-label", "工具调用过程");
-        toolSection.appendChild(el("div", "ac-message-label", `工具调用过程 · ${tools.length} 项`));
-        tools.forEach((tool, index) => renderTool(tool || {}, index, toolSection));
-        message.appendChild(toolSection);
-      }
-      const cards = payload.result_cards || payload.cards || payload.results || [];
-      if (Array.isArray(cards) && cards.length) {
-        const results = el("section", "ac-results");
-        results.setAttribute("aria-label", "结果卡片");
-        results.appendChild(el("div", "ac-message-label", "结果卡片"));
-        cards.forEach((card, index) => renderCard(card || {}, index, results, responseMode));
-        message.appendChild(results);
-      }
-      renderSources(message, payload.sources || (payload.meta && payload.meta.sources));
-      if (payload.updated_at) {
-        const responseTime = el("dl", "ac-meta-list");
-        responseTime.append(el("dt", "", "对话响应时间"), el("dd", "", formatDisplayValue(payload.updated_at)));
-        message.appendChild(responseTime);
-      }
+      appendTraceAndSourceDetails(message, payload, responseMode);
       renderFollowup(message, payload);
       input.setAttribute("placeholder", payload.follow_up_question ? formatDisplayValue(payload.follow_up_question) : "输入后续问题或补充信息…");
       conversationStateText.textContent = status === "pending_verification" ? "待核实" : (status === "pending_approval" ? "待审批" : "已返回结果");
@@ -600,7 +684,12 @@
         } else if (!response.ok || isErrorPayload(payload)) {
           const code = payload.error || payload.code || payload.reason_code || "";
           const info = errorMessage(code, payload.message || payload.detail || "", response.status);
-          addError(info.body, info.title, info.help);
+          const errMessage = addError(info.body, info.title, info.help);
+          const errMode = (payload.meta && payload.meta.mode) || payload.mode || requestMode;
+          appendTraceAndSourceDetails(errMessage, payload, errMode);
+          renderFollowup(errMessage, payload);
+          conversationStateText.textContent = "处理失败";
+          scrollToLatest();
         } else {
           if (payload.conversation_id) conversationIds.set(requestMode, String(payload.conversation_id));
           renderResponse(payload);

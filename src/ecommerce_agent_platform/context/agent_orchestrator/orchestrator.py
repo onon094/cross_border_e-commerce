@@ -366,6 +366,7 @@ class AgentOrchestrator:
                     status,
                     safe_content,
                     traces=traces,
+                    missing_fields=self._data_missing_from_traces(traces),
                     mode=mode,
                     real_model_succeeded=(model_called_ok and is_real_deepseek),
                     sku_alias_session=sku_alias_session,
@@ -617,6 +618,18 @@ class AgentOrchestrator:
     @classmethod
     def _trace_succeeded(cls, trace: ToolTrace) -> bool:
         return (not cls._trace_failed(trace)) and trace.status in {"success", "suggestion_only", "completed"}
+
+    @staticmethod
+    def _data_missing_from_traces(traces: Sequence[ToolTrace]) -> tuple[str, ...]:
+        missing: list[str] = []
+        for trace in traces:
+            result = trace.result if isinstance(trace.result, dict) else {}
+            meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
+            for item in list(result.get("missing_fields") or []) + list(meta.get("missing_fields") or []):
+                text = str(item)
+                if text and text not in missing:
+                    missing.append(text)
+        return tuple(missing)
 
     @staticmethod
     def _missing_from_traces(traces: Sequence[ToolTrace]) -> tuple[str, ...]:
