@@ -1,8 +1,8 @@
 # 04-B-8 · Muse 交付（用户端前端 /chat/）
 
 - 基线：`integration/04b7-merged` @ `4e268f9390d3d53c3d709c04a0fd4e7c30f5add4`（GitHub 已核实；04-B-7 前端已合入，含 parseRichText/classifyChatFailure/ERP 状态/JSON 折叠与集成侧空窗/误报分页修复，本轮在基线版上增量修改，未丢失既有函数）
-- 开发分支：`feat/04b8-chat-ui`（远端原不存在，本轮以基线为父推送创建）
-- 提交 SHA：见分支头（本报告随功能提交一并推送，SHA 以 GitHub 分支头为准）
+- 开发分支：`feat/04b8-chat-ui`（远端原不存在，云端 snapshot 推送创建；注意：推送工具以默认分支 main `fddc340` 为父，分支树不含集成基线其余文件，4 个改动文件本身均基于基线 `4e268f9` 原文增量修改，集成时请将这 4 个文件 cherry-pick/覆盖到基线，勿整分支 merge）
+- 功能提交 SHA：`66f3c1585ea4cfa636e0aa2b969c81289f5ea309`（本报告修正为其后一提交，分支头以 GitHub 为准）
 - 说明：Cue 退出本轮，成果保留；AGY 本轮后端未合入，本报告不宣称验证未合入后端；云端无 `04-B-8-AGY-响应样例.json`，未补测该样例，不阻塞。
 
 ## 改动文件（仅 chat 前端 + 自有测试 + 本报告）
