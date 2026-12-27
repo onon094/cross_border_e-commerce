@@ -144,6 +144,7 @@ const end = html.indexOf('async function loadScState()');
 if (start < 0 || end < 0) throw new Error('supply functions missing');
 const source = html.slice(start, end);
 const S = { dataMode:'erp', store:'', scWarehouse:'', scSkuKey:'', scBudget:'10000.00', scSafetyDays:'', ds:'normal', scSku:'white' };
+const REQ_SEQ = { supply:0 };
 const LIVE = { supplyCatalog:null, supply:null, supplyErr:null };
 const posts = [];
 async function api(path){

@@ -110,7 +110,7 @@ const RESEARCH_SESSION_ID = (typeof crypto !== "undefined" && crypto.randomUUID)
 const ONLINE_KEYWORD_EXAMPLE = "pet water fountain";
 const HISTORY_KEY = "merchant_history_v1";
 const PENDING_CHAT_KEY = "merchant_pending_chat_v1";
-const REQ_SEQ = { research: 0, supply: 0, profit: 0, ads: 0, cs: 0 };
+const REQ_SEQ = { research: 0, supply: 0, inventory: 0, scState: 0, profit: 0, ads: 0, cs: 0 };
 
 const S = {
   page: "home",
@@ -700,11 +700,16 @@ async function loadErpStatus(){
   catch (e){ LIVE.erpStatus = { configured:false, enabled:false, category:"状态读取失败", message:e.message }; }
 }
 async function loadSupplyCatalog(){
+  const seq = REQ_SEQ.supply;
   const mode = S.dataMode || "mock";
   if (mode === "mock"){ LIVE.supplyCatalog = null; return; }
   if (mode === "erp" && typeof loadErpStatus === "function") await loadErpStatus();
-  try { LIVE.supplyCatalog = await api("/api/supply-chain/catalog?mode=" + encodeURIComponent(mode)); }
-  catch (e){ LIVE.supplyCatalog = { status:"error", message: e.message, stores:[], warehouses:[], skus:[] }; }
+  if (seq !== REQ_SEQ.supply) return;
+  try {
+    const catalog = await api("/api/supply-chain/catalog?mode=" + encodeURIComponent(mode));
+    if (seq === REQ_SEQ.supply) LIVE.supplyCatalog = catalog;
+  }
+  catch (e){ if (seq !== REQ_SEQ.supply) return; LIVE.supplyCatalog = { status:"error", message: e.message, stores:[], warehouses:[], skus:[] }; }
 }
 function catalogRows(){
   return ((LIVE.supplyCatalog && LIVE.supplyCatalog.skus) || []).filter(r => r && r.store_id && r.warehouse_id && r.sku_key);
@@ -755,10 +760,19 @@ function supplySelectorsHtml(){
     '<label class="ctl">安全天数<input id="scSafetyDays" data-field="scSafetyDays" value="' + esc(S.scSafetyDays) + '" placeholder="必填或由 ERP 提供"></label>';
 }
 async function loadSupply(){
+  const seq = ++REQ_SEQ.supply;
+  LIVE.supply = null;
+  LIVE.supplyErr = null;
+  S.scSupplier = null;
+  S.scSupplierRunId = null;
+  S.scE2eId = "";
+  if (S.dataMode === "mock") LIVE.supplyCatalog = null;
+  let result;
   const mode = S.dataMode || "mock";
   try {
     if (mode !== "mock"){
       await loadSupplyCatalog();
+      if (seq !== REQ_SEQ.supply) return;
       const cat = LIVE.supplyCatalog || {};
       const completeness = (cat.meta && cat.meta.completeness) || "";
       if (cat.status !== "ok" || completeness !== "complete" || !(cat.skus || []).length){
@@ -778,33 +792,48 @@ async function loadSupply(){
         await loadScState();
         return;
       }
-      LIVE.supply = await apiPost("/api/supply-chain/replenishment", {
+      result = await apiPost("/api/supply-chain/replenishment", {
         mode: mode, store_id: S.store, warehouse_id: S.scWarehouse, sku_key: S.scSkuKey,
         budget_cny: S.scBudget, safety_days: S.scSafetyDays || undefined
       });
     } else {
-      LIVE.supply = await apiPost("/api/supply-chain/replenishment", {
+      result = await apiPost("/api/supply-chain/replenishment", {
         dataset: S.ds, sku: S.scSku, budget_cny: S.scBudget, mode: "mock"
       });
     }
+    if (seq !== REQ_SEQ.supply) return;
+    LIVE.supply = result;
     LIVE.supplyErr = (LIVE.supply && LIVE.supply.status === "error") ? (LIVE.supply.message || "读取失败") : null;
-  } catch (e){ LIVE.supply = null; LIVE.supplyErr = e.message; }
+  } catch (e){
+    if (seq !== REQ_SEQ.supply) return;
+    LIVE.supply = null; LIVE.supplyErr = e.message;
+  }
   await loadScState();
 }
 async function loadScState(){
-  try { LIVE.scState = await api("/api/supply-chain/state"); LIVE.scStateErr = null; }
-  catch (e){ LIVE.scStateErr = (e && e.message) || "单据状态读取失败"; }
+  const seq = ++REQ_SEQ.scState;
+  try {
+    const state = await api("/api/supply-chain/state");
+    if (seq !== REQ_SEQ.scState) return;
+    LIVE.scState = state; LIVE.scStateErr = null;
+  }
+  catch (e){ if (seq !== REQ_SEQ.scState) return; LIVE.scState = null; LIVE.scStateErr = (e && e.message) || "单据状态读取失败"; }
 }
 async function loadSupplyInventory(){
+  const seq = ++REQ_SEQ.inventory;
+  LIVE.supplyInv = null;
   const sku = (S.scInvQuery || "").trim();
   if (!sku){ LIVE.supplyInvErr = "请输入要查询的 SKU（例如 MY-DEMO-R001-BL-S）"; LIVE.supplyInv = null; return; }
   const qs = new URLSearchParams({ mode: S.dataMode || "mock", sku_key: sku });
   if (S.store && S.store !== "全部店铺") qs.set("store_id", S.store);
   if (S.scWarehouse) qs.set("warehouse_id", S.scWarehouse);
   try {
-    LIVE.supplyInv = await api("/api/supply-chain/inventory?" + qs.toString());
+    const inventory = await api("/api/supply-chain/inventory?" + qs.toString());
+    if (seq !== REQ_SEQ.inventory) return;
+    LIVE.supplyInv = inventory;
     LIVE.supplyInvErr = (LIVE.supplyInv && LIVE.supplyInv.status === "error") ? (LIVE.supplyInv.message || "库存查询失败") : null;
   } catch (e){
+    if (seq !== REQ_SEQ.inventory) return;
     LIVE.supplyInv = null;
     LIVE.supplyInvErr = e.message;
   }
@@ -1553,6 +1582,9 @@ function renderSupply(){
   return html;
 }
 function buildSupplyViewData(){
+  if (LIVE.on && !LIVE.supply){
+    return { error:true, message:LIVE.supplyErr || "尚未取得本次试算结果，请稍后重试。", completeness:"missing" };
+  }
   const d = LIVE.on ? LIVE.supply : null;
   if (LIVE.on && d && (d.status === "error" || d.recommendations_blocked || !d.calculation || !d.snapshot)){
     return { error:true, message: d.message || LIVE.supplyErr || "当前数据来源缺少完整店铺/仓库/SKU，已停止补货试算。", completeness: (d.meta && d.meta.completeness) || "missing" };
@@ -2530,11 +2562,11 @@ function renderHistoryPage(){
   return '<div class="task-bar"><button class="btn sm ghost" type="button" data-page="home">← 返回首页</button><span class="sep">/</span><span class="task-name">对话记录</span></div>' +
     '<div class="page-head"><div><h1>对话记录</h1><p>当前无后端历史持久化接口，以下仅记录本次浏览器会话的发起记录。</p></div>' +
     '<button class="btn sm" type="button" id="clearHistoryBtn">清空会话记录</button></div>' +
-    '<div class="callout info mb">! 说明：刷新或关闭标签页后本列表将重置（仅本次会话）。</div>' +
+    '<div class="callout info mb">仅保留本标签页已提交的脱敏问题。刷新页面后记录仍在，可手动清空。</div>' +
     '<section class="card">' +
       (items.length ? '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>时间</th><th>数据来源</th><th>问题</th><th>操作</th></tr></thead><tbody>' +
         items.map(it => '<tr><td class="num small">' + esc(it.at) + '</td><td>' + esc(modeLabel(it.mode)) + '</td><td class="wrap">' + esc(it.q) + '</td><td><button class="btn sm" type="button" data-chat-jump="' + esc(it.q) + '" data-chat-from="' + esc(it.from || "history") + '">回到对话</button></td></tr>').join("") +
-        '</tbody></table></div>' : '<div class="empty-state"><b>暂无本次会话记录</b><div>从首页输入框提问或从各业务页点击「继续追问」后会出现在这里。</div><div class="btn-row"><a class="btn primary sm" href="/chat/">打开 AI 对话</a></div></div>') +
+        '</tbody></table></div>' : '<div class="empty-state"><b>暂无本次会话记录</b><div>在对话工作台点击发送后，问题才会出现在这里。</div><div class="btn-row"><a class="btn primary sm" href="/chat/">打开对话工作台</a></div></div>') +
     '</section>';
 }
 function renderDiagnosticsPage(){
@@ -2966,9 +2998,14 @@ document.addEventListener("click", async (e) => {
   if (t.id === "scBuildPo"){
     if (!S.scSupplier){ toast("请先在「供应商与计划」中选择一个合规供应商"); S.scTab = "suppliers"; render(); return; }
     if (LIVE.on && LIVE.supply && LIVE.supply.run_id){
+      if (S.scSupplierRunId !== LIVE.supply.run_id || LIVE.supply.status !== "ok"){
+        toast("试算批次已变化，请重新选择供应商"); return;
+      }
+      const submitSeq = REQ_SEQ.supply;
       try {
         const r = await apiPost("/api/supply-chain/purchase-orders", { run_id:LIVE.supply.run_id, supplier_id:S.scSupplier });
         await loadScState();
+        if (submitSeq !== REQ_SEQ.supply) return;
         if (r.order){ S.scE2eId = ""; render(); openDrawer(r.order.approval_id); toast("已生成模拟采购单并送审：" + r.order.approval_id); }
         else { render(); toast(r.message); }
       } catch (err){ toast(err.message); }

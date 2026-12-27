@@ -342,7 +342,7 @@ def test_supply_e2e_no_cross_order_leak_and_history_isolation():
         'if (t.id === "scApplyBudget"){ const el = $("#scBudget"); if (el) S.scBudget = el.value; S.scSupplier = null; S.scSupplierRunId = null; S.scE2eId = "";',
         'if (t.id === "scOverDemo"){ S.scBudget = "4000.00"; S.scSku = "white"; S.scSupplier = null; S.scSupplierRunId = null; S.scE2eId = "";',
         'if (t.id === "scResetDemo"){ if (LIVE.on){ try { await apiPost("/api/supply-chain/reset", {}); } catch(err){} } S.scSupplier=null; S.scSupplierRunId=null; S.scE2eId="";',
-        'catch (e){ LIVE.supply = null; LIVE.supplyErr = e.message; }',
+        'if (seq !== REQ_SEQ.supply) return;\n    LIVE.supply = null; LIVE.supplyErr = e.message;',
         'if (t.dataset.e2eBack){ S.scE2eId = ""; render(); return; }',
         'if (el.id === "scStoreSel"){ S.store = el.value; S.scWarehouse = ""; S.scSkuKey = ""; S.scSupplier = null; S.scSupplierRunId = null; S.scE2eId = "";',
         'if (el.id === "scWarehouseSel"){ S.scWarehouse = el.value; S.scSkuKey = ""; S.scSupplier = null; S.scSupplierRunId = null; S.scE2eId = "";',
