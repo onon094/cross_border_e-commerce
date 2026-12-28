@@ -177,7 +177,7 @@ _FOLLOWUP_RESEARCH_REF_RE = re.compile(
 _ONLY_TREND_RE = re.compile(r"(?:只查|仅查|单独查|只看|仅看).{0,64}(?:搜索趋势|热度趋势|趋势)", re.IGNORECASE)
 _ONLY_COMPETITORS_RE = re.compile(r"(?:只查|仅查|单独查|只看|仅看).{0,64}(?:竞品|商品列表|候选商品)", re.IGNORECASE)
 _NEGATED_COMPETITOR_RE = re.compile(
-    r"(?:不做|不查|不含|不要|忽略|跳过|排除)\s*(?:竞品|利润|九步|趋势)(?:\s*(?:和|与|及|、|或)\s*(?:竞品|利润|九步|趋势))*(?:分析|测算|调研|流程)?",
+    r"(?:不做|不查|不看|不含|不要|不跑|不算|忽略|跳过|排除)\s*(?:搜索趋势|热度趋势|商品列表|候选商品|竞品|利润|九步|趋势)(?:\s*(?:和|与|及|、|或)\s*(?:搜索趋势|热度趋势|商品列表|候选商品|竞品|利润|九步|趋势))*(?:分析|测算|调研|流程)?",
     re.IGNORECASE,
 )
 
@@ -593,7 +593,7 @@ class AgentOrchestrator:
                     missing_by_call.append((tool_name, missing))
                 if tool_name == "agent_product_research":
                     inferred_dim = _infer_single_research_dimension(user_message)
-                    if inferred_dim and str(arguments.get("dimension") or "all") == "all":
+                    if inferred_dim and str(arguments.get("dimension") or "all").strip().lower() != inferred_dim:
                         arguments = dict(arguments)
                         arguments["dimension"] = inferred_dim
                 normalized.append((call_id, tool_name, arguments))

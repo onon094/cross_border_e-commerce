@@ -250,6 +250,35 @@ def test_acc008_single_tool_trend_and_competitors_and_429(monkeypatch):
     assert [s["source"] for s in comp_data["sources"]] == ["amazon"]
     assert "B0DEMO9991" in resp_comp.text and "未执行趋势分析、利润测算与综合评分" in resp_comp.text
 
+    # 4) 04-B-13-1 路由回归矩阵（覆盖模型传错维度与多种否定表述；每例独立会话）
+    matrix = [
+        ("r1", "只查美国站 pet water fountain 的搜索趋势，不做竞品和利润分析", "all", {"amazon": 0, "trends": 1}, "trend", [2]),
+        ("r2", "只查美国站 pet water fountain 的搜索趋势，不做竞品和利润分析", "competitors", {"amazon": 0, "trends": 1}, "trend", [2]),
+        ("r3", "只查美国站 pet water fountain 的竞品，不看趋势", "all", {"amazon": 1, "trends": 0}, "competitors", [4]),
+        ("r4", "仅查美国站 pet water fountain 的竞品，不做搜索趋势分析", "all", {"amazon": 1, "trends": 0}, "competitors", [4]),
+        # 明确要求两项时不得误收束为单维度
+        ("r5", "只查美国站 pet water fountain 的搜索趋势和竞品，不做利润分析", "all", {"amazon": 1, "trends": 1}, "all", None),
+    ]
+    for cid, prompt, model_dim, expected_counts, expected_dim, expected_steps in matrix:
+        counts["amazon"] = counts["trends"] = 0
+        trend_mode["value"] = "ok"
+        llm_case = _ScriptedLLM([{
+            "role": "assistant", "content": None,
+            "tool_calls": [{"id": f"c-{cid}", "type": "function", "function": {
+                "name": "agent_product_research",
+                "arguments": json.dumps({"keyword": "pet water fountain", "marketplace": "US", "dimension": model_dim}),
+            }}],
+        }])
+        orch_case = AgentOrchestrator(client=llm_case, dispatcher=AgentToolDispatcher(), external_modes=True)
+        resp_case = orch_case.handle_turn(prompt, conversation_id=f"acc008-{cid}", mode="online")
+        assert counts == expected_counts, f"{cid}: expected {expected_counts}, got {counts}"
+        assert resp_case.tool_calls[0].arguments["dimension"] == expected_dim
+        if expected_steps is not None:
+            assert resp_case.status == "completed"
+            assert resp_case.tool_calls[0].result["data"]["executed_steps"] == expected_steps
+        else:
+            assert resp_case.tool_calls[0].result["data"]["dimension"] == "all"
+
 
 # ---------------------------------------------------------------- ACC-009
 def test_acc009_general_qa_and_missing_keyword_clarification():
