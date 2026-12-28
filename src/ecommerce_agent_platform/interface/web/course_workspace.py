@@ -11,9 +11,12 @@ from ecommerce_agent_platform.control_plane.infrastructure.memory_audit_ledger i
 from . import module_data, services
 from .serialize import to_jsonable
 
-ROLES = ("viewer", "reviewer", "purchase_manager", "finance", "director", "advertising_owner")
+ROLES = ("viewer", "planner", "buyer", "reviewer", "purchase_manager", "finance", "director", "advertising_owner")
 RIGHTS = {r: {r} for r in ROLES}
-RIGHTS["reviewer"] = {"purchase_manager", "advertising_owner"}
+RIGHTS["reviewer"] = {"purchase_manager", "advertising_owner", "run", "resume"}
+RIGHTS["purchase_manager"] = {"purchase_manager", "run", "resume"}
+RIGHTS["planner"] = {"planner", "run", "resume"}
+RIGHTS["buyer"] = {"buyer", "run"}
 
 
 class PermissionDenied(services.ApiError):
@@ -83,13 +86,16 @@ class Workspace:
             required = rec.next_required_role if rec else None
             self.check(required, body)
             body["actor_role"] = required
+        elif path in ("/api/supply-chain/replenishment", "/api/supply-chain/purchase-orders", "/api/supply-chain/drafts"):
+            self.check("run", body)
+        elif path == "/api/supply-chain/erp/execute":
+            self.check("resume", body)
+        elif path in ("/api/supply-chain/arrival", "/api/supply-chain/reset"):
+            self.check("purchase_manager", body)
         elif self.role == "viewer" and path not in (
-            "/api/supply-chain/replenishment", "/api/supply-chain/suppliers", "/api/supply-chain/cases"
+            "/api/supply-chain/suppliers", "/api/supply-chain/cases"
         ):
             raise PermissionDenied()
-        elif path in ("/api/supply-chain/purchase-orders", "/api/supply-chain/drafts",
-                      "/api/supply-chain/erp/execute", "/api/supply-chain/arrival", "/api/supply-chain/reset"):
-            self.check("purchase_manager", body)
 
     def history(self):
         with closing(self.connect()) as db:

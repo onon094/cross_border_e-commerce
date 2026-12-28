@@ -944,18 +944,119 @@ def test_acc017_role_matrix_forged_auth_and_non_course_boundary(tmp_path: Path):
         assert st_ex == 200 and ex_res["erp_receipt"]["po_id"] == "SIM-PO-0001"
         assert st_mid["course_auth_enforced"] is True and st_mid["course_role"] == "reviewer"
 
-    # viewer 与 finance：全部越权操作 403 PermissionDenied
+    # viewer 与 finance：全部越权操作 403 PermissionDenied（含 viewer 禁止创建运行批次）
     for denied_role in ("viewer", "finance"):
         with _web_server(db=db, role=denied_role) as (_port, req):
-            _, rep = req("POST", "/api/supply-chain/replenishment", {"sku": "white", "budget_cny": "4000"})
-            st_po, res_po = req("POST", "/api/supply-chain/purchase-orders", {"run_id": rep["run_id"], "supplier_id": "SUP-STD-01"})
+            _, before_state = req("GET", "/api/supply-chain/state")
+            _, before_arch = req("GET", "/api/course/archive")
+            st_rep, res_rep = req("POST", "/api/supply-chain/replenishment", {"sku": "white", "budget_cny": "4000"})
+            assert st_rep == 403 and res_rep["error"] == "PermissionDenied"
+            st_po, res_po = req("POST", "/api/supply-chain/purchase-orders", {"run_id": "REQ-0001", "supplier_id": "SUP-STD-01"})
             assert st_po == 403 and res_po["error"] == "PermissionDenied"
             st_rst, res_rst = req("POST", "/api/supply-chain/reset", {})
             assert st_rst == 403 and res_rst["error"] == "PermissionDenied"
             st_ex2, res_ex2 = req("POST", "/api/supply-chain/erp/execute", {"approval_id": "SIM-APR-0001"})
             assert st_ex2 == 403 and res_ex2["error"] == "PermissionDenied"
+            _, after_state = req("GET", "/api/supply-chain/state")
+            _, after_arch = req("GET", "/api/course/archive")
+            assert after_state["orders"] == before_state["orders"]
+            assert after_arch["total"] == before_arch["total"]
 
     # purchase_manager 不得审批广告实验（advertising_owner）
     with _web_server(db=db, role="purchase_manager") as (_port, req):
         st_ad, res_ad = req("POST", "/api/course/experiment", {"mode": "mock", "currency": "USD", "window": 7, "action": "submit"})
         assert st_ad == 403 and res_ad["error"] == "PermissionDenied"
+
+
+def test_acc017_fr036_planner_buyer_viewer_matrix(tmp_path: Path):
+    """04-B-13-8：落实 FR-036（planner: run+resume；buyer: 仅 run；viewer: 只读禁止创建运行批次）。"""
+    db = tmp_path / "fr036.sqlite3"
+
+    # 1) viewer：只读，禁止创建运行批次 / 提交 / 审批 / 续跑，状态与归档零变化
+    with _web_server(db=db, role="viewer") as (_port, req):
+        assert req("GET", "/api/supply-chain/state")[0] == 200
+        assert req("POST", "/api/supply-chain/suppliers", {"sku_key": "store-A_T恤_白_M"})[0] == 200
+        assert req("POST", "/api/supply-chain/cases", {"mode": "mock"})[0] == 200
+        before_arch = req("GET", "/api/course/archive")[1]["total"]
+        for path, body in (
+            ("/api/supply-chain/replenishment", {"sku": "white", "budget_cny": "4000"}),
+            ("/api/supply-chain/purchase-orders", {"run_id": "REQ-0001", "supplier_id": "SUP-STD-01"}),
+            ("/api/supply-chain/drafts", {"run_id": "REQ-0001", "supplier_id": "SUP-STD-01"}),
+            ("/api/supply-chain/approvals/decide", {"approval_id": "SIM-APR-0001", "action": "approve"}),
+            ("/api/supply-chain/erp/execute", {"approval_id": "SIM-APR-0001"}),
+            ("/api/supply-chain/reset", {}),
+        ):
+            st, res = req("POST", path, body)
+            assert st == 403 and res["error"] == "PermissionDenied", (path, st, res)
+        assert req("GET", "/api/course/archive")[1]["total"] == before_arch
+        assert req("GET", "/api/supply-chain/state")[1]["orders"] == []
+
+    # 2) buyer：仅允许 run（试算 + 创建/提交草稿）；禁止审批与 resume（erp/execute）
+    with _web_server(db=db, role="buyer") as (_port, req):
+        st_rep, rep = req("POST", "/api/supply-chain/replenishment", {"sku": "white", "budget_cny": "4000"})
+        assert st_rep == 200
+        st_po, built = req("POST", "/api/supply-chain/purchase-orders", {"run_id": rep["run_id"], "supplier_id": "SUP-STD-01"})
+        assert st_po == 200
+        aid = built["order"]["approval_id"]
+        assert built["order"]["state"] == "PENDING"
+        # 禁止审批
+        st_dec, res_dec = req("POST", "/api/supply-chain/approvals/decide", {"approval_id": aid, "action": "approve"})
+        assert st_dec == 403 and res_dec["error"] == "PermissionDenied"
+        # 禁止 resume（即使已伪造 authorized=True）
+        st_ex, res_ex = req("POST", "/api/supply-chain/erp/execute", {"approval_id": aid, "authorized": True})
+        assert st_ex == 403 and res_ex["error"] == "PermissionDenied"
+        # 禁止 reset / 广告实验审批
+        assert req("POST", "/api/supply-chain/reset", {})[0] == 403
+        assert req("POST", "/api/course/experiment", {"mode": "mock", "currency": "USD", "window": 7, "action": "submit"})[0] == 403
+        ord_now = req("GET", "/api/supply-chain/state")[1]["orders"][0]
+        assert ord_now["state"] == "PENDING" and ord_now["erp_receipt"] is None
+
+    # 3) planner：允许 run + resume（仅审批通过后可续跑模拟 ERP），禁止越权审批/重置
+    with web_server.make_server("127.0.0.1", 0, course_db=db, course_role="planner") as srv:
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def call(method: str, path: str, body: dict[str, Any] | None = None):
+            data = None if body is None else json.dumps(body).encode("utf-8")
+            r = urllib.request.Request(
+                f"http://127.0.0.1:{srv.server_port}{path}",
+                data=data,
+                headers={"Content-Type": "application/json"},
+                method=method,
+            )
+            try:
+                resp = opener.open(r, timeout=10)
+            except urllib.error.HTTPError as exc:
+                resp = exc
+            with resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+
+        try:
+            st_rep, rep = call("POST", "/api/supply-chain/replenishment", {"sku": "white", "budget_cny": "4000"})
+            assert st_rep == 200
+            st_po, built = call("POST", "/api/supply-chain/purchase-orders", {"run_id": rep["run_id"], "supplier_id": "SUP-STD-01"})
+            assert st_po == 200
+            aid = built["order"]["approval_id"]
+            assert built["order"]["state"] == "PENDING"
+
+            # planner 不得越权审批
+            st_dec, res_dec = call("POST", "/api/supply-chain/approvals/decide", {"approval_id": aid, "action": "approve"})
+            assert st_dec == 403 and res_dec["error"] == "PermissionDenied"
+            # planner 不得 reset / 广告实验审批
+            assert call("POST", "/api/supply-chain/reset", {})[0] == 403
+            assert call("POST", "/api/course/experiment", {"mode": "mock", "currency": "USD", "window": 7, "action": "submit"})[0] == 403
+
+            # PENDING 状态下 resume 必须被阻断（不得写模拟 ERP 回执）
+            st_pend, res_pend = call("POST", "/api/supply-chain/erp/execute", {"approval_id": aid})
+            assert st_pend == 200 and res_pend["status"] == "stop" and res_pend["erp_receipt"] is None
+            assert call("GET", "/api/supply-chain/state")[1]["orders"][0]["state"] == "PENDING"
+
+            # 经合法审批角色批准后，planner 执行 resume 续跑模拟 ERP 成功
+            rec = srv.workspace.supply.workflow._control_plane.get_approval_record(aid)
+            srv.workspace.supply.decide({"approval_id": aid, "action": "approve", "actor_role": rec.next_required_role, "note": "合法批准"})
+            st_ok, res_ok = call("POST", "/api/supply-chain/erp/execute", {"approval_id": aid})
+            assert st_ok == 200 and res_ok["status"] == "ok" and res_ok["erp_receipt"]["po_id"] == "SIM-PO-0001"
+        finally:
+            srv.shutdown()
+            thread.join()
