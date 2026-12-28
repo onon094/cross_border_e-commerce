@@ -692,6 +692,145 @@ def test_acc023_cache_hit_counting_isolation_ttl_and_session_security(tmp_path: 
     assert web_services._get_online_result(rid, "session-A")["data"]["keyword"] == "pet water fountain"
 
 
+def test_acc023_session_cache_error_no_reuse_and_ttl_expiry(tmp_path: Path, monkeypatch):
+    """04-B-13-6：失败结果（503）不得复用；TTL 过期后同会话必须重查；保留有效期内命中、429 冷却及会话/维度隔离。"""
+    import ecommerce_agent_platform.context.product_research.online_controls as online_controls
+
+    clock = _FakeClock()
+    cache = OnlineResearchCache(
+        db_path=tmp_path / "sess_cache.sqlite3",
+        ttls={"amazon": 60, "google_trends": 120},
+        wall_clock=clock,
+    )
+    limiter = SourceRateLimiter({"amazon": 0.0, "google_trends": 0.0}, clock=clock, sleeper=clock.sleep)
+    monkeypatch.setattr(online_controls, "get_default_cache", lambda: cache)
+
+    state = {"amz_503": True, "trd_429": False, "price_cents": 2999}
+    http_calls = {"amazon": 0, "trends": 0}
+
+    def fake_opener(request, timeout=15.0):
+        url = request.full_url
+        if "amazon." in url:
+            http_calls["amazon"] += 1
+            if state["amz_503"]:
+                raise urllib.error.HTTPError(url, 503, "Unavailable", {}, io.BytesIO(b""))
+            cents = state["price_cents"]
+            html = _FAKE_AMAZON_HTML.replace("29<span class=\"a-price-decimal\">.</span></span><span class=\"a-price-fraction\">99</span>", f"{cents // 100}<span class=\"a-price-decimal\">.</span></span><span class=\"a-price-fraction\">{cents % 100:02d}</span>")
+            return _FakeResp(html, 200, url)
+        http_calls["trends"] += 1
+        if state["trd_429"]:
+            raise urllib.error.HTTPError(url, 429, "Too Many Requests", {"Retry-After": "120"}, io.BytesIO(b""))
+        if "explore" in url:
+            body = ")]}'\n" + json.dumps({"widgets": [{"id": "TIMESERIES", "token": "tok", "request": {"q": "x"}}]})
+            return _FakeResp(body, 200, url)
+        body = ")]}'\n" + json.dumps({"default": {"timelineData": [{"time": "1735689600", "value": [60]}]}})
+        return _FakeResp(body, 200, url)
+
+    real_handle = handle_online_research
+
+    def wired_handle(payload, amazon_crawler=None, trends_provider=None):
+        return real_handle(
+            payload,
+            amazon_crawler=providers.AmazonSearchCrawler(rate_limiter=limiter, cache=cache, opener=fake_opener),
+            trends_provider=providers.GoogleTrendsProvider(rate_limiter=limiter, cache=cache, opener=fake_opener),
+        )
+
+    monkeypatch.setattr(
+        "ecommerce_agent_platform.interface.web.research_online.handle_online_research",
+        wired_handle,
+    )
+
+    disp = AgentToolDispatcher()
+    # 1) 首次竞品查询 503 -> 失败不得写入会话缓存；接口恢复后同会话重查应成功
+    out_503 = disp.dispatch(
+        "agent_product_research",
+        {"keyword": "pet water fountain", "marketplace": "US", "dimension": "competitors"},
+        mode="online",
+        simulation_selected=False,
+        conversation_scope="conv-A",
+    )
+    assert out_503.status == "error"
+    assert http_calls["amazon"] == 1
+    assert disp.latest_online_research("conv-A") is None
+
+    state["amz_503"] = False
+    out_ok1 = disp.dispatch(
+        "agent_product_research",
+        {"keyword": "pet water fountain", "marketplace": "US", "dimension": "competitors"},
+        mode="online",
+        simulation_selected=False,
+        conversation_scope="conv-A",
+    )
+    assert out_ok1.status == "success"
+    assert out_ok1.sources[0]["reused_session_result"] is False
+    assert http_calls["amazon"] == 2
+    ts_first = out_ok1.sources[0]["updated_at"]
+
+    # 2) TTL 内同会话同维度命中会话缓存，零新增请求，保留原 collected_at
+    clock.now += 30.0
+    out_hit = disp.dispatch(
+        "agent_product_research",
+        {"keyword": "pet water fountain", "marketplace": "US", "dimension": "competitors"},
+        mode="online",
+        simulation_selected=False,
+        conversation_scope="conv-A",
+    )
+    assert out_hit.status == "success"
+    assert out_hit.sources[0]["reused_session_result"] is True
+    assert out_hit.sources[0]["updated_at"] == ts_first
+    assert http_calls["amazon"] == 2
+
+    # 3) 跨会话隔离 & 不同维度隔离
+    out_other_sess = disp.dispatch(
+        "agent_product_research",
+        {"keyword": "pet water fountain", "marketplace": "US", "dimension": "competitors"},
+        mode="online",
+        simulation_selected=False,
+        conversation_scope="conv-B",
+    )
+    assert out_other_sess.sources[0]["reused_session_result"] is False
+    assert http_calls["amazon"] == 2  # 命中底层 SQLite cache
+    assert out_other_sess.sources[0]["cached"] is True
+
+    state["trd_429"] = True
+    out_trend_429 = disp.dispatch(
+        "agent_product_research",
+        {"keyword": "pet water fountain", "marketplace": "US", "dimension": "trend"},
+        mode="online",
+        simulation_selected=False,
+        conversation_scope="conv-A",
+    )
+    assert out_trend_429.status == "error"
+    assert out_trend_429.sources[0]["http_status"] == 429
+    # 429 冷却保护：立即重查趋势仍被冷却拦截，不新增 HTTP 请求
+    trd_calls_after_429 = http_calls["trends"]
+    out_trend_cd = disp.dispatch(
+        "agent_product_research",
+        {"keyword": "pet water fountain", "marketplace": "US", "dimension": "trend"},
+        mode="online",
+        simulation_selected=False,
+        conversation_scope="conv-A",
+    )
+    assert out_trend_cd.status == "error"
+    assert http_calls["trends"] == trd_calls_after_429
+
+    # 4) 底层缓存 TTL 过期后，同会话不得继续复用过期数据，必须重新请求并拿到新值
+    state["price_cents"] = 3999
+    clock.now += 31.0  # 累计 +61s > amazon TTL(60s)
+    out_expired = disp.dispatch(
+        "agent_product_research",
+        {"keyword": "pet water fountain", "marketplace": "US", "dimension": "competitors"},
+        mode="online",
+        simulation_selected=False,
+        conversation_scope="conv-A",
+    )
+    assert out_expired.status == "success"
+    assert out_expired.sources[0]["reused_session_result"] is False
+    assert out_expired.sources[0]["cached"] is False
+    assert http_calls["amazon"] == 3
+    assert out_expired.result["data"]["candidates"][0]["price"] == "39.99"
+
+
 # ---------------------------------------------------------------- ACC-017
 def test_acc017_role_matrix_forged_auth_and_non_course_boundary(tmp_path: Path):
     db = tmp_path / "perm.sqlite3"

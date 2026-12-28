@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -334,8 +336,119 @@ class AgentToolDispatcher:
     """Invoke only the five existing modules, under an explicit simulation gate."""
 
     def __init__(self) -> None:
-        self._online_session_results: dict[tuple[str, str, str], dict[str, Any]] = {}
-        self._online_session_latest: dict[str, tuple[str, str, str]] = {}
+        self._online_session_results: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        self._online_session_latest: dict[str, tuple[str, str, str, str]] = {}
+        self._online_session_stored_at: dict[tuple[str, str, str, str], tuple[float, float]] = {}
+
+    @staticmethod
+    def _online_payload_has_usable_data(payload: Any) -> bool:
+        """纯失败/stop 结果禁止作为会话缓存复用；保留全部成功或部分成功（如 Amazon ok + 趋势 429）。"""
+        if not isinstance(payload, dict):
+            return False
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            return False
+        status = payload.get("status")
+        if status in {"ok", "pending_verification"}:
+            sources = [item for item in (data.get("sources") or []) if isinstance(item, dict)]
+            return not sources or any(item.get("status") == "ok" for item in sources)
+        sources = [item for item in (data.get("sources") or []) if isinstance(item, dict)]
+        has_ok_amazon = (
+            any(item.get("source") == "amazon" and item.get("status") == "ok" for item in sources)
+            and bool(data.get("candidates"))
+        )
+        has_ok_trend = (
+            str(data.get("dimension") or "all").lower() == "trend"
+            and any(item.get("source") == "google_trends" and item.get("status") == "ok" for item in sources)
+        )
+        return has_ok_amazon or has_ok_trend
+
+    def _record_online_session_result(
+        self,
+        conversation_scope: str,
+        session_key: tuple[str, str, str, str],
+        payload: dict[str, Any],
+    ) -> None:
+        from ecommerce_agent_platform.context.product_research.online_controls import (
+            DEFAULT_CACHE_TTLS,
+            get_default_cache,
+        )
+
+        cache = get_default_cache()
+        now = float(cache._wall_clock()) if cache is not None else time.time()
+        sources = [
+            str(item.get("source") or "").strip().lower()
+            for item in ((payload.get("data") or {}).get("sources") or [])
+            if isinstance(item, dict) and item.get("status") == "ok" and item.get("source")
+        ]
+        if cache is None:
+            ttl_seconds = 0.0
+        elif sources:
+            ttl_seconds = min(
+                float(cache._ttls.get(src, DEFAULT_CACHE_TTLS.get(src, 0)))
+                for src in sources
+            )
+        else:
+            ttl_seconds = float(min(DEFAULT_CACHE_TTLS.values()))
+        self._online_session_results[session_key] = json.loads(json.dumps(payload))
+        self._online_session_stored_at[session_key] = (now, ttl_seconds)
+        self._online_session_latest[conversation_scope] = session_key
+
+    def _drop_online_session_entry(
+        self,
+        conversation_scope: str | None,
+        session_key: tuple[str, str, str, str],
+    ) -> None:
+        self._online_session_results.pop(session_key, None)
+        self._online_session_stored_at.pop(session_key, None)
+        if conversation_scope and self._online_session_latest.get(conversation_scope) == session_key:
+            self._online_session_latest.pop(conversation_scope, None)
+
+    def _is_online_session_entry_fresh(
+        self,
+        session_key: tuple[str, str, str, str],
+        payload: dict[str, Any],
+    ) -> bool:
+        """检查会话缓存是否仍为可复用结果且未超过数据源 TTL（只读核查底层 SQLite，不改命中计数）。"""
+        if not self._online_payload_has_usable_data(payload):
+            return False
+        from ecommerce_agent_platform.context.product_research.online_controls import get_default_cache
+
+        cache = get_default_cache()
+        meta = self._online_session_stored_at.get(session_key)
+        if cache is None:
+            return meta is None
+        now = float(cache._wall_clock())
+        if meta is not None:
+            stored_at, ttl_seconds = meta
+            if now - stored_at > ttl_seconds:
+                return False
+        _scope, marketplace, norm_kw, _dimension = session_key
+        ok_sources = [
+            str(item.get("source") or "").strip().lower()
+            for item in ((payload.get("data") or {}).get("sources") or [])
+            if isinstance(item, dict) and item.get("status") == "ok" and item.get("source")
+        ]
+        if ok_sources and cache.db_path.is_file():
+            try:
+                conn = sqlite3.connect(str(cache.db_path), timeout=5.0)
+                try:
+                    for src in ok_sources:
+                        rows = conn.execute(
+                            """
+                            SELECT stored_at, ttl_seconds
+                            FROM online_research_cache
+                            WHERE source = ? AND marketplace = ? AND keyword_norm = ?
+                            """,
+                            (src, marketplace, norm_kw),
+                        ).fetchall()
+                        if rows and all(now - float(r[0]) > float(r[1]) for r in rows):
+                            return False
+                finally:
+                    conn.close()
+            except Exception:
+                return False
+        return True
 
     def latest_online_research(self, conversation_scope: str | None) -> dict[str, Any] | None:
         if not conversation_scope:
@@ -343,7 +456,11 @@ class AgentToolDispatcher:
         key = self._online_session_latest.get(conversation_scope)
         if key is None or key not in self._online_session_results:
             return None
-        return json.loads(json.dumps(self._online_session_results[key]))
+        payload = self._online_session_results[key]
+        if not self._is_online_session_entry_fresh(key, payload):
+            self._drop_online_session_entry(conversation_scope, key)
+            return None
+        return json.loads(json.dumps(payload))
 
     def record_online_research_analysis(
         self,
@@ -479,11 +596,14 @@ class AgentToolDispatcher:
         norm_kw = " ".join(keyword.lower().split())
         session_key = (conversation_scope, marketplace, norm_kw, dimension) if conversation_scope else None
         reused = False
-        if session_key is not None and session_key in self._online_session_results:
-            payload = json.loads(json.dumps(self._online_session_results[session_key]))
+        cached_payload = self._online_session_results.get(session_key) if session_key is not None else None
+        if session_key is not None and cached_payload is not None and self._is_online_session_entry_fresh(session_key, cached_payload):
+            payload = json.loads(json.dumps(cached_payload))
             reused = True
             self._online_session_latest[conversation_scope] = session_key
         else:
+            if session_key is not None and cached_payload is not None:
+                self._drop_online_session_entry(conversation_scope, session_key)
             from ecommerce_agent_platform.interface.web.research_online import handle_online_research
 
             payload = handle_online_research({
@@ -492,9 +612,8 @@ class AgentToolDispatcher:
                 "mode": "online",
                 "dimension": dimension,
             })
-            if session_key is not None and isinstance(payload, dict) and isinstance(payload.get("data"), dict):
-                self._online_session_results[session_key] = json.loads(json.dumps(payload))
-                self._online_session_latest[conversation_scope] = session_key
+            if session_key is not None and self._online_payload_has_usable_data(payload):
+                self._record_online_session_result(conversation_scope, session_key, payload)
         data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
         if isinstance(payload.get("meta"), dict):
             payload["meta"]["reused_session_result"] = reused
