@@ -155,6 +155,8 @@ class Handler(BaseHTTPRequestHandler):
                 from .bootstrap import erp_bootstrap_status
                 self._json(erp_bootstrap_status())
             elif path == "/api/supply-chain/state":
+                if self.workspace:
+                    self.workspace.sync_supply()
                 data = self.supply.state()
                 data["course_auth_enforced"] = bool(self.workspace)
                 data["auth_mode"] = "course_fixed_role" if self.workspace else "demo_unauthenticated_memory"
@@ -165,6 +167,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/course/archive" and self.workspace:
                 self._json(self.workspace.history())
             elif path == "/api/supply-chain/audit":
+                if self.workspace:
+                    self.workspace.sync_supply()
                 self._json(self.supply.audit(params.get("run_id") or None))
             elif path == "/api/profit-reconciliation":
                 self._json(svc.profit_reconciliation(params))
@@ -293,9 +297,38 @@ class Handler(BaseHTTPRequestHandler):
                         return self._json(data["course_review"])
                 if path.startswith("/api/supply-chain/"):
                     with self.supply.lock:
+                        self.workspace.sync_supply()
                         self.workspace.authorize(path, body)
+                        if path == "/api/supply-chain/replenishment":
+                            res = self.supply.replenishment(body)
+                            mode = str(body.get("mode") or body.get("data_mode") or "mock").strip().lower()
+                            if mode == "mock":
+                                self.workspace.record_supply("replenishment", body)
+                            return self._json(res)
+                        if path in ("/api/supply-chain/purchase-orders", "/api/supply-chain/drafts"):
+                            res = self.supply.build_and_submit(body)
+                            self.workspace.record_supply("build_and_submit", body)
+                            return self._json(res)
                         if path == "/api/supply-chain/approvals/decide":
-                            return self._json(self.supply.decide(body))
+                            res = self.supply.decide(body)
+                            self.workspace.record_supply("decide", body)
+                            return self._json(res)
+                        if path == "/api/supply-chain/erp/execute":
+                            res = self.supply.execute_erp(body)
+                            self.workspace.record_supply("execute_erp", body)
+                            return self._json(res)
+                        if path == "/api/supply-chain/arrival":
+                            res = self.supply.course("arrival", body)
+                            self.workspace.record_supply("arrival", body)
+                            return self._json(res)
+                        if path == "/api/supply-chain/reset":
+                            self.supply.reset()
+                            self.workspace.record_supply("reset", {})
+                            return self._json({
+                                "status": "ok",
+                                "message": "供应链演示状态已重置（内存草稿、审批单、模拟 ERP、审计已清空）",
+                                "generation": self.supply.generation,
+                            })
             if path == "/api/product-research":
                 self._json(svc.product_research(body))
             elif path == "/api/product-research/online":

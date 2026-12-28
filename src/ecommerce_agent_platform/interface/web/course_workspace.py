@@ -33,6 +33,8 @@ class ArchiveLedger(InMemoryAuditLedger):
     def append(self, **kwargs):
         with self._lock:
             entry = super().append(**kwargs)
+            if self.workspace._replaying:
+                return entry
             # Free text (including approval comments), SKU and raw identifiers stay in memory.
             event = {k: getattr(entry, k) for k in (
                 "entry_id", "occurred_at", "action_type", "result", "risk_level", "policy_version",
@@ -67,11 +69,76 @@ class Workspace:
                 CREATE TABLE IF NOT EXISTS archive(id INTEGER PRIMARY KEY, batch TEXT, event TEXT);
                 CREATE TABLE IF NOT EXISTS experiments(id INTEGER PRIMARY KEY, scope TEXT UNIQUE, status TEXT);
                 CREATE TABLE IF NOT EXISTS snapshots(ticket TEXT, day TEXT, data TEXT, PRIMARY KEY(ticket,day));
+                CREATE TABLE IF NOT EXISTS supply_journal(id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, payload TEXT NOT NULL);
             """)
+        self._replaying = False
+        self._applied_journal_id = 0
         self.supply = services.SupplyChainRuntime(ledger_factory=lambda: ArchiveLedger(self))
+        self.sync_supply()
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=5)
+
+    def _apply_journal_action(self, action, body):
+        if action == "replenishment":
+            self.supply.replenishment(body)
+        elif action == "build_and_submit":
+            self.supply.build_and_submit(body)
+        elif action == "decide":
+            self.supply.decide(body)
+        elif action == "execute_erp":
+            self.supply.execute_erp(body)
+        elif action == "arrival":
+            self.supply.course("arrival", body)
+        elif action == "reset":
+            self.supply.reset()
+
+    def sync_supply(self):
+        with self.supply.lock:
+            with closing(self.connect()) as db:
+                rows = db.execute(
+                    "SELECT id, action, payload FROM supply_journal WHERE id > ? ORDER BY id ASC",
+                    (self._applied_journal_id,),
+                ).fetchall()
+            if not rows:
+                return
+            self._replaying = True
+            try:
+                for row_id, action, payload_raw in rows:
+                    self._apply_journal_action(action, json.loads(payload_raw))
+                    self._applied_journal_id = row_id
+            finally:
+                self._replaying = False
+
+    def record_supply(self, action, body):
+        stored = dict(body or {})
+        if action == "decide":
+            # Free-text approval comments stay in memory and are not persisted in SQLite.
+            stored = {
+                "approval_id": stored.get("approval_id"),
+                "action": stored.get("action"),
+                "actor_role": stored.get("actor_role"),
+                "note": "已驳回" if stored.get("action") == "reject" and stored.get("note") else "",
+            }
+        elif action == "reset":
+            stored = {}
+        with closing(self.connect()) as db, db:
+            cur = db.execute(
+                "INSERT INTO supply_journal(action, payload) VALUES(?, ?)",
+                (action, json.dumps(stored, ensure_ascii=False)),
+            )
+            new_id = cur.lastrowid
+        if new_id == self._applied_journal_id + 1:
+            self._applied_journal_id = new_id
+        else:
+            # Concurrent cross-process write occurred: rebuild deterministically from journal.
+            self._replaying = True
+            try:
+                self.supply.reset()
+                self._applied_journal_id = 0
+            finally:
+                self._replaying = False
+            self.sync_supply()
 
     def check(self, required, body):
         if (required not in RIGHTS[self.role] or body.get("authorized", True) is not True

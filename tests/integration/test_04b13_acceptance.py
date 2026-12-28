@@ -1060,3 +1060,55 @@ def test_acc017_fr036_planner_buyer_viewer_matrix(tmp_path: Path):
         finally:
             srv.shutdown()
             thread.join()
+
+
+def test_acc017_cross_server_shared_course_db_http_flow(tmp_path: Path):
+    """04-B-13-9：两个独立 HTTP 服务（planner 与 purchase_manager）共用同一 course-db 完成审批与幂等续跑。"""
+    db = tmp_path / "shared_cross_role.sqlite3"
+    with _web_server(db=db, role="planner") as (_port_a, req_planner), \
+         _web_server(db=db, role="purchase_manager") as (_port_b, req_pm):
+        # 1) planner 通过 HTTP 创建待审批采购单
+        st_rep, rep = req_planner("POST", "/api/supply-chain/replenishment", {"sku": "white", "budget_cny": "4000"})
+        assert st_rep == 200
+        st_po, built = req_planner("POST", "/api/supply-chain/purchase-orders", {"run_id": rep["run_id"], "supplier_id": "SUP-STD-01"})
+        assert st_po == 200
+        aid = built["order"]["approval_id"]
+        assert built["order"]["state"] == "PENDING"
+
+        # planner 越权审批必须 403；PENDING 续跑必须被阻断
+        st_p_dec, res_p_dec = req_planner("POST", "/api/supply-chain/approvals/decide", {"approval_id": aid, "action": "approve"})
+        assert st_p_dec == 403 and res_p_dec["error"] == "PermissionDenied"
+        st_p_stop, res_p_stop = req_planner("POST", "/api/supply-chain/erp/execute", {"approval_id": aid})
+        assert st_p_stop == 200 and res_p_stop["status"] == "stop" and res_p_stop["erp_receipt"] is None
+
+        # 2) purchase_manager 通过 HTTP 读取并批准同一单据（不调用任何内部方法）
+        st_b_state, b_state = req_pm("GET", "/api/supply-chain/state")
+        assert st_b_state == 200
+        assert len(b_state["orders"]) == 1
+        assert b_state["orders"][0]["approval_id"] == aid
+        assert b_state["orders"][0]["state"] == "PENDING"
+
+        st_b_app, b_app = req_pm("POST", "/api/supply-chain/approvals/decide", {"approval_id": aid, "action": "approve", "note": "cross-server-secret-note"})
+        assert st_b_app == 200 and b_app["order"]["state"] == "APPROVED"
+
+        # 自由文本审批备注不得落入 archive 存档
+        st_arch, arch = req_pm("GET", "/api/course/archive")
+        assert st_arch == 200 and "cross-server-secret-note" not in json.dumps(arch, ensure_ascii=False)
+
+        # 3) planner 通过 HTTP 续跑，获得模拟 PO 回执
+        st_res, res_exec = req_planner("POST", "/api/supply-chain/erp/execute", {"approval_id": aid})
+        assert st_res == 200 and res_exec["status"] == "ok"
+        po_id = res_exec["erp_receipt"]["po_id"]
+        assert po_id == "SIM-PO-0001"
+
+        # 4) 重复执行不得生成第二张采购单（A/B 两端均为幂等同一张 PO）
+        st_dup_a, dup_a = req_planner("POST", "/api/supply-chain/erp/execute", {"approval_id": aid})
+        st_dup_b, dup_b = req_pm("POST", "/api/supply-chain/erp/execute", {"approval_id": aid})
+        assert st_dup_a == 200 and dup_a["erp_receipt"]["po_id"] == po_id
+        assert st_dup_b == 200 and dup_b["erp_receipt"]["po_id"] == po_id
+
+        _, final_a = req_planner("GET", "/api/supply-chain/state")
+        _, final_b = req_pm("GET", "/api/supply-chain/state")
+        assert len(final_a["orders"]) == 1 and len(final_b["orders"]) == 1
+        assert final_a["orders"][0]["erp_receipt"]["po_id"] == po_id
+        assert final_b["orders"][0]["erp_receipt"]["po_id"] == po_id
