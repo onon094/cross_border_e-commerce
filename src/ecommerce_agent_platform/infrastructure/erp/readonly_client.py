@@ -455,6 +455,58 @@ def _require_sales_orders_scope(params: Mapping[str, str]) -> None:
         )
 
 
+def _filter_sales_orders_by_sku(
+    rows: list[dict[str, Any]], sku: str
+) -> tuple[list[dict[str, Any]], bool]:
+    """对订单 SKU 再做本地精确过滤，避免 ERP 忽略 sku 查询参数时混入别的订单。"""
+    target = str(sku).strip()
+    filtered: list[dict[str, Any]] = []
+    uncertain = False
+    sku_keys = ("sku", "sku_key", "seller_sku", "merchant_sku")
+
+    for row in rows:
+        if not isinstance(row, dict):
+            uncertain = True
+            continue
+        top_values = [str(row[key]).strip() for key in sku_keys if row.get(key) not in (None, "")]
+        line_key = next((key for key in ("item_list", "items") if key in row), None)
+        line_items = row.get(line_key) if line_key is not None else None
+
+        if line_key is not None:
+            if not isinstance(line_items, list):
+                uncertain = True
+                continue
+            matching_items: list[dict[str, Any]] = []
+            has_unidentified_item = False
+            for item in line_items:
+                if not isinstance(item, dict):
+                    has_unidentified_item = True
+                    continue
+                item_values = [str(item[key]).strip() for key in sku_keys if item.get(key) not in (None, "")]
+                if not item_values:
+                    has_unidentified_item = True
+                elif target in item_values:
+                    matching_items.append(item)
+            if matching_items:
+                copied = dict(row)
+                copied[line_key] = matching_items
+                filtered.append(copied)
+                if has_unidentified_item:
+                    uncertain = True
+            elif target in top_values and not line_items:
+                filtered.append(dict(row))
+            elif has_unidentified_item or target in top_values:
+                uncertain = True
+            continue
+
+        if target in top_values:
+            filtered.append(dict(row))
+        else:
+            uncertain = True
+
+    return filtered, uncertain
+
+
 class ErpReadOnlyClient:
     """通用只读教学 ERP 客户端（复用 ErpAuthClient，严格 GET 白名单）。"""
 
@@ -1039,20 +1091,49 @@ class ErpReadOnlyClient:
             max_pages=max_pages,
             max_records=resolved_max_records,
         )
+        result_items = list(page_res.items)
+        completeness = page_res.completeness
+        message = page_res.message
+        reason_code = "partial_pagination" if completeness == "partial" else None
+        upstream_total = page_res.total
+        sku_filter = filters_dict.get("sku_key") or filters_dict.get("sku")
+        sku_filter_uncertain = False
+        if spec.dataset == "sales_orders" and sku_filter is not None:
+            result_items, sku_filter_uncertain = _filter_sales_orders_by_sku(
+                result_items, str(sku_filter)
+            )
+            if sku_filter_uncertain:
+                if completeness == "complete":
+                    reason_code = "sales_orders_sku_filter_unverified"
+                    message = "ERP 订单明细缺少可核对 SKU 的字段，已排除无法确认的记录"
+                else:
+                    message = f"{message or '订单分页不完整'}；ERP 订单明细缺少可核对 SKU 的字段"
+                completeness = "partial"
+            result_total = len(result_items) if completeness == "complete" else None
+        else:
+            result_total = page_res.total
+        meta = {
+            "mode": "erp",
+            "source": source,
+            "updated_at": page_res.updated_at,
+            "completeness": completeness,
+            "is_mock": False,
+            "missing_fields": [],
+            "total": result_total,
+            "pages_fetched": page_res.pages_fetched,
+            "returned_count": len(result_items),
+        }
+        if spec.dataset == "sales_orders" and sku_filter is not None:
+            meta.update(
+                {
+                    "upstream_total": upstream_total,
+                    "sku_filter_applied": True,
+                }
+            )
         return {
-            "status": "ok" if page_res.completeness == "complete" else "pending_verification",
-            "data": _serialize_json_safe(list(page_res.items)),
-            "meta": {
-                "mode": "erp",
-                "source": source,
-                "updated_at": page_res.updated_at,
-                "completeness": page_res.completeness,
-                "is_mock": False,
-                "missing_fields": [],
-                "total": page_res.total,
-                "pages_fetched": page_res.pages_fetched,
-                "returned_count": len(page_res.items),
-            },
-            "reason_code": "partial_pagination" if page_res.completeness == "partial" else None,
-            "message": page_res.message,
+            "status": "ok" if completeness == "complete" else "pending_verification",
+            "data": _serialize_json_safe(result_items),
+            "meta": meta,
+            "reason_code": reason_code,
+            "message": message,
         }

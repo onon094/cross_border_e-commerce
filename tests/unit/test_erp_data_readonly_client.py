@@ -337,6 +337,54 @@ def test_sales_orders_requires_narrow_filter_and_caps_max_records() -> None:
     assert env["meta"]["completeness"] == "complete"
 
 
+def test_sales_orders_sku_filter_is_applied_to_order_items_locally() -> None:
+    upstream_rows = [
+        {
+            "order_sn": "ORDER-1",
+            "item_list": [
+                {"sku": "TARGET-SKU", "quantity": 2},
+                {"sku": "OTHER-SKU", "quantity": 9},
+            ],
+        },
+        {"order_sn": "ORDER-2", "item_list": [{"sku": "OTHER-SKU", "quantity": 4}]},
+    ]
+
+    def sender(req: urllib.request.Request, *, timeout: float, ssl_context: ssl.SSLContext) -> tuple[int, bytes]:
+        # 模拟 ERP 接受 sku 参数但仍返回整个日期范围的订单。
+        return 200, _json_bytes({"items": upstream_rows, "total": len(upstream_rows)})
+
+    client = ErpReadOnlyClient(base_url=BASE_URL, access_token=FAKE_TOKEN, http_sender=sender)
+    result = client.read_dataset(
+        "sales_orders",
+        {"sku_key": "TARGET-SKU", "start_date": "2026-09-01", "end_date": "2026-09-30"},
+    )
+
+    assert result["status"] == "ok"
+    assert result["meta"]["sku_filter_applied"] is True
+    assert result["meta"]["upstream_total"] == 2
+    assert result["meta"]["total"] == 1
+    assert len(result["data"]) == 1
+    assert result["data"][0]["order_sn"] == "ORDER-1"
+    assert result["data"][0]["item_list"] == [{"sku": "TARGET-SKU", "quantity": 2}]
+
+
+def test_sales_orders_sku_filter_marks_unidentifiable_lines_pending() -> None:
+    def sender(req: urllib.request.Request, *, timeout: float, ssl_context: ssl.SSLContext) -> tuple[int, bytes]:
+        return 200, _json_bytes({"items": [{"order_sn": "ORDER-1", "item_list": [{"quantity": 2}]}], "total": 1})
+
+    client = ErpReadOnlyClient(base_url=BASE_URL, access_token=FAKE_TOKEN, http_sender=sender)
+    result = client.read_dataset(
+        "sales_orders",
+        {"sku_key": "TARGET-SKU", "start_date": "2026-09-01", "end_date": "2026-09-30"},
+    )
+
+    assert result["status"] == "pending_verification"
+    assert result["reason_code"] == "sales_orders_sku_filter_unverified"
+    assert result["meta"]["completeness"] == "partial"
+    assert result["meta"]["total"] is None
+    assert result["data"] == []
+
+
 def test_read_dataset_rejects_boolean_limit_and_invalid_ca_bundle() -> None:
     def sender(req: urllib.request.Request, *, timeout: float, ssl_context: ssl.SSLContext) -> tuple[int, bytes]:
         return 200, _json_bytes({"items": [], "total": 0})
