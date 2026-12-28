@@ -326,6 +326,34 @@ def test_acc008_single_tool_trend_and_competitors_and_429(monkeypatch):
     assert full_data["dimension"] == "all"
     assert full_data["executed_steps"] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
 
+    # 7) 04-B-13-3：区分肯定与否定语义（含否定全流程 / 否定九步流程 / 肯定九步覆盖模型误传 trend）
+    neg_cases = [
+        ("n1", "只查美国站 pet water fountain 的趋势，不要全流程", "all", {"amazon": 0, "trends": 1}, "trend", [2]),
+        ("n2", "只查美国站 pet water fountain 的竞品和趋势，不做九步流程", "all", {"amazon": 1, "trends": 1}, "trend_competitors", [2, 4]),
+        ("n3", "执行美国站 pet water fountain 的完整九步选品调研", "trend", {"amazon": 1, "trends": 1}, "all", [1, 2, 3, 4, 5, 6, 7, 8, 9]),
+    ]
+    for cid, prompt, model_dim, expected_counts, expected_dim, expected_steps in neg_cases:
+        counts["amazon"] = counts["trends"] = 0
+        trend_mode["value"] = "ok"
+        replies = [{
+            "role": "assistant", "content": None,
+            "tool_calls": [{"id": f"c-{cid}", "type": "function", "function": {
+                "name": "agent_product_research",
+                "arguments": json.dumps({"keyword": "pet water fountain", "marketplace": "US", "dimension": model_dim}),
+            }}],
+        }]
+        if expected_dim == "all":
+            replies.append({"role": "assistant", "content": "已完成完整九步调研。"})
+        resp_neg = AgentOrchestrator(
+            client=_ScriptedLLM(replies), dispatcher=AgentToolDispatcher(), external_modes=True,
+        ).handle_turn(prompt, conversation_id=f"acc008-{cid}", mode="online")
+        assert counts == expected_counts, f"{cid}: expected {expected_counts}, got {counts}"
+        assert resp_neg.tool_calls[0].arguments["dimension"] == expected_dim
+        neg_data = resp_neg.tool_calls[0].result["data"]
+        assert neg_data["dimension"] == expected_dim
+        assert neg_data["executed_steps"] == expected_steps
+        assert [s["index"] for s in neg_data["steps"]] == expected_steps
+
 
 # ---------------------------------------------------------------- ACC-009
 def test_acc009_general_qa_and_missing_keyword_clarification():

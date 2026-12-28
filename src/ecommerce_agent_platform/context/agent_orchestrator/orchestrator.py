@@ -176,8 +176,17 @@ _FOLLOWUP_RESEARCH_REF_RE = re.compile(
 )
 _ONLY_TREND_RE = re.compile(r"(?:只查|仅查|单独查|只看|仅看).{0,64}(?:搜索趋势|热度趋势|趋势)", re.IGNORECASE)
 _ONLY_COMPETITORS_RE = re.compile(r"(?:只查|仅查|单独查|只看|仅看).{0,64}(?:竞品|商品列表|候选商品)", re.IGNORECASE)
+_NEGATED_SCOPE_TERMS = (
+    r"(?:完整九步流程|全部九步流程|完整九步|全部九步|九步流程|完整调研|全面调研|全部维度|全流程"
+    r"|搜索趋势|热度趋势|商品列表|候选商品|竞品|利润|九步|趋势)"
+)
 _NEGATED_COMPETITOR_RE = re.compile(
-    r"(?:不做|不查|不看|不含|不要|不跑|不算|忽略|跳过|排除)\s*(?:搜索趋势|热度趋势|商品列表|候选商品|竞品|利润|九步|趋势)(?:\s*(?:和|与|及|、|或)\s*(?:搜索趋势|热度趋势|商品列表|候选商品|竞品|利润|九步|趋势))*(?:分析|测算|调研|流程)?",
+    rf"(?:不做|不查|不看|不含|不要(?:做|查|看|跑)?|不跑|不算|不用|不必|无需|忽略|跳过|排除)\s*{_NEGATED_SCOPE_TERMS}"
+    rf"(?:\s*(?:和|与|及|、|或)\s*{_NEGATED_SCOPE_TERMS})*(?:分析|测算|调研|流程)?",
+    re.IGNORECASE,
+)
+_FULL_FLOW_RE = re.compile(
+    r"(?:完整九步|全部九步|九步流程|完整调研|全面调研|全部维度|全流程)",
     re.IGNORECASE,
 )
 
@@ -186,9 +195,9 @@ def _infer_single_research_dimension(user_message: str) -> str | None:
     text = (user_message or "").strip()
     if not text:
         return None
-    if re.search(r"(?:完整九步|全部九步|九步流程|完整调研|全面调研|全部维度|全流程)", text):
-        return None
     cleaned = _NEGATED_COMPETITOR_RE.sub(" ", text)
+    if _FULL_FLOW_RE.search(cleaned):
+        return "all"
     has_restrict = bool(re.search(r"(?:只查|仅查|单独查|只看|仅看)", cleaned))
     has_trend = bool(re.search(r"(?:搜索趋势|热度趋势|趋势)", cleaned))
     has_comp = bool(re.search(r"(?:竞品|商品列表|候选商品)", cleaned))
