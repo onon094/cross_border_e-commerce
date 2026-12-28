@@ -338,7 +338,37 @@ class AgentToolDispatcher:
     def __init__(self) -> None:
         self._online_session_results: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         self._online_session_latest: dict[str, tuple[str, str, str, str]] = {}
-        self._online_session_stored_at: dict[tuple[str, str, str, str], tuple[float, float]] = {}
+        self._online_session_stored_at: dict[
+            tuple[str, str, str, str], tuple[float, dict[str, float]]
+        ] = {}
+
+    @staticmethod
+    def _read_source_cache_rows(
+        cache: Any,
+        marketplace: str,
+        norm_kw: str,
+        ok_sources: list[str],
+    ) -> dict[str, list[tuple[float, float]]]:
+        """只读读取底层 SQLite 缓存条目 (stored_at, ttl_seconds)，不改动命中/未命中计数。"""
+        out: dict[str, list[tuple[float, float]]] = {}
+        if cache is None or not ok_sources or not cache.db_path.is_file():
+            return out
+        conn = sqlite3.connect(str(cache.db_path), timeout=5.0)
+        try:
+            for src in ok_sources:
+                rows = conn.execute(
+                    """
+                    SELECT stored_at, ttl_seconds
+                    FROM online_research_cache
+                    WHERE source = ? AND marketplace = ? AND keyword_norm = ?
+                    """,
+                    (src, marketplace, norm_kw),
+                ).fetchall()
+                if rows:
+                    out[src] = [(float(r[0]), float(r[1])) for r in rows]
+        finally:
+            conn.close()
+        return out
 
     @staticmethod
     def _online_payload_has_usable_data(payload: Any) -> bool:
@@ -376,22 +406,35 @@ class AgentToolDispatcher:
 
         cache = get_default_cache()
         now = float(cache._wall_clock()) if cache is not None else time.time()
+        _scope, marketplace, norm_kw, _dimension = session_key
         sources = [
             str(item.get("source") or "").strip().lower()
             for item in ((payload.get("data") or {}).get("sources") or [])
             if isinstance(item, dict) and item.get("status") == "ok" and item.get("source")
         ]
+        expiries: list[float] = []
+        recorded_versions: dict[str, float] = {}
         if cache is None:
-            ttl_seconds = 0.0
+            expires_at = now
         elif sources:
-            ttl_seconds = min(
-                float(cache._ttls.get(src, DEFAULT_CACHE_TTLS.get(src, 0)))
-                for src in sources
-            )
+            try:
+                src_rows = self._read_source_cache_rows(cache, marketplace, norm_kw, sources)
+            except Exception:
+                src_rows = {}
+            for src in sources:
+                rows = src_rows.get(src)
+                if rows:
+                    row_stored_at, row_ttl = max(rows, key=lambda r: r[0])
+                    expiries.append(row_stored_at + row_ttl)
+                    recorded_versions[src] = row_stored_at
+                else:
+                    ttl = float(cache._ttls.get(src, DEFAULT_CACHE_TTLS.get(src, 0)))
+                    expiries.append(now + ttl)
+            expires_at = min(expiries)
         else:
-            ttl_seconds = float(min(DEFAULT_CACHE_TTLS.values()))
+            expires_at = now + float(min(DEFAULT_CACHE_TTLS.values()))
         self._online_session_results[session_key] = json.loads(json.dumps(payload))
-        self._online_session_stored_at[session_key] = (now, ttl_seconds)
+        self._online_session_stored_at[session_key] = (expires_at, recorded_versions)
         self._online_session_latest[conversation_scope] = session_key
 
     def _drop_online_session_entry(
@@ -409,7 +452,7 @@ class AgentToolDispatcher:
         session_key: tuple[str, str, str, str],
         payload: dict[str, Any],
     ) -> bool:
-        """检查会话缓存是否仍为可复用结果且未超过数据源 TTL（只读核查底层 SQLite，不改命中计数）。"""
+        """检查会话缓存是否继承原始数据源采集有效期且底层缓存未被更新。"""
         if not self._online_payload_has_usable_data(payload):
             return False
         from ecommerce_agent_platform.context.product_research.online_controls import get_default_cache
@@ -419,9 +462,10 @@ class AgentToolDispatcher:
         if cache is None:
             return meta is None
         now = float(cache._wall_clock())
+        recorded_versions: dict[str, float] = {}
         if meta is not None:
-            stored_at, ttl_seconds = meta
-            if now - stored_at > ttl_seconds:
+            expires_at, recorded_versions = meta
+            if now > expires_at:
                 return False
         _scope, marketplace, norm_kw, _dimension = session_key
         ok_sources = [
@@ -431,23 +475,17 @@ class AgentToolDispatcher:
         ]
         if ok_sources and cache.db_path.is_file():
             try:
-                conn = sqlite3.connect(str(cache.db_path), timeout=5.0)
-                try:
-                    for src in ok_sources:
-                        rows = conn.execute(
-                            """
-                            SELECT stored_at, ttl_seconds
-                            FROM online_research_cache
-                            WHERE source = ? AND marketplace = ? AND keyword_norm = ?
-                            """,
-                            (src, marketplace, norm_kw),
-                        ).fetchall()
-                        if rows and all(now - float(r[0]) > float(r[1]) for r in rows):
-                            return False
-                finally:
-                    conn.close()
+                src_rows = self._read_source_cache_rows(cache, marketplace, norm_kw, ok_sources)
             except Exception:
                 return False
+            for src in ok_sources:
+                rows = src_rows.get(src)
+                if not rows:
+                    continue
+                if all(now > r[0] + r[1] for r in rows):
+                    return False
+                if src in recorded_versions and max(r[0] for r in rows) != recorded_versions[src]:
+                    return False
         return True
 
     def latest_online_research(self, conversation_scope: str | None) -> dict[str, Any] | None:

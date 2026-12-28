@@ -831,6 +831,78 @@ def test_acc023_session_cache_error_no_reuse_and_ttl_expiry(tmp_path: Path, monk
     assert out_expired.result["data"]["candidates"][0]["price"] == "39.99"
 
 
+def test_acc023_multi_session_cache_expiry_sync(tmp_path: Path, monkeypatch):
+    """04-B-13-7：B 在 t=50 命中缓存须继承 t=0 的原始过期时刻；t=61 A 重采 39.99 后 B 再查须得 39.99 且无第三次网络采集。"""
+    import ecommerce_agent_platform.context.product_research.online_controls as online_controls
+
+    clock = _FakeClock()
+    t0 = clock.now
+    cache = OnlineResearchCache(
+        db_path=tmp_path / "sync_cache.sqlite3",
+        ttls={"amazon": 60, "google_trends": 120},
+        wall_clock=clock,
+    )
+    limiter = SourceRateLimiter({"amazon": 0.0, "google_trends": 0.0}, clock=clock, sleeper=clock.sleep)
+    monkeypatch.setattr(online_controls, "get_default_cache", lambda: cache)
+
+    state = {"price_cents": 2999}
+    http_calls = {"amazon": 0}
+
+    def fake_opener(request, timeout=15.0):
+        url = request.full_url
+        http_calls["amazon"] += 1
+        cents = state["price_cents"]
+        html = _FAKE_AMAZON_HTML.replace(
+            '29<span class="a-price-decimal">.</span></span><span class="a-price-fraction">99</span>',
+            f'{cents // 100}<span class="a-price-decimal">.</span></span><span class="a-price-fraction">{cents % 100:02d}</span>',
+        )
+        return _FakeResp(html, 200, url)
+
+    real_handle = handle_online_research
+
+    def wired_handle(payload, amazon_crawler=None, trends_provider=None):
+        return real_handle(
+            payload,
+            amazon_crawler=providers.AmazonSearchCrawler(rate_limiter=limiter, cache=cache, opener=fake_opener),
+            trends_provider=providers.GoogleTrendsProvider(rate_limiter=limiter, cache=cache, opener=fake_opener),
+        )
+
+    monkeypatch.setattr(
+        "ecommerce_agent_platform.interface.web.research_online.handle_online_research",
+        wired_handle,
+    )
+
+    disp = AgentToolDispatcher()
+    # t=0: A 首次采集 29.99
+    a0 = disp.dispatch("agent_product_research", {"keyword": "pet water fountain", "marketplace": "US", "dimension": "competitors"}, mode="online", simulation_selected=False, conversation_scope="conv-A")
+    assert a0.result["data"]["candidates"][0]["price"] == "29.99"
+    assert http_calls["amazon"] == 1
+
+    # t=50: B 命中底层缓存 29.99（须继承 t=0+60 的有效期）
+    clock.now = t0 + 50.0
+    b50 = disp.dispatch("agent_product_research", {"keyword": "pet water fountain", "marketplace": "US", "dimension": "competitors"}, mode="online", simulation_selected=False, conversation_scope="conv-B")
+    assert b50.result["data"]["candidates"][0]["price"] == "29.99"
+    assert b50.sources[0]["cached"] is True
+    assert b50.sources[0]["reused_session_result"] is False
+    assert http_calls["amazon"] == 1
+
+    # t=61: A 过期重采 39.99（第 2 次网络采集）
+    state["price_cents"] = 3999
+    clock.now = t0 + 61.0
+    a61 = disp.dispatch("agent_product_research", {"keyword": "pet water fountain", "marketplace": "US", "dimension": "competitors"}, mode="online", simulation_selected=False, conversation_scope="conv-A")
+    assert a61.result["data"]["candidates"][0]["price"] == "39.99"
+    assert a61.sources[0]["reused_session_result"] is False
+    assert a61.sources[0]["cached"] is False
+    assert http_calls["amazon"] == 2
+
+    # t=61: B 再查须取得更新后的 39.99，且复用底层缓存不产生第 3 次网络采集
+    b61 = disp.dispatch("agent_product_research", {"keyword": "pet water fountain", "marketplace": "US", "dimension": "competitors"}, mode="online", simulation_selected=False, conversation_scope="conv-B")
+    assert b61.result["data"]["candidates"][0]["price"] == "39.99"
+    assert b61.sources[0]["reused_session_result"] is False
+    assert b61.sources[0]["cached"] is True
+    assert http_calls["amazon"] == 2
+
+
 # ---------------------------------------------------------------- ACC-017
 def test_acc017_role_matrix_forged_auth_and_non_course_boundary(tmp_path: Path):
     db = tmp_path / "perm.sqlite3"
