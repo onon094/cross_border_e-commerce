@@ -1112,3 +1112,131 @@ def test_acc017_cross_server_shared_course_db_http_flow(tmp_path: Path):
         assert len(final_a["orders"]) == 1 and len(final_b["orders"]) == 1
         assert final_a["orders"][0]["erp_receipt"]["po_id"] == po_id
         assert final_b["orders"][0]["erp_receipt"]["po_id"] == po_id
+
+
+def test_acc017_concurrent_two_process_replenishment_no_collision(tmp_path: Path):
+    """04-B-13-10：双独立进程并发试算（白4000 vs 白6000、白240 vs 红72）连测三轮不串单、重启后保持一致。"""
+    import concurrent.futures
+
+    env = dict(os.environ, PYTHONPATH=str(SRC))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def start_proc(db_path: Path, role: str):
+        proc = subprocess.Popen(
+            [sys.executable, "-X", "utf8", "-c",
+             "import sys; from ecommerce_agent_platform.interface.web.server import make_server; "
+             "s = make_server('127.0.0.1', 0, course_db=sys.argv[1], course_role=sys.argv[2]); "
+             "print(s.server_port, flush=True); s.serve_forever()",
+             str(db_path), role],
+            cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        port_line = proc.stdout.readline().strip()
+        assert port_line.isdigit(), f"failed to start {role}: {proc.stderr.read()}"
+        return proc, int(port_line)
+
+    def stop_proc(proc):
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    def http_call(port: int, method: str, path: str, body: dict[str, Any] | None = None):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        r = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}", data=data,
+            headers={"Content-Type": "application/json"}, method=method,
+        )
+        try:
+            resp = opener.open(r, timeout=15)
+        except urllib.error.HTTPError as exc:
+            resp = exc
+        with resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    # A) 连续三轮：white(4000 超预算) 与 white(6000 未超预算) 屏障并发试算 + 按原编号并发建单 + 重启核对
+    for round_idx in range(1, 4):
+        db = tmp_path / f"concurrent_budget_r{round_idx}.sqlite3"
+        pa, port_a = start_proc(db, "planner")
+        pb, port_b = start_proc(db, "purchase_manager")
+        try:
+            barrier = threading.Barrier(2)
+
+            def post_rep(port: int, sku: str, budget: str):
+                barrier.wait(timeout=10)
+                return http_call(port, "POST", "/api/supply-chain/replenishment", {"sku": sku, "budget_cny": budget})
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                fa = pool.submit(post_rep, port_a, "white", "4000")
+                fb = pool.submit(post_rep, port_b, "white", "6000")
+                (sa, ra), (sb, rb) = fa.result(), fb.result()
+
+            assert sa == 200 and sb == 200
+            assert ra["run_id"] != rb["run_id"], f"round {round_idx}: collided {ra['run_id']}"
+            assert {ra["run_id"], rb["run_id"]} == {"REQ-0001", "REQ-0002"}
+
+            barrier2 = threading.Barrier(2)
+
+            def post_po(port: int, run_id: str):
+                barrier2.wait(timeout=10)
+                return http_call(port, "POST", "/api/supply-chain/purchase-orders", {"run_id": run_id, "supplier_id": "SUP-STD-01"})
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                fa2 = pool.submit(post_po, port_a, ra["run_id"])
+                fb2 = pool.submit(post_po, port_b, rb["run_id"])
+                (sa2, oa), (sb2, ob) = fa2.result(), fb2.result()
+
+            assert sa2 == 200 and sb2 == 200
+            assert oa["order"]["approval_id"] != ob["order"]["approval_id"]
+            assert oa["order"]["run_id"] == ra["run_id"]
+            assert ob["order"]["run_id"] == rb["run_id"]
+
+            for port in (port_a, port_b):
+                _, st = http_call(port, "GET", "/api/supply-chain/state")
+                by_run = {o["run_id"]: o for o in st["orders"]}
+                assert len(by_run) == 2
+                o_4000 = by_run[ra["run_id"]]
+                o_6000 = by_run[rb["run_id"]]
+                assert o_4000["total_amount_cny"] == "4800.00" and o_4000["budget_cny"] == "4000" and o_4000["over_budget"] is True
+                assert o_6000["total_amount_cny"] == "4800.00" and o_6000["budget_cny"] == "6000" and o_6000["over_budget"] is False
+        finally:
+            stop_proc(pa)
+            stop_proc(pb)
+
+        # 重启后核对对应关系不变
+        pr, port_r = start_proc(db, "viewer")
+        try:
+            _, st_r = http_call(port_r, "GET", "/api/supply-chain/state")
+            by_run_r = {o["run_id"]: o for o in st_r["orders"]}
+            assert len(by_run_r) == 2
+            assert by_run_r[ra["run_id"]]["budget_cny"] == "4000" and by_run_r[ra["run_id"]]["over_budget"] is True
+            assert by_run_r[rb["run_id"]]["budget_cny"] == "6000" and by_run_r[rb["run_id"]]["over_budget"] is False
+        finally:
+            stop_proc(pr)
+
+    # B) 连续三轮：white(240件) 与 red(72件) 屏障并发试算
+    for round_idx in range(1, 4):
+        db = tmp_path / f"concurrent_sku_r{round_idx}.sqlite3"
+        pa, port_a = start_proc(db, "planner")
+        pb, port_b = start_proc(db, "purchase_manager")
+        try:
+            barrier = threading.Barrier(2)
+
+            def post_sku(port: int, sku: str, budget: str):
+                barrier.wait(timeout=10)
+                return http_call(port, "POST", "/api/supply-chain/replenishment", {"sku": sku, "budget_cny": budget})
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                fa = pool.submit(post_sku, port_a, "white", "10000")
+                fb = pool.submit(post_sku, port_b, "red", "10000")
+                (sa, ra), (sb, rb) = fa.result(), fb.result()
+
+            assert sa == 200 and sb == 200
+            assert ra["run_id"] != rb["run_id"]
+            assert ra["calculation"]["suggested_qty"] == 240 and rb["calculation"]["suggested_qty"] == 72
+        finally:
+            stop_proc(pa)
+            stop_proc(pb)

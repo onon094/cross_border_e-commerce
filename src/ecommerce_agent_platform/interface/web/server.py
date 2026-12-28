@@ -296,7 +296,7 @@ class Handler(BaseHTTPRequestHandler):
                         data = self.workspace.ads(module_data.advertising_operations(args), body, body["action"])
                         return self._json(data["course_review"])
                 if path.startswith("/api/supply-chain/"):
-                    with self.supply.lock:
+                    with self.workspace.cross_process_lock(), self.supply.lock:
                         self.workspace.sync_supply()
                         self.workspace.authorize(path, body)
                         if path == "/api/supply-chain/replenishment":

@@ -1,9 +1,18 @@
 """Loopback-only practice workspace. All writes here are local simulations."""
+import errno
 import json
+import os
 import sqlite3
-from contextlib import closing
+import sys
+import time
+from contextlib import closing, contextmanager
 from datetime import date
 from uuid import uuid4
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 from ecommerce_agent_platform.context.advertising_operations.funnel import calculate_funnel, read_funnel_records
 from ecommerce_agent_platform.control_plane.infrastructure.memory_audit_ledger import InMemoryAuditLedger
@@ -73,11 +82,46 @@ class Workspace:
             """)
         self._replaying = False
         self._applied_journal_id = 0
+        self._lock_path = f"{self.path}.supply.lock"
         self.supply = services.SupplyChainRuntime(ledger_factory=lambda: ArchiveLedger(self))
         self.sync_supply()
 
+    @contextmanager
+    def cross_process_lock(self, timeout: float = 30.0):
+        """Serialize mutating supply-chain operations across OS processes sharing course-db."""
+        fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR)
+        locked = False
+        try:
+            if sys.platform == "win32":
+                deadline = time.monotonic() + timeout
+                while True:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.01)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = True
+            yield
+        finally:
+            if locked:
+                try:
+                    if sys.platform == "win32":
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(fd)
+
     def connect(self):
-        return sqlite3.connect(self.path, timeout=5)
+        return sqlite3.connect(self.path, timeout=15)
 
     def _apply_journal_action(self, action, body):
         if action == "replenishment":
