@@ -493,6 +493,128 @@ def test_acc010_cli_web_parity_and_repl_commands():
         assert needle in out
 
 
+def test_acc010_cli_online_profit_params_no_default_pollution(monkeypatch):
+    """04-B-13-5：online 模式禁止自动填入售价30/费用15/目标利润6/实际报价8，仅透传显式参数并与 Web 一致。"""
+    class FakeAmazon:
+        def __init__(self, **kwargs):
+            self.last_error = None
+            self.last_error_code = ERROR_OK
+            self.last_http_status = 200
+            self.last_retry_after_seconds = None
+            self.last_cached = False
+            self.last_collected_at = "2026-12-28T01:00:00+00:00"
+            self.last_elapsed_ms = 5
+            self.last_dependency_missing = None
+
+        def search(self, keyword, marketplace="US", limit=10):
+            return [{
+                "asin": "B0DEMO9991", "title": "Stainless Pet Fountain", "brand": "Demo",
+                "price_cents": 2999, "currency": "USD", "rating": "4.5", "review_count": 320,
+                "rank": 1, "url": "https://www.amazon.com/dp/B0DEMO9991",
+                "collected_at": self.last_collected_at,
+            }]
+
+    class FakeTrends:
+        def __init__(self, **kwargs):
+            self.last_error = None
+            self.last_error_code = ERROR_OK
+            self.last_http_status = 200
+            self.last_retry_after_seconds = None
+            self.last_cached = False
+            self.last_collected_at = "2026-12-28T01:00:00+00:00"
+            self.last_elapsed_ms = 5
+            self.last_dependency_missing = None
+
+        def fetch(self, keyword, marketplace="US", timeframe="12m"):
+            return {
+                "keyword": keyword,
+                "data": [{"date": f"2026-{m:02d}-01", "value": 50 + m * 2} for m in range(1, 13)],
+                "direction": "上行", "growth": "0.35", "yoy_growth": None,
+                "peak_months": [{"month": "2026-12", "value": 74}],
+                "source": "google_trends_test", "collected_at": self.last_collected_at,
+                "data_timestamp": self.last_collected_at,
+            }
+
+    monkeypatch.setattr(providers, "AmazonSearchCrawler", FakeAmazon)
+    monkeypatch.setattr(providers, "GoogleTrendsProvider", FakeTrends)
+
+    profit_keys = ("sale_price", "fees_total", "target_profit", "actual_quote")
+    cases = [
+        ("none", [], {}, "pending_verification", None, None),
+        (
+            "partial",
+            ["--sale-price", "35.00", "--fees-total", "12.00"],
+            {"sale_price": "35.00", "fees_total": "12.00"},
+            "pending_verification",
+            None,
+            None,
+        ),
+        (
+            "full",
+            ["--sale-price", "35.00", "--fees-total", "12.00", "--target-profit", "8.00", "--actual-quote", "14.00"],
+            {"sale_price": "35.00", "fees_total": "12.00", "target_profit": "8.00", "actual_quote": "14.00"},
+            "ok",
+            "15.00",
+            "9.00",
+        ),
+    ]
+    with _web_server() as (_port, req):
+        for label, cli_extra, web_extra, expected_profit_status, expect_max_sub, expect_net_sub in cases:
+            captured_bodies: list[dict[str, Any]] = []
+
+            def spy_research(body: dict[str, Any]) -> dict[str, Any]:
+                captured_bodies.append(dict(body))
+                return web_services.product_research(body)
+
+            buf = io.StringIO()
+            rc = product_cli.main(
+                ["--mode", "online", "--keyword", "pet water fountain", "--marketplace", "US", "--format", "json", *cli_extra],
+                research_fn=spy_research,
+                stdout=buf,
+            )
+            assert rc == 0, f"{label}: rc={rc}"
+            assert len(captured_bodies) == 1
+            sent = captured_bodies[0]
+            for pk in profit_keys:
+                if pk in web_extra:
+                    assert sent[pk] == web_extra[pk], f"{label}: missing {pk}"
+                else:
+                    assert pk not in sent, f"{label}: leaked default {pk}={sent.get(pk)!r}"
+
+            cli_res = json.loads(buf.getvalue())
+            web_status, web_res = req("POST", "/api/product-research", {
+                "mode": "online", "keyword": "pet water fountain", "marketplace": "US", **web_extra,
+            })
+            assert web_status == 200
+            assert cli_res["status"] == web_res["status"] == "pending_verification"
+            assert cli_res["data"]["profit"] == web_res["data"]["profit"]
+            assert cli_res["data"]["score"] == web_res["data"]["score"]
+            assert cli_res["data"]["recommendation"] == web_res["data"]["recommendation"] == "待核实"
+            assert cli_res["data"]["profit"]["status"] == expected_profit_status
+            if expect_max_sub is None:
+                assert cli_res["data"]["profit"]["max_purchase_price"] is None
+                assert cli_res["data"]["profit"]["net_profit"] is None
+            else:
+                assert expect_max_sub in cli_res["data"]["profit"]["max_purchase_price"]
+                assert expect_net_sub in cli_res["data"]["profit"]["net_profit"]
+
+    # mock 模式保留原有默认值（30/15/6/8）
+    mock_bodies: list[dict[str, Any]] = []
+    buf_mock = io.StringIO()
+    rc_mock = product_cli.main(
+        ["--mode", "mock", "--keyword", "pet water fountain", "--marketplace", "US", "--dataset", "normal", "--format", "json"],
+        research_fn=lambda b: (mock_bodies.append(dict(b)) or web_services.product_research(b)),
+        stdout=buf_mock,
+    )
+    assert rc_mock == 0
+    assert {k: mock_bodies[0][k] for k in profit_keys} == {
+        "sale_price": "30.00", "fees_total": "15.00", "target_profit": "6.00", "actual_quote": "8.00",
+    }
+    mock_res = json.loads(buf_mock.getvalue())
+    assert mock_res["profit_view"]["max_purchase_price"] == "9.00"
+    assert mock_res["profit_view"]["net_profit"] == "7.00"
+
+
 # ---------------------------------------------------------------- ACC-023
 def test_acc023_cache_hit_counting_isolation_ttl_and_session_security(tmp_path: Path):
     clock = _FakeClock()

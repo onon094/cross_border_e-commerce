@@ -37,10 +37,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="单工具查询维度（trend / competitors / market）或 all 完整九步",
     )
     parser.add_argument("--dataset", choices=("normal", "missing"), default="normal")
-    parser.add_argument("--sale-price", dest="sale_price", default="30.00")
-    parser.add_argument("--fees-total", dest="fees_total", default="15.00")
-    parser.add_argument("--target-profit", dest="target_profit", default="6.00")
-    parser.add_argument("--actual-quote", dest="actual_quote", default="8.00")
+    parser.add_argument("--sale-price", dest="sale_price", default=None, help="售价（mock 缺省 30.00；online 仅显式传入）")
+    parser.add_argument("--fees-total", dest="fees_total", default=None, help="非采购费用合计（mock 缺省 15.00；online 仅显式传入）")
+    parser.add_argument("--target-profit", dest="target_profit", default=None, help="目标利润（mock 缺省 6.00；online 仅显式传入）")
+    parser.add_argument("--actual-quote", dest="actual_quote", default=None, help="实际报价（mock 缺省 8.00；online 仅显式传入）")
     parser.add_argument("--session-id", dest="session_id", default=None)
     parser.add_argument("--format", dest="output_format", choices=("markdown", "json"), default="markdown")
     parser.add_argument("--repl", action="store_true", help="启动交互式命令行（支持 /help /tools /clear /cache /exit）")
@@ -136,10 +136,10 @@ def _run_once(
         body["session_id"] = args.session_id
     if args.mode == "mock":
         body["dataset"] = args.dataset
-        body["sale_price"] = args.sale_price
-        body["fees_total"] = args.fees_total
-        body["target_profit"] = args.target_profit
-        body["actual_quote"] = args.actual_quote
+        body["sale_price"] = "30.00" if args.sale_price in (None, "") else args.sale_price
+        body["fees_total"] = "15.00" if args.fees_total in (None, "") else args.fees_total
+        body["target_profit"] = "6.00" if args.target_profit in (None, "") else args.target_profit
+        body["actual_quote"] = "8.00" if args.actual_quote in (None, "") else args.actual_quote
     else:
         for key, attr in (
             ("sale_price", "sale_price"),
