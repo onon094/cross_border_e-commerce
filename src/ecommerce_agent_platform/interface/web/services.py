@@ -88,6 +88,7 @@ from ecommerce_agent_platform.control_plane.infrastructure.memory_audit_ledger i
 from ecommerce_agent_platform.infrastructure.erp.mock_writer import MockErpPurchaseOrderWriter  # noqa: E402
 from ecommerce_agent_platform.infrastructure.erp.validator import MockErpPurchaseValidator  # noqa: E402
 
+from .supply_course import PolicyReplay, arrival, golden_cases  # noqa: E402
 from .serialize import to_jsonable  # noqa: E402
 
 DEFAULT_DIMS = {"市场需求": "80", "趋势": "70", "竞争": "65", "利润": "75", "供应链": "70"}
@@ -637,6 +638,7 @@ class SupplyChainRuntime:
         self.draft_repo = InMemoryReplenishmentDraftRepository()
         repl = ReplenishmentSimulationService(draft_repository=self.draft_repo, snapshot_repository=snap_repo)
         self.supplier_repo = JsonMockSupplierRepository()
+        self.ledger = InMemoryAuditLedger()
         self.workflow = SupplyChainMvpWorkflowService(
             replenishment_service=repl,
             po_repository=InMemoryPurchaseOrderRepository(),
@@ -644,8 +646,9 @@ class SupplyChainRuntime:
             erp_writer=MockErpPurchaseOrderWriter(
                 MockErpPurchaseValidator(self.supplier_repo.erp_supplier_master_ids())
             ),
-            audit_ledger=InMemoryAuditLedger(),
+            audit_ledger=self.ledger,
         )
+        self.policy_replay = PolicyReplay(self.ledger)
         self.seq = 0
         self.runs: dict[str, dict[str, Any]] = {}
         self.orders: list[dict[str, Any]] = []
@@ -682,6 +685,10 @@ class SupplyChainRuntime:
         budget = _decimal(body.get("budget_cny"), "预算上限")
         with self.lock:
             snap = self._snapshot(sku, dataset)
+            return self.simulate_snapshot(snap, dataset, sku, budget)
+
+    def simulate_snapshot(self, snap, dataset, sku, budget):
+        with self.lock:
             run_id = self._next_run()
             cmd = SimulateReplenishmentCommand(
                 idempotency_key=run_id,
@@ -1503,6 +1510,8 @@ class SupplyChainRuntime:
                 existing = next((o for o in self.orders if o["approval_id"] == submitted.approval_id), None)
                 if existing is None:
                     order = {
+                        "lead_days": entry.lead_time_days,
+                        "arrival": None,
                         "approval_id": submitted.approval_id,
                         "run_id": run_id,
                         "sku_key": built.purchase_order.sku_key,
@@ -1563,6 +1572,8 @@ class SupplyChainRuntime:
             res = self.workflow.execute_mock_erp(run_id, str(approval_id))
             if order is not None and res.erp_receipt is not None:
                 order["erp_receipt"] = to_jsonable(res.erp_receipt)
+                if order["arrival"] is None and res.erp_receipt.po_id and order["lead_days"] is not None:
+                    order["arrival"] = arrival(order["erp_receipt"], order["lead_days"])
             return {
                 "status": res.status,
                 "message": res.message,
@@ -1571,10 +1582,50 @@ class SupplyChainRuntime:
                 "audit": [to_jsonable(a) for a in self.workflow.get_audit_trail(run_id)],
             }
 
+    def course(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
+        if body.get("mode") != "mock":
+            raise ApiError("课程工具仅支持模拟模式")
+        if action == "cases":
+            return golden_cases(SupplyChainRuntime())
+        with self.lock:
+            if type(body.get("generation")) is not int or body["generation"] != self.generation:
+                raise ApiError("演示状态已重置，请刷新后重试", 409)
+            try:
+                if action == "policy":
+                    return self.policy_replay.run(body)
+                if action != "arrival":
+                    raise ApiError("未知课程操作")
+                order = next((o for o in self.orders if o["approval_id"] == body.get("approval_id")
+                              and o["run_id"] == body.get("run_id")), None)
+                if not order or not order["arrival"] or self._order_view(order)["state"] != "EXECUTED":
+                    raise ApiError("当前批次没有已执行的模拟采购单", 409)
+                receipt = order["erp_receipt"]
+                if receipt["po_id"] != body.get("po_id"):
+                    raise ApiError("模拟回执与当前单据不一致", 409)
+                day = str(body.get("observed_on", ""))
+                if len(day) != 10:
+                    raise ApiError("请输入有效观察日")
+                updated = arrival(receipt, order["lead_days"], day)
+                previous = order["arrival"]
+                if updated["observed_on"] < previous["observed_on"]:
+                    raise ApiError("不能倒退已记录的模拟观察日")
+                if updated != previous:
+                    self.ledger.append(
+                        run_id=order["run_id"], actor_role="planner", action_type="mock_arrival",
+                        object_ref=receipt["po_id"], approval_id=order["approval_id"], po_id=receipt["po_id"],
+                        before_state=previous["status"], after_state=updated["status"], result="ok",
+                        reason=f"模拟观察日 {day}，预计到货 {updated['eta']}，未写入库存",
+                    )
+                    order["arrival"] = updated
+                return dict(updated)
+            except ValueError as exc:
+                raise ApiError(str(exc)) from exc
+
     def state(self) -> dict[str, Any]:
         with self.lock:
             return {
                 "generation": self.generation,
+                "policy_replay": self.policy_replay.view(),
                 "orders": [self._order_view(o) for o in self.orders],
                 "run_ids": list(self.workflow.list_run_ids()),
                 "audit": [to_jsonable(a) for a in self.workflow.get_all_audit_entries()],

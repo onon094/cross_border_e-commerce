@@ -116,9 +116,16 @@ def assess_risk_level(
     if amount <= Decimal("0"):
         raise ValueError(f"采购动作金额必须大于 0（当前输入：{amount_cny!r}），禁止默认按 LOW 放行")
 
-    if amount > MEDIUM_MAX_INCLUSIVE_CNY:
+    return purchase_risk(amount, LOW_MAX_EXCLUSIVE_CNY, MEDIUM_MAX_INCLUSIVE_CNY, over_budget=over_budget)
+
+
+def purchase_risk(amount: Decimal, low: Decimal, high: Decimal, *, over_budget: bool) -> RiskLevel:
+    """Shared threshold boundaries for policy replay and the default purchase policy."""
+    if not (amount > 0 and 0 < low < high):
+        raise ValueError("金额和审批起点必须为正，两个阈值必须递增")
+    if amount > high:
         return RiskLevel.HIGH
-    if amount >= LOW_MAX_EXCLUSIVE_CNY:
+    if amount >= low:
         return RiskLevel.MEDIUM
     # D-2026-1226-01：小额超预算强制至少按 MEDIUM 处理，杜绝低风险自动放行。
     if over_budget:

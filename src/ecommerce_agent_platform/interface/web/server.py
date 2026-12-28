@@ -297,6 +297,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(svc.SUPPLY.decide(body))
             elif path == "/api/supply-chain/erp/execute":
                 self._json(svc.SUPPLY.execute_erp(body))
+            elif path in ("/api/supply-chain/cases", "/api/supply-chain/policy", "/api/supply-chain/arrival"):
+                self._json(svc.SUPPLY.course(path.rsplit("/", 1)[1], body))
             elif path == "/api/supply-chain/reset":
                 with svc.SUPPLY.lock:
                     svc.SUPPLY.reset()

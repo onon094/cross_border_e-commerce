@@ -67,7 +67,9 @@ def test_walkthrough_46_items_match_prd_ch17_and_split_live_status():
     assert by_id["ACC-039"]["target"] == "cs?tab=message&ticket=CS-0008&wk=ACC-039"
     assert by_id["ACC-044"]["target"] == "cs?tab=message&ticket=CS-0009&wk=ACC-044"
     assert by_id["ACC-045"]["target"] == "cs?tab=message&ticket=CS-0010&wk=ACC-045"
-    assert by_id["ACC-018"]["st"] == "未实现"
+    for item, tab in (("ACC-012", "cases"), ("ACC-016", "e2e"), ("ACC-018", "policy")):
+        assert by_id[item]["st"] == "接入"
+        assert by_id[item]["target"] == f"supply?tab={tab}&data_mode=mock&wk={item}"
     assert by_id["ACC-033"]["st"] == "示例"
     assert "<th>真实源现状</th>" in js
     assert "liveTag(r.live)" in js
@@ -83,7 +85,7 @@ def test_supply_chain_4900_swap_6000_route_replay_reject_e2e_and_audit():
     e2e_src = js[js.index("function renderSupplyE2ETab()"):js.index("function renderSupplyPolicyTab()")]
     assert "PO-2026-0001" not in e2e_src
     assert "SUP-STD-01" not in e2e_src
-    assert "待接入（暂无模拟或真实到货数据）" in e2e_src
+    assert "暂无可核实的模拟到货记录" in e2e_src
 
     # 真实内存运行时：4900 预算初算 AUTO -> 换快交期 SUP-FAST-02 -> 5040 (+140) PENDING -> 批准 -> 执行 SIM-PO-0001 -> 重放复用
     rt = services.SupplyChainRuntime()
@@ -172,7 +174,7 @@ console.log(JSON.stringify({{ prev, e2eExec, e2eRej, audHigh, audDate, audMed, s
     assert out["e2eExec"]["isExecuted"] is True
     assert out["e2eExec"]["poId"] == "SIM-PO-0001"
     assert any("SIM-PO-0001" in n["label"] for n in out["e2eExec"]["nodes"])
-    assert any("待接入" in n["label"] for n in out["e2eExec"]["nodes"])
+    assert any("待核实" in n["label"] for n in out["e2eExec"]["nodes"])
     assert out["e2eRej"]["isRejected"] is True
     assert out["e2eRej"]["isExecuted"] is False
     assert out["e2eRej"]["nodes"][3]["cls"] == "bad"

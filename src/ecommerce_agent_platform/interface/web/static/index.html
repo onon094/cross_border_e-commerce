@@ -257,13 +257,13 @@ const WALKTHROUGH_ITEMS = [
   { id:"ACC-009", mod:"选品", name:"通用问答", st:"待验证", live:"待真机", page:"chat", expect:"能够对非工具类问题给出合理回答。", gap:"需在 /chat/ 逐句验收问答边界，确保不误调业务工具。" },
   { id:"ACC-010", mod:"跨端与权限", name:"交互界面（CLI 与 Web）", st:"另验", live:"另验", page:"walkthrough", unimpl:true, expect:"CLI 与 Web 界面均可正常使用且同题一致。", gap:"CLI 入口需在命令行单独验收，单看网页不能签收。" },
   { id:"ACC-011", mod:"供应链", name:"补货数量计算", st:"接入", live:"缺字段", page:"supply", target:"supply?tab=replenish&sku=white&budget=4000.00&wk=ACC-011", expect:"主场景净缺口 230 → 建议 240 件、货值 4,800 CNY。", gap:"模拟主例通过；真实 ERP 补货缺上市日、活动/缺货标记与在途可用日。" },
-  { id:"ACC-012", mod:"供应链", name:"停止条件", st:"接入", live:"缺字段", page:"supply", target:"supply?tab=replenish&ds=missing&wk=ACC-012", expect:"能够正确停止并返回停止原因（8 类金样全 PASS）。", gap:"页面仅直达缺销量阻断；其余 7 类异常需在单测核对，待补页面预设（超预算按 D-2026-1226-01 转审）。" },
+  { id:"ACC-012", mod:"供应链", name:"停止条件", st:"接入", live:"缺字段", page:"supply", target:"supply?tab=cases&data_mode=mock&wk=ACC-012", expect:"运行八类金样并核对停止原因。", gap:"隔离模拟，超预算保量转审。" },
   { id:"ACC-013", mod:"供应链", name:"供应商评分", st:"接入", live:"缺字段", page:"supply", target:"supply?tab=suppliers&wk=ACC-013", expect:"推荐价高交期短供应商并说明理由（课程称 SUP-B）。", gap:"已接后端推荐 SUP-FAST-02 与理由展示；课程 SUP-B 无显式映射，真实 ERP 报价字段未齐。" },
   { id:"ACC-014", mod:"供应链", name:"采购订单", st:"接入", live:"不写入", page:"supply", target:"supply?tab=orders&wk=ACC-014", expect:"能够创建 PO 并流转审批。", gap:"模拟内存状态机已跑通建单、送审、批准与驳回；重启清空，严禁真实 ERP 写入。" },
   { id:"ACC-015", mod:"供应链", name:"ERP 写入", st:"接入", live:"不写入", page:"supply", target:"supply?tab=e2e&wk=ACC-015", expect:"能够幂等写入并返回模拟 PO 号（实际回执 SIM-PO-0001）。", gap:"批准前禁执行，批准后真实模拟回执 SIM-PO-0001（非课程示意 PO-2026-0001）；严禁真实采购。" },
-  { id:"ACC-016", mod:"供应链", name:"供应链闭环", st:"示例", live:"未接", page:"supply", target:"supply?tab=e2e&wk=ACC-016", expect:"能够端到端跑通并跟踪到货。", gap:"进度已动态绑定当前 run_id / approval_id / 模拟回执，但到货跟踪（含模拟到货状态）尚未实现。" },
+  { id:"ACC-016", mod:"供应链", name:"供应链闭环", st:"接入", live:"未接", page:"supply", target:"supply?tab=e2e&data_mode=mock&wk=ACC-016", expect:"试算、审批、模拟采购至到货。", gap:"基于模拟回执和交期推进观察日，未接真实入库。" },
   { id:"ACC-017", mod:"跨端与权限", name:"权限控制", st:"另验", live:"缺鉴权", page:"approvals", expect:"越权操作抛 PermissionDenied。", gap:"模拟抽屉验证了未授权/非待审角色 stop 拦截；真实多用户登录鉴权与 PermissionDenied 契约待接。" },
-  { id:"ACC-018", mod:"供应链", name:"策略版本", st:"未实现", live:"未实现", page:"supply", target:"supply?tab=policy&wk=ACC-018", unimpl:true, expect:"同一金额可跨版本复算为不同风险档。", gap:"审计已记录 policy_version（sc-policy-v1.0），但缺少策略版本切换接口与跨版本复算。" },
+  { id:"ACC-018", mod:"供应链", name:"策略版本", st:"接入", live:"未接", page:"supply", target:"supply?tab=policy&data_mode=mock&wk=ACC-018", expect:"同一金额跨版本复算不同风险档。", gap:"登记、切换、回滚仅影响模拟复算。" },
   { id:"ACC-019", mod:"供应链", name:"审计看板", st:"接入", live:"内存态", page:"supply", target:"supply?tab=audit&wk=ACC-019", expect:"能够多维过滤与聚合统计。", gap:"页面已接入角色、结果、风险档、日期范围筛选与匹配聚合统计；服务端持久化审计待补。" },
   { id:"ACC-020", mod:"选品", name:"外部服务异常", st:"接入", live:"受阻", page:"research", target:"research?data_mode=online&wk=ACC-020", expect:"数据源不可用时能正确降级（空结构 + 说明），不崩溃。", gap:"降级保护已生效不伪造模拟数据；真实 Google Trends 线上遇 429 限流（见真实源列）。" },
   { id:"ACC-021", mod:"选品", name:"单工具失败", st:"接入", live:"部分", page:"research", target:"research?data_mode=online&wk=ACC-021", expect:"单个工具失败不中断整体 Pipeline。", gap:"在线模式已保留 Amazon 成功结果并单列失败数据源。" },
@@ -971,6 +971,7 @@ async function loadPage(){
     }
     await loadResearchGuarded();
   }
+  else if (S.page === "supply" && ["policy","cases"].includes(S.scTab)) await loadScState();
   else if (S.page === "supply") await loadSupply();
   else if (S.page === "profit") await loadProfit();
   else if (S.page === "ads") await loadAds();
@@ -1450,9 +1451,10 @@ function renderSupply(){
   let html = taskBar("supply", "供应链与补货", "查询 " + (S.scSkuKey || "MY-DEMO-R001-BL-S") + " 的可用库存和仓库");
   html += subTabsHtml("supply", S.scTab, [
     ["inventory","查库存"], ["replenish","试算补货"], ["suppliers","供应商与计划"],
-    ["orders","采购执行与审批"], ["e2e","端到端进度"], ["policy","策略版本"], ["audit","审计看板"]
+    ["orders","采购执行与审批"], ["e2e","端到端进度"], ["cases","八类金样"], ["policy","策略版本"], ["audit","审计看板"]
   ]);
   if (S.scTab === "inventory") return html + renderSupplyInventoryTab();
+  if (S.scTab === "cases") return html + renderCourseCases();
   if (S.scTab === "policy") return html + renderSupplyPolicyTab();
   if (S.scTab === "e2e") return html + renderSupplyE2ETab();
   if (S.scTab === "audit") return html + renderSupplyAuditTab();
@@ -1741,7 +1743,7 @@ function buildSupplyE2EModel(supplyData, orders, selectedId){
         { label:"4. 人工审批（未送审）", cls:"" },
         { label:"5. 执行模拟写入", cls:"" },
         { label:"6. 模拟回执（暂无）", cls:"" },
-        { label:"7. 到货跟踪（待接入）", cls:"" }
+        { label:"7. 到货跟踪（待核实）", cls:"" }
       ]
     };
   }
@@ -1759,7 +1761,7 @@ function buildSupplyE2EModel(supplyData, orders, selectedId){
         { label:"4. 人工审批（未送审）", cls:"" },
         { label:"5. 执行模拟写入（禁止推进）", cls:"" },
         { label:"6. 模拟回执（暂无）", cls:"" },
-        { label:"7. 到货跟踪（待接入）", cls:"" }
+        { label:"7. 到货跟踪（待核实）", cls:"" }
       ]
     };
   }
@@ -1783,7 +1785,7 @@ function buildSupplyE2EModel(supplyData, orders, selectedId){
       cls: isExecuted ? "done" : (isApproved ? "cur" : (isRejected ? "bad" : "")) },
     { label: isExecuted ? ("6. 模拟回执 " + poId + (receipt && receipt.reused ? "（幂等复用）" : "")) : (state === "EXECUTED" ? "6. 模拟回执（缺失待核实）" : "6. 模拟回执（暂无）"),
       cls: isExecuted ? "done" : (state === "EXECUTED" ? "bad" : "") },
-    { label:"7. 到货跟踪（待接入）", cls:"" }
+    { label:"7. 到货跟踪（待核实）", cls:"" }
   ];
   return { viewMode:"current", order, poId, receipt, state, nodes, isExecuted, isRejected, isPending, isApproved, isStopped:false, stopReason:null, staleSelection, runId, skuKey };
 }
@@ -1808,7 +1810,7 @@ function buildHistoricalOrderE2EModel(order){
       cls: isExecuted ? "done" : (isApproved ? "cur" : (isRejected ? "bad" : "")) },
     { label: isExecuted ? ("6. 模拟回执 " + poId + (receipt && receipt.reused ? "（幂等复用）" : "")) : (state === "EXECUTED" ? "6. 模拟回执（缺失待核实）" : "6. 模拟回执（暂无）"),
       cls: isExecuted ? "done" : (state === "EXECUTED" ? "bad" : "") },
-    { label:"7. 到货跟踪（待接入）", cls:"" }
+    { label:"7. 到货跟踪（待核实）", cls:"" }
   ];
   return { viewMode:"history", order, poId, receipt, state, nodes, isExecuted, isRejected, isPending, isApproved, isStopped:false, stopReason:null, staleSelection:false, runId:order.run_id || null, skuKey:order.sku_key || null };
 }
@@ -1823,6 +1825,11 @@ function renderSupplyE2ETab(){
   const staleSelectedId = !!(!stateFailed && S.scE2eId && !selectedHist);
   const m = viewingHistory ? buildHistoricalOrderE2EModel(selectedHist) : buildSupplyE2EModel(supplyData, rawOrders, null);
   const o = m.order;
+  const tracking = m.isExecuted && o && o.arrival && o.arrival.is_mock ? o.arrival : null;
+  if (tracking){
+    const done = tracking.status === "arrived";
+    m.nodes[m.nodes.length-1] = {label:done?"7. 模拟已到货":"7. 预计到货 "+tracking.eta, cls:done?"done":"cur"};
+  }
   const showSelector = !stateFailed && rawOrders.length > 0 && (rawOrders.length > 1 || rawOrders[0].run_id !== curRunId);
   const headBadge = viewingHistory
     ? '<span class="tag example">历史单据（只读）</span>'
@@ -1847,22 +1854,84 @@ function renderSupplyE2ETab(){
         '<dt>审批单号</dt><dd class="mono">' + esc(o.approval_id) + '</dd>' +
         '<dt>供应商 / 金额</dt><dd>' + esc(o.supplier_id) + ' · ' + esc(thousands(o.total_amount_cny)) + ' CNY（预算 ' + esc(thousands(o.budget_cny)) + ' CNY' + (o.over_budget ? "，超 " + esc(thousands(o.over_budget_amount_cny)) + " CNY" : "") + '）</dd>' +
         '<dt>模拟 PO 回执</dt><dd>' + (m.isExecuted ? ('<span class="mono">' + esc(m.poId) + '</span> · ' + esc(fmtTime(m.receipt && m.receipt.occurred_at)) + (m.receipt && m.receipt.reused ? "（幂等复用）" : "")) : (m.isRejected ? '<span class="unk">已驳回，禁止生成回执</span>' : '<span class="unk">尚未执行</span>')) + '</dd>' +
-        '<dt>到货跟踪</dt><dd><span class="unk">待接入（暂无模拟或真实到货数据）</span></dd>' +
+        '<dt>到货跟踪</dt><dd>' + (tracking ?
+          '模拟下单 ' + esc(tracking.ordered_on) + ' · 交期 ' + esc(tracking.lead_days) + ' 天 · 预计到货 ' + esc(tracking.eta) +
+          '<br>截至 ' + esc(tracking.observed_on) + (tracking.status === "arrived" ? ' 模拟已到货' : ' 模拟在途') + '，未写入真实库存。' +
+          (!viewingHistory && S.dataMode === "mock" && tracking.status === "scheduled" ?
+            '<div class="btn-row"><label>模拟观察日 <input type="date" id="courseDay" min="'+esc(tracking.observed_on)+'" value="'+esc(tracking.eta)+'"></label>'+
+            '<button class="btn sm" data-course="arrival" data-approval="'+esc(o.approval_id)+'" data-run="'+esc(o.run_id)+'" data-po="'+esc(m.poId)+'">推进模拟日期</button></div>' : '')
+          : '<span class="unk">暂无可核实的模拟到货记录</span>') + '</dd>' +
       '</dl>' : '<div class="callout info mb">' + (m.state === "NO_RUN" ? "暂无当前试算结果，请先在「试算补货」执行试算；不会自动展示历史单据。" : ('当前批次 <span class="mono">' + esc(m.runId || "—") + '</span>（SKU <span class="mono">' + esc(m.skuKey || "—") + '</span>）尚未建单，无旧供应商、审批单或模拟回执。')) + '</div>')) +
     (m.isRejected ? '<div class="callout stop mb">该审批单已被驳回，流程已终止，禁止执行模拟写入，也不会显示为已完成。</div>' : "") +
     '<div class="btn-row">' +
       (viewingHistory ? '<button class="btn primary sm" type="button" data-e2e-back="1">返回当前试算</button>' : '') +
       (o ? '<button class="btn' + (viewingHistory ? "" : " primary") + ' sm" type="button" data-open-apr="' + esc(o.approval_id) + '">打开' + (viewingHistory ? "历史单" : "当前单") + '详情</button>' : (!m.isStopped && m.state !== "NO_RUN" ? '<button class="btn primary sm" type="button" data-subtab="supply" data-val="suppliers">去选供应商建单</button>' : '')) +
       '<button class="btn sm" type="button" data-page="approvals">打开审批中心</button>' +
-      '<button class="btn sm" type="button" data-open-unimpl="supply-arrival">到货跟踪缺口说明</button>' +
+      '<button class="btn sm" type="button" data-open-unimpl="supply-arrival">真实物流接入说明</button>' +
     '</div></div></section>';
 }
+const course = {busy:false, amount:"4800.00", cases:null, result:null};
 function renderSupplyPolicyTab(){
-  return '<section class="card"><div class="card-h"><h2>策略版本切换</h2><span class="tag unimpl">○ 功能未实现</span></div><div class="card-b">' +
-    '<p><b>功能目标（ACC-018）：</b>切换不同审批与风控策略版本，实时复算同一笔采购金额的风险分档与审批路径。</p>' +
-    '<div class="callout pv mt-sm">! 当前缺失：审计已输出策略版本 <code>sc-policy-v1.0</code>，但后端尚无策略版本切换与跨版本复算接口（超预算按 D-2026-1226-01）。</div>' +
-    '<div class="btn-row mt"><button class="btn primary" type="button" disabled>切换策略版本并复算（未实现）</button>' +
-    '<button class="btn" type="button" data-open-unimpl="supply-policy">查看缺口详情</button></div></div></section>';
+  const state = LIVE.scState;
+  if (S.dataMode !== "mock") return '<div class="callout info">请选择「课程样例 / 模拟」后再练习。复算不改变采购审批规则。</div>';
+  if (!state || !state.policy_replay) return '<div class="callout info">当前服务未提供课程复算，请确认使用新版预览服务。</div>';
+  const v = state.policy_replay;
+  const result = course.result && course.result.generation === state.generation ? course.result : null;
+  const tiers = {low:"低风险 · 自动",medium:"中风险 · 采购经理",high:"高风险 · 多级审批"};
+  const rows = v.versions.map(x=>{
+    const r = result && result.rows.find(y=>y.version===x.version);
+    return '<tr><td>'+esc(x.version)+(x.version===v.active?' <span class="tag ok">当前复算版</span>':'')+'</td><td>'+esc(x.low)+'</td><td>'+esc(x.high)+'</td><td>'+esc(r?tiers[r.risk]:"—")+'</td><td>'+
+      (x.version===v.active?"—":'<button class="btn sm" data-course="switch" data-version="'+esc(x.version)+'">切换到此版</button>')+'</td></tr>';
+  }).join("");
+  return '<section class="card"><div class="card-h"><h2>同一笔采购，在不同版本下怎么审批？</h2><span class="tag example">模拟复算</span></div><div class="card-b">'+
+    '<p>仅比较金额门槛，切换或回滚只影响复算工作区。采购使用原有审批策略，超预算至少转人工。</p>'+
+    '<div class="input-row"><label class="field">采购金额（CNY）<input id="courseAmount" inputmode="decimal" value="'+esc(course.amount)+'"></label><button class="btn primary" data-course="compare">对比全部版本</button></div>'+
+    (result?'<p class="callout info">本次复算 '+esc(result.amount)+' CNY · '+esc(result.run_id)+' · 结果已记入模拟审计</p>':'<p>试试 4,800 元，对比 demo-v1 与 demo-v2。</p>')+
+    '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>版本</th><th>人工审批起点</th><th>超过此金额多级审批</th><th>复算结果</th><th>切换 / 回滚</th></tr></thead><tbody>'+rows+'</tbody></table></div>'+
+    '<details class="mt"><summary>登记新版本</summary><div class="input-row"><label class="field">版本名称<input id="courseVersion" placeholder="demo-v3" maxlength="32"></label><label class="field">人工审批起点<input id="courseLow" inputmode="decimal"></label><label class="field">多级审批分界<input id="courseHigh" inputmode="decimal" value="500000"></label><button class="btn" data-course="register">登记并复算</button></div></details>'+
+    '<p class="note">可切回已登记版本，旧记录保留原版本。重置演示或重启服务将清空本次登记。</p></div></section>';
+}
+function renderCourseCases(){
+  if (S.dataMode !== "mock") return '<div class="callout info">八类金样仅在课程样例模式运行。</div>';
+  if (!LIVE.scState || !LIVE.scState.policy_replay) return '<div class="callout info">当前服务尚未加载课程工具，请检查预览服务。</div>';
+  const d = course.cases;
+  return '<section class="card"><div class="card-h"><h2>八类补货金样</h2><button class="btn primary" data-course="cases">'+(d?'重新验证':'运行全部案例')+'</button></div><div class="card-b">'+
+    '<p>使用独立模拟账本，运行补货、审批与重复采购检查。不会修改当前订单或真实库存。</p>'+
+    (d?'<h3>通过 '+esc(d.passed)+' / '+d.rows.length+'</h3><div class="tbl-wrap"><table class="tbl"><thead><tr><th>场景</th><th>预期</th><th>实算</th><th>结果</th></tr></thead><tbody>'+
+    d.rows.map(x=>'<tr><td>'+esc(x.name)+'</td><td>'+esc(x.expected)+'</td><td>'+esc(x.actual)+'</td><td>'+stag(x.passed?'ok':'stop',x.passed?'通过':'需核对')+'</td></tr>').join("")+'</tbody></table></div>':'')+'</div></section>';
+}
+async function runCourse(button){
+  if (course.busy || S.dataMode !== "mock") return;
+  const action = button.dataset.course;
+  const generation = LIVE.scState && LIVE.scState.generation;
+  const payload = {mode:"mock",generation,action};
+  let path = action;
+  if (action === "arrival"){
+    Object.assign(payload,{approval_id:button.dataset.approval,run_id:button.dataset.run,po_id:button.dataset.po,observed_on:$("#courseDay").value});
+  } else if (action !== "cases"){
+    path = "policy";
+    course.amount = $("#courseAmount").value.trim();
+    payload.amount = course.amount;
+    payload.version = button.dataset.version;
+    if (action === "register"){
+      payload.version = $("#courseVersion").value.trim();
+      payload.low = $("#courseLow").value.trim();
+      payload.high = $("#courseHigh").value.trim();
+    }
+  }
+  course.busy = true;
+  button.disabled = true;
+  try {
+    const data = await apiPost("/api/supply-chain/"+path,payload);
+    if (S.dataMode !== "mock") return;
+    if (path === "cases") course.cases = data;
+    else {
+      if (path === "policy") course.result = {...data,generation};
+      await loadScState();
+    }
+    render();
+  } catch (e){ toast(e.message); }
+  finally { course.busy=false; button.disabled=false; }
 }
 function filterAndAggregateAudit(all, f){
   const role = f.role || "all", result = f.result || "all", level = f.level || "all";
@@ -2686,7 +2755,7 @@ function renderDrawer(){
 }
 function openUnimplModal(key){
   const map = {
-    "supply-policy": { title:"策略版本切换（未实现）", goal:"按 ACC-018 切换策略版本复算同一笔金额的风险分档与审批路径。", missing:"后端缺少策略版本 CRUD 与切换接口，当前以代码常量维护。" },
+
     "supply-arrival": { title:"真实物流到货回写（未实现）", goal:"将真实 ERP 物流轨迹与入库状态回写到端到端采购进度。", missing:"当前 ERP 接入仅限只读演示，尚未打通真实采购单与收货事件。" },
     "ACC-010": { title:"Web 与 CLI 双端运行（另验）", goal:"验证同一选品问题在 Web 与命令行终端均可用且结果一致。", missing:"CLI 运行证据需在终端单独采集，网页无法代签。" }
   };
@@ -2741,7 +2810,8 @@ async function downloadFrom(url, fallbackName, headers){
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   return true;
 }
-async function switchMode(nextMode){
+function resetModeState(nextMode){
+  course.result = course.cases = null;
   Object.keys(REQ_SEQ).forEach(k => { REQ_SEQ[k] += 1; });
   S.dataMode = nextMode;
   S.scSkuKey = ""; S.scWarehouse = ""; S.scSafetyDays = ""; S.scSupplier = null; S.scSupplierRunId = null; S.scE2eId = "";
@@ -2757,6 +2827,9 @@ async function switchMode(nextMode){
   S.errMsg = { profit:null, ads:null };
   S.lastQuery = { research:null, supply:null, profit:null, ads:null };
   S.staleFlag = {};
+}
+async function switchMode(nextMode){
+  resetModeState(nextMode);
   if (LIVE.on){
     if (nextMode === "erp") await loadErpStatus();
     await loadPage();
@@ -2771,7 +2844,10 @@ function applyRouteTarget(raw){
   const params = new URLSearchParams(qs || "");
   if (params.get("ds") === "missing") S.ds = "missing";
   else if (params.get("ds") === "normal") S.ds = "normal";
-  if (["mock","erp","import","online"].includes(params.get("data_mode"))) S.dataMode = params.get("data_mode");
+  const requestedMode = params.get("data_mode");
+  if (["mock","erp","import","online"].includes(requestedMode) && requestedMode !== S.dataMode){
+    resetModeState(requestedMode);
+  }
   if (params.get("walk") === "1" || params.get("wk")) S.walkMode = true;
   S.wkFocus = params.get("wk") || null;
   const tab = params.get("tab");
@@ -2843,6 +2919,7 @@ document.addEventListener("submit", (e) => {
 document.addEventListener("click", async (e) => {
   const t = e.target.closest("button, tr, .apr, #overlay, #sideBackdrop, #unimplModal");
   if (!t) return;
+  if (t.dataset.course){ await runCourse(t); return; }
   if (t.id === "menuBtn"){ S.sideOpen = !S.sideOpen; renderNav(); return; }
   if (t.id === "sideBackdrop"){ S.sideOpen = false; renderNav(); return; }
   if (t.id === "walkToggle" || t.id === "sideWalkToggle"){ S.walkMode = !S.walkMode; renderNav(); renderTop(); render(); toast(S.walkMode ? "已开启走查模式" : "已退出走查模式"); return; }
@@ -2898,7 +2975,9 @@ document.addEventListener("click", async (e) => {
   }
   if (t.dataset.subtab){
     const map = { research:"rTab", supply:"scTab", profit:"pfTab", ads:"adTab", cs:"csTab" };
+    const leavingCourse = t.dataset.subtab === "supply" && ["policy","cases"].includes(S.scTab);
     S[map[t.dataset.subtab]] = t.dataset.val;
+    if (leavingCourse && !LIVE.supply && ["replenish","suppliers"].includes(t.dataset.val)) await loadSupply();
     render();
     return;
   }
