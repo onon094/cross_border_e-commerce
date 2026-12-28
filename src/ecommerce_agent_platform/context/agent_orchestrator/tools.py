@@ -77,6 +77,11 @@ _TOOLS: tuple[dict[str, Any], ...] = (
                     "keyword": {"type": "string"},
                     "marketplace": {"type": "string"},
                     "as_of": {"type": "string", "description": "ISO 日期 YYYY-MM-DD"},
+                    "dimension": {
+                        "type": "string",
+                        "enum": ["all", "trend", "competitors", "market"],
+                        "description": "查询维度：trend 仅查搜索趋势，competitors 仅查竞品，market 仅查市场概览，all 完整九步",
+                    },
                 },
                 "required": ["keyword"],
                 "additionalProperties": False,
@@ -169,6 +174,8 @@ def tool_definitions(mode: str | None = None, *, external_modes: bool = False) -
             fn["description"] = (
                 "在线调研指定关键词的 Amazon 搜索结果（US 站）及 Google Trends 相对热度。"
                 "当前为已授权的 online 模式，无需 simulation_selected，可直接调用。"
+                "若用户明确只查单一维度（如只查搜索趋势、不做竞品和利润分析），必须传入 dimension=\"trend\"；"
+                "若只查竞品传 dimension=\"competitors\"；仅查市场概览传 dimension=\"market\"；完整调研传 dimension=\"all\"。"
                 "若部分数据源受限（如趋势 HTTP 429），会保留已采集的 Amazon 商品、价格、来源与采集时间，"
                 "并明确标注趋势缺失、不做综合推荐；绝不要建议改用模拟数据代替真实数据。"
                 "仅只读查询不下单，不推断销量、不编造利润。"
@@ -176,6 +183,7 @@ def tool_definitions(mode: str | None = None, *, external_modes: bool = False) -
         elif mode == "mock":
             fn["description"] = (
                 "运行指定关键词的离线模拟选品分析。当前为用户主动选择的模拟模式，"
+                "支持 dimension=trend/competitors/market 单工具查询或 all 完整九步；"
                 "结果必须标明为模拟数据；不联网、不下单，供应商仅为线索。"
             )
         elif mode in {"erp", "import"}:
@@ -288,7 +296,12 @@ def required_fields(tool_name: str, arguments: Mapping[str, Any]) -> tuple[str, 
             required = ("ticket_id",)
         elif operation == "return_metrics":
             required = ("store_id", "sku_key", "period_start", "period_end")
-    return tuple(field for field in required if field not in arguments or arguments[field] in (None, ""))
+    return tuple(
+        field for field in required
+        if field not in arguments
+        or arguments[field] in (None, "")
+        or (isinstance(arguments[field], str) and not arguments[field].strip())
+    )
 
 
 def needs_simulation_selection(tool_name: str, arguments: Mapping[str, Any], mode: str = "mock") -> bool:
@@ -454,8 +467,16 @@ class AgentToolDispatcher:
                 reason_code="missing_keyword",
             )
         marketplace = str(arguments.get("marketplace") or "US").strip().upper()
+        dimension = str(arguments.get("dimension") or "all").strip().lower()
+        if dimension not in {"all", "trend", "competitors", "market"}:
+            return self._error_outcome(
+                f"dimension 仅允许 all/trend/competitors/market，收到 {dimension!r}",
+                mode=mode,
+                source="online:product_research",
+                reason_code="invalid_dimension",
+            )
         norm_kw = " ".join(keyword.lower().split())
-        session_key = (conversation_scope, marketplace, norm_kw) if conversation_scope else None
+        session_key = (conversation_scope, marketplace, norm_kw, dimension) if conversation_scope else None
         reused = False
         if session_key is not None and session_key in self._online_session_results:
             payload = json.loads(json.dumps(self._online_session_results[session_key]))
@@ -468,6 +489,7 @@ class AgentToolDispatcher:
                 "keyword": keyword,
                 "marketplace": marketplace,
                 "mode": "online",
+                "dimension": dimension,
             })
             if session_key is not None and isinstance(payload, dict) and isinstance(payload.get("data"), dict):
                 self._online_session_results[session_key] = json.loads(json.dumps(payload))
@@ -500,8 +522,12 @@ class AgentToolDispatcher:
             any(item.get("source") == "amazon" and item.get("status") == "ok" for item in sources_raw)
             and bool(data.get("candidates"))
         )
-        if payload.get("status") in {"ok", "pending_verification"}:
-            status = "success"
+        has_ok_trend = (
+            dimension == "trend"
+            and any(item.get("source") == "google_trends" and item.get("status") == "ok" for item in sources_raw)
+        )
+        if payload.get("status") in {"ok", "pending_verification"} or has_ok_trend:
+            status = "success" if payload.get("status") == "ok" else "pending_verification"
         elif has_ok_amazon:
             # Amazon 实时/缓存成功而趋势等源受限时，保留商品卡、采集时间与来源，不做综合推荐
             data["recommendation"] = "待核实"
@@ -753,12 +779,14 @@ class AgentToolDispatcher:
         if not keyword:
             raise ValueError("keyword 不能为空")
         as_of = arguments.get("as_of") or date.today().isoformat()
+        dimension = str(arguments.get("dimension") or "all").strip().lower()
         result = run_research(
             ResearchInput(
                 keyword=keyword,
                 marketplace=arguments.get("marketplace", "US").upper(),
                 as_of=as_of,
                 online=False,
+                dimension=dimension,
             )
         )
         statuses = getattr(result, "statuses", [])

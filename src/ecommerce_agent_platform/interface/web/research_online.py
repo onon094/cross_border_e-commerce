@@ -36,6 +36,7 @@ from ecommerce_agent_platform.context.product_research.money import format_perce
 from ecommerce_agent_platform.context.product_research.online_controls import (
     diagnose_proxy_config,
 )
+from ecommerce_agent_platform.context.product_research.pipeline import VALID_DIMENSIONS
 from ecommerce_agent_platform.context.product_research.providers import (
     online_marketplace_supported,
 )
@@ -105,6 +106,10 @@ def handle_online_research(payload: dict | None, amazon_crawler=None,
     if mode not in ("online", "mock"):
         return _envelope("error", None, mode, "product_research",
                          "missing", [f"mode 须为 online/mock，收到 {mode!r}"])
+    dimension = str(payload.get("dimension") or "all").strip().lower()
+    if dimension not in VALID_DIMENSIONS:
+        return _envelope("error", None, mode, "product_research",
+                         "missing", [f"dimension 须为 {'/'.join(VALID_DIMENSIONS)}，收到 {dimension!r}"])
     keyword = str(payload.get("keyword") or "").strip()
     if not keyword:
         return _envelope("error", None, mode, "product_research", "missing",
@@ -125,6 +130,7 @@ def handle_online_research(payload: dict | None, amazon_crawler=None,
 
     inp = ResearchInput(
         keyword=keyword, marketplace=marketplace, currency="USD", mode=mode,
+        dimension=dimension,
         sale_price=sale, target_profit=target,
         # 恒传费用（含 None）：缺失/非法由 profit 阻断待核实，绝不按 0 兜底
         fees={"其他费用": fees_total},
@@ -138,7 +144,7 @@ def handle_online_research(payload: dict | None, amazon_crawler=None,
     source_failures = [s.failure_reason for s in result.statuses
                        if s.status == "error" and s.failure_reason]
     warnings.extend(source_failures)
-    if mode == "online":
+    if mode == "online" and dimension == "all":
         warnings.extend(_ONLINE_MISSING_WARNINGS)
     warnings.extend(result.missing_all)
 
@@ -146,6 +152,8 @@ def handle_online_research(payload: dict | None, amazon_crawler=None,
     data = {
         "keyword": result.keyword,
         "marketplace": result.marketplace,
+        "dimension": result.dimension,
+        "executed_steps": list(result.executed_steps),
         "overall_label": result.overall_label,
         "contains_simulated": result.contains_simulated,
         "sources": [{"source": s.source, "mode": s.mode, "status": s.status,
@@ -181,13 +189,14 @@ def handle_online_research(payload: dict | None, amazon_crawler=None,
         "missing": list(result.missing_all),
     }
 
-    source = ("online:amazon+google_trends" if mode == "online"
-              else "mock:product_research_demo")
+    source = ("online:amazon+google_trends" if mode == "online" and dimension == "all"
+              else (f"online:{result.statuses[0].source}" if mode == "online" and result.statuses
+                    else "mock:product_research_demo"))
     cache_hit = any(s.cached for s in result.statuses)
     ok_sources = [s for s in result.statuses if s.status == "ok"]
     if mode == "online" and source_failures:
         # 在线失败：报错、不填模拟、不给经营建议；单源失败保留另一源真实数据
-        completeness = ("missing" if len(source_failures) == 2 else "partial")
+        completeness = ("missing" if len(source_failures) == len(result.statuses) else "partial")
         return _envelope(
             "error", data, mode, source, completeness, warnings,
             cache_hit=cache_hit, partial_success=bool(ok_sources),
@@ -195,6 +204,10 @@ def handle_online_research(payload: dict | None, amazon_crawler=None,
     if mode == "mock" and not result.contains_simulated:
         return _envelope("pending_verification", data, mode, source,
                          "missing", warnings)
+    if dimension != "all":
+        single_ok = bool(ok_sources) and result.steps and result.steps[0].status == "ok"
+        return _envelope("ok" if single_ok else "pending_verification", data, mode, source,
+                         "complete" if single_ok else "partial", warnings, cache_hit=cache_hit)
     if profit.status != "ok" or score.status != "ok" \
             or result.recommendation == "待核实":
         return _envelope("pending_verification", data, mode, source,

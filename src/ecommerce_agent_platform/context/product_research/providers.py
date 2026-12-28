@@ -777,8 +777,9 @@ def collect_sources(keyword: str, marketplace: str = "US", online: bool = False,
                     mode: str | None = None,
                     rate_limiter: SourceRateLimiter | None = None,
                     cache: OnlineResearchCache | None = None,
-                    use_default_cache: bool = True) -> dict:
-    """双源独立隔离采集（三期 mode 语义）。
+                    use_default_cache: bool = True,
+                    dimensions: tuple[str, ...] | None = None) -> dict:
+    """双源独立隔离采集（三期 mode 语义；支持按 dimensions 单源查询）。
 
     mode="online"：真实采集；任一源失败只返回失败原因，该源候选/趋势为空，
         不填模拟数据、不自动切换模拟（覆盖上一轮「在线失败切 Mock」旧口径）。
@@ -786,11 +787,16 @@ def collect_sources(keyword: str, marketplace: str = "US", online: bool = False,
     mode="mock"：用户主动选择的离线模拟；仅命中演示样例（PR-02）才返回模拟
         数据，未命中标待核实不串用。
     mode=None 时兼容旧参数：online=True→"online"，online=False→"mock"。
+    dimensions=None 表示同时采集 amazon 与 google_trends；传入 ("google_trends",) 或 ("amazon",)
+        时仅调用所选数据源，另一源调用次数严格为 0。
     """
     if mode is None:
         mode = "online" if online else "mock"
     if mode not in ("online", "mock"):
         raise ValueError(f"mode 须为 online/mock，收到 {mode!r}")
+    requested = ("amazon", "google_trends") if dimensions is None else tuple(dict.fromkeys(dimensions))
+    if not requested or any(src not in ("amazon", "google_trends") for src in requested):
+        raise ValueError(f"dimensions 仅允许 amazon / google_trends，收到 {dimensions!r}")
     statuses: list[SourceStatus] = []
     candidates: list[Candidate] = []
     trend: TrendSeries | None = None
@@ -799,56 +805,62 @@ def collect_sources(keyword: str, marketplace: str = "US", online: bool = False,
         active_limiter = rate_limiter or get_default_rate_limiter()
         active_cache = cache if cache is not None else (get_default_cache() if use_default_cache else None)
 
-        # --- Amazon（真实） ---
-        crawler = amazon_crawler or AmazonSearchCrawler(
-            timeout=amazon_timeout,
-            rate_limiter=active_limiter,
-            cache=active_cache,
-            max_retries=1,
-        )
-        try:
-            raw = crawler.search(keyword, marketplace=marketplace, limit=10)
-        except Exception as e:
-            raw = []
-            amazon_failure = f"Amazon 异常隔离：{type(e).__name__}: {e}"
-        else:
-            amazon_failure = None if raw else (
-                getattr(crawler, "last_error", None) or "Amazon 无结果")
-        if raw:
-            candidates = [Candidate.from_dict(d) for d in raw]
-            statuses.append(_status_from_provider("amazon", crawler, True, None))
-        else:
-            statuses.append(_status_from_provider("amazon", crawler, False, amazon_failure))
+        if "amazon" in requested:
+            # --- Amazon（真实） ---
+            crawler = amazon_crawler or AmazonSearchCrawler(
+                timeout=amazon_timeout,
+                rate_limiter=active_limiter,
+                cache=active_cache,
+                max_retries=1,
+            )
+            try:
+                raw = crawler.search(keyword, marketplace=marketplace, limit=10)
+            except Exception as e:
+                raw = []
+                amazon_failure = f"Amazon 异常隔离：{type(e).__name__}: {e}"
+            else:
+                amazon_failure = None if raw else (
+                    getattr(crawler, "last_error", None) or "Amazon 无结果")
+            if raw:
+                candidates = [Candidate.from_dict(d) for d in raw]
+                statuses.append(_status_from_provider("amazon", crawler, True, None))
+            else:
+                statuses.append(_status_from_provider("amazon", crawler, False, amazon_failure))
 
-        # --- Google Trends（真实） ---
-        provider = trends_provider or GoogleTrendsProvider(
-            timeout=trends_timeout,
-            rate_limiter=active_limiter,
-            cache=active_cache,
-        )
-        try:
-            raw_t = provider.fetch(keyword, marketplace=marketplace, timeframe="12m")
-        except Exception as e:
-            raw_t = None
-            trends_failure = f"Google Trends 异常隔离：{type(e).__name__}: {e}"
-        else:
-            trends_failure = None if raw_t else (
-                getattr(provider, "last_error", None) or "Google Trends 无结果")
-        if raw_t:
-            trend = TrendSeries.from_dict(raw_t)
-            statuses.append(_status_from_provider("google_trends", provider, True, None))
+        if "google_trends" in requested:
+            # --- Google Trends（真实） ---
+            provider = trends_provider or GoogleTrendsProvider(
+                timeout=trends_timeout,
+                rate_limiter=active_limiter,
+                cache=active_cache,
+            )
+            try:
+                raw_t = provider.fetch(keyword, marketplace=marketplace, timeframe="12m")
+            except Exception as e:
+                raw_t = None
+                trends_failure = f"Google Trends 异常隔离：{type(e).__name__}: {e}"
+            else:
+                trends_failure = None if raw_t else (
+                    getattr(provider, "last_error", None) or "Google Trends 无结果")
+            if raw_t:
+                trend = TrendSeries.from_dict(raw_t)
+                statuses.append(_status_from_provider("google_trends", provider, True, None))
+            else:
+                trend = TrendSeries(keyword=keyword, points=[], direction=None,
+                                    evidence="在线采集失败，趋势数据缺失，不填模拟数据")
+                statuses.append(_status_from_provider("google_trends", provider, False, trends_failure))
         else:
             trend = TrendSeries(keyword=keyword, points=[], direction=None,
-                                evidence="在线采集失败，趋势数据缺失，不填模拟数据")
-            statuses.append(_status_from_provider("google_trends", provider, False, trends_failure))
+                                evidence="单工具查询未请求趋势数据源")
 
         failures = [s for s in statuses if s.status == "error"]
         cached_ok = [s for s in statuses if s.status == "ok" and s.cached]
-        if len(failures) == 2:
+        total_sources = len(statuses)
+        if total_sources > 0 and len(failures) == total_sources:
             overall_label = "在线采集失败"
         elif failures:
             overall_label = "缓存（部分源失败）" if cached_ok else "实时（部分源失败）"
-        elif len(cached_ok) == 2:
+        elif total_sources > 0 and len(cached_ok) == total_sources:
             overall_label = "缓存"
         elif cached_ok:
             overall_label = "实时（含缓存）"
@@ -860,17 +872,22 @@ def collect_sources(keyword: str, marketplace: str = "US", online: bool = False,
 
     # --- mode="mock"：用户主动离线模拟（PR-02 演示样例匹配） ---
     if matches_demo_sample(keyword, marketplace):
-        candidates = [Candidate.from_dict(d) for d in load_mock_amazon()]
-        statuses.append(SourceStatus("amazon", "模拟", now_iso(),
-                                     "用户主动选择模拟模式，使用演示模拟数据", True, "ok"))
-        trend = TrendSeries.from_dict(load_mock_trends())
-        statuses.append(SourceStatus("google_trends", "模拟", now_iso(),
-                                     "用户主动选择模拟模式，使用演示模拟数据", True, "ok"))
+        if "amazon" in requested:
+            candidates = [Candidate.from_dict(d) for d in load_mock_amazon()]
+            statuses.append(SourceStatus("amazon", "模拟", now_iso(),
+                                         "用户主动选择模拟模式，使用演示模拟数据", True, "ok"))
+        if "google_trends" in requested:
+            trend = TrendSeries.from_dict(load_mock_trends())
+            statuses.append(SourceStatus("google_trends", "模拟", now_iso(),
+                                         "用户主动选择模拟模式，使用演示模拟数据", True, "ok"))
+        else:
+            trend = TrendSeries(keyword=keyword, points=[], direction=None,
+                                evidence="单工具查询未请求趋势数据源")
         overall_label = "含模拟"
     else:
         trend = TrendSeries(keyword=keyword, points=[], direction=None,
                             evidence="无对应模拟样例，趋势待核实，不串用其他商品趋势")
-        for source in ("amazon", "google_trends"):
+        for source in requested:
             statuses.append(SourceStatus(
                 source, "未命中", now_iso(),
                 _unmatched_reason(keyword, marketplace, None),

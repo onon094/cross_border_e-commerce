@@ -350,6 +350,9 @@ def _research_mode(body: dict[str, Any]) -> str:
 
 def product_research(body: dict[str, Any]) -> dict[str, Any]:
     mode = _research_mode(body)
+    dimension = str(body.get("dimension") or "all").strip().lower()
+    if dimension not in ("all", "trend", "competitors", "market"):
+        raise ApiError("dimension 只能是 all / trend / competitors / market")
     if mode == "online":
         from .research_online import handle_online_research
 
@@ -361,6 +364,7 @@ def product_research(body: dict[str, Any]) -> dict[str, Any]:
             "keyword": str(raw_keyword).strip(),
             "marketplace": body.get("marketplace") or "US",
             "mode": "online",
+            "dimension": dimension,
         }
         for key in ("sale_price", "target_profit", "fees_total", "actual_quote", "dimension_scores"):
             if key in body and body.get(key) not in (None, ""):
@@ -423,6 +427,7 @@ def product_research(body: dict[str, Any]) -> dict[str, Any]:
         marketplace=marketplace,
         currency=currency,
         online=False,
+        dimension=dimension,
         sale_price=sale,
         target_profit=target,
         # PR-01：恒传费用（含 None 缺失/非法），由后端阻断待核实，绝不按 0 兜底

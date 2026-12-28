@@ -390,6 +390,8 @@ class OnlineResearchCache:
         self._wall_clock = wall_clock
         self._lock = threading.Lock()
         self._initialized = False
+        self._hits = 0
+        self._misses = 0
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -433,6 +435,7 @@ class OnlineResearchCache:
         try:
             with self._lock:
                 if not self.db_path.is_file():
+                    self._misses += 1
                     return None
                 conn = self._connect()
                 try:
@@ -447,17 +450,48 @@ class OnlineResearchCache:
                     ).fetchone()
                 finally:
                     conn.close()
-            if not row:
-                return None
-            payload_json, collected_at, stored_at, ttl_seconds = row
-            if self._wall_clock() - float(stored_at) > float(ttl_seconds):
-                return None
-            payload = json.loads(payload_json)
-            if not payload:
-                return None
-            return payload, str(collected_at)
+                if not row:
+                    self._misses += 1
+                    return None
+                payload_json, collected_at, stored_at, ttl_seconds = row
+                if self._wall_clock() - float(stored_at) > float(ttl_seconds):
+                    self._misses += 1
+                    return None
+                payload = json.loads(payload_json)
+                if not payload:
+                    self._misses += 1
+                    return None
+                self._hits += 1
+                return payload, str(collected_at)
         except Exception:
+            with self._lock:
+                self._misses += 1
             return None
+
+    def stats(self) -> dict[str, Any]:
+        """返回脱敏缓存统计（不含载荷内容、Cookie 或凭据）。"""
+        exists = self.db_path.is_file()
+        entry_count = 0
+        if exists:
+            try:
+                with self._lock:
+                    conn = self._connect()
+                    try:
+                        self._ensure_schema(conn)
+                        row = conn.execute("SELECT COUNT(*) FROM online_research_cache").fetchone()
+                        entry_count = int(row[0]) if row else 0
+                    finally:
+                        conn.close()
+            except Exception:
+                entry_count = 0
+        with self._lock:
+            return {
+                "db_path": str(self.db_path),
+                "exists": exists,
+                "entry_count": entry_count,
+                "hits": self._hits,
+                "misses": self._misses,
+            }
 
     def set(
         self,

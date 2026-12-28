@@ -125,6 +125,9 @@ class Handler(BaseHTTPRequestHandler):
                     "default_data_mode": "mock",
                     "erp_label": "教学 ERP",
                     "supply_generation": self.supply.generation,
+                    "course_auth_enforced": bool(self.workspace),
+                    "course_role": self.workspace.role if self.workspace else None,
+                    "auth_mode": "course_fixed_role" if self.workspace else "demo_unauthenticated_memory",
                 })
             elif path == "/api/product-research":
                 self._json(svc.product_research(params))
@@ -153,6 +156,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(erp_bootstrap_status())
             elif path == "/api/supply-chain/state":
                 data = self.supply.state()
+                data["course_auth_enforced"] = bool(self.workspace)
+                data["auth_mode"] = "course_fixed_role" if self.workspace else "demo_unauthenticated_memory"
                 if self.workspace:
                     data["course_role"] = self.workspace.role
                     data["ad_reviews"] = self.workspace.reviews()
@@ -394,9 +399,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--port", type=int, default=8508)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--course-db", help="本机模拟课程 SQLite 存档路径")
-    parser.add_argument("--course-role", default="viewer", help="服务端固定课程角色，默认只读")
+    parser.add_argument("--course-role", default=None, help="服务端固定课程角色（需同时指定 --course-db，默认 viewer）")
     args = parser.parse_args(argv)
-    httpd = make_server(args.host, args.port, course_db=args.course_db, course_role=args.course_role)
+    if args.course_role is not None and not args.course_db:
+        raise ValueError("指定 --course-role 时必须同时指定 --course-db，避免无存档模式下忽略角色权限")
+    role = args.course_role if args.course_role is not None else "viewer"
+    httpd = make_server(args.host, args.port, course_db=args.course_db, course_role=role)
     display_host = "127.0.0.1" if args.host in ("127.0.0.1", "localhost", "0.0.0.0") else args.host
     scope = "可选全网卡访问" if args.host == "0.0.0.0" else "仅本机访问"
     print(

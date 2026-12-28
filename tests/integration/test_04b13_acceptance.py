@@ -1,0 +1,497 @@
+"""04-B-13 剩余五项验收（ACC-008/009/010/023/017）离线集成回归测试。"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from ecommerce_agent_platform.context.agent_orchestrator.orchestrator import AgentOrchestrator
+from ecommerce_agent_platform.context.agent_orchestrator.tools import AgentToolDispatcher
+from ecommerce_agent_platform.context.product_research import providers
+from ecommerce_agent_platform.context.product_research.online_controls import (
+    ERROR_OK,
+    ERROR_RATE_LIMITED,
+    OnlineResearchCache,
+    SourceRateLimiter,
+)
+from ecommerce_agent_platform.interface import cli as product_cli
+from ecommerce_agent_platform.interface.web import server as web_server
+from ecommerce_agent_platform.interface.web import services as web_services
+from ecommerce_agent_platform.interface.web.research_online import handle_online_research
+
+ROOT = Path(__file__).resolve().parents[2]
+SRC = ROOT / "src"
+
+_FAKE_AMAZON_HTML = """
+<div data-asin="B0TEST0001" data-component-type="s-search-result">
+  <h2 class="a-text-normal"><span>Pet Water Fountain Stainless 2.4L</span></h2>
+  <span class="a-price-whole">29<span class="a-price-decimal">.</span></span><span class="a-price-fraction">99</span>
+  <span class="a-icon-alt">4.6 out of 5 stars</span>
+  <span aria-label="1,250 ratings"></span>
+</div>
+<div data-asin="B0TEST0002" data-component-type="s-search-result">
+  <h2 class="a-text-normal"><span>Quiet Cat Fountain 3.0L</span></h2>
+  <span class="a-price-whole">34<span class="a-price-decimal">.</span></span><span class="a-price-fraction">50</span>
+  <span class="a-icon-alt">4.4 out of 5 stars</span>
+  <span aria-label="640 ratings"></span>
+</div>
+"""
+
+
+class _FakeClock:
+    def __init__(self, start: float = 1_760_000_000.0) -> None:
+        self.now = start
+        self.sleeps: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, secs: float) -> None:
+        self.sleeps.append(secs)
+        self.now += secs
+
+
+class _FakeResp:
+    def __init__(self, body: str, status: int = 200, url: str = "https://example.invalid/ok") -> None:
+        self._body = body.encode("utf-8")
+        self.status = status
+        self._url = url
+        self.headers: dict[str, str] = {}
+
+    def read(self) -> bytes:
+        return self._body
+
+    def geturl(self) -> str:
+        return self._url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class _ScriptedLLM:
+    def __init__(self, replies: list[dict[str, Any]]) -> None:
+        self._replies = list(replies)
+        self.calls: list[list[dict[str, Any]]] = []
+
+    def complete(self, messages, *, tools=None, tool_choice="auto") -> dict[str, Any]:
+        self.calls.append(list(messages))
+        if not self._replies:
+            raise AssertionError("ScriptedLLM ran out of replies")
+        return self._replies.pop(0)
+
+
+@contextmanager
+def _web_server(db=None, role="reviewer"):
+    with web_server.make_server("127.0.0.1", 0, course_db=db, course_role=role) as srv:
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def req(method: str, path: str, body: dict[str, Any] | None = None, headers: dict[str, str] | None = None):
+            hdrs = {"Content-Type": "application/json"}
+            if headers:
+                hdrs.update(headers)
+            data = None if body is None else json.dumps(body).encode("utf-8")
+            r = urllib.request.Request(f"http://127.0.0.1:{srv.server_port}{path}", data=data, headers=hdrs, method=method)
+            try:
+                resp = opener.open(r, timeout=10)
+            except urllib.error.HTTPError as exc:
+                resp = exc
+            with resp:
+                raw = resp.read().decode("utf-8")
+                try:
+                    parsed = json.loads(raw)
+                except Exception:
+                    parsed = raw
+                return resp.status, parsed
+
+        try:
+            yield srv.server_port, req
+        finally:
+            srv.shutdown()
+            thread.join()
+
+
+# ---------------------------------------------------------------- ACC-008
+def test_acc008_single_tool_trend_and_competitors_and_429(monkeypatch):
+    counts = {"amazon": 0, "trends": 0}
+    trend_mode = {"value": "ok"}
+
+    class CountingAmazon:
+        def __init__(self, **kwargs):
+            self.last_error = None
+            self.last_error_code = ERROR_OK
+            self.last_http_status = 200
+            self.last_retry_after_seconds = None
+            self.last_cached = False
+            self.last_collected_at = "2026-12-28T01:00:00+00:00"
+            self.last_elapsed_ms = 5
+            self.last_dependency_missing = None
+
+        def search(self, keyword, marketplace="US", limit=10):
+            counts["amazon"] += 1
+            return [{
+                "asin": "B0DEMO9991", "title": "Stainless Pet Fountain", "brand": "Demo",
+                "price_cents": 2999, "currency": "USD", "rating": "4.5", "review_count": 320,
+                "rank": 1, "url": "https://www.amazon.com/dp/B0DEMO9991",
+                "collected_at": self.last_collected_at,
+            }]
+
+    class CountingTrends:
+        def __init__(self, **kwargs):
+            self.last_error = None
+            self.last_error_code = None
+            self.last_http_status = None
+            self.last_retry_after_seconds = None
+            self.last_cached = False
+            self.last_collected_at = "2026-12-28T01:00:00+00:00"
+            self.last_elapsed_ms = 5
+            self.last_dependency_missing = None
+
+        def fetch(self, keyword, marketplace="US", timeframe="12m"):
+            counts["trends"] += 1
+            if trend_mode["value"] == "429":
+                self.last_error_code = ERROR_RATE_LIMITED
+                self.last_http_status = 429
+                self.last_retry_after_seconds = 120
+                self.last_error = "Google Trends HTTP 429（限流，Retry-After=120s），已停止该源"
+                return None
+            self.last_error_code = ERROR_OK
+            self.last_http_status = 200
+            return {
+                "keyword": keyword,
+                "data": [{"date": f"2026-{m:02d}-01", "value": 50 + m * 2} for m in range(1, 13)],
+                "direction": "上行", "growth": "0.35", "yoy_growth": None,
+                "peak_months": [{"month": "2026-12", "value": 74}],
+                "source": "google_trends_test", "collected_at": self.last_collected_at,
+                "data_timestamp": self.last_collected_at,
+            }
+
+    monkeypatch.setattr(providers, "AmazonSearchCrawler", CountingAmazon)
+    monkeypatch.setattr(providers, "GoogleTrendsProvider", CountingTrends)
+
+    # 1) 趋势单工具查询（即使模型漏传 dimension，也强制收束为 trend，Amazon 调用为 0）
+    llm_trend = _ScriptedLLM([{
+        "role": "assistant", "content": None,
+        "tool_calls": [{"id": "c1", "type": "function", "function": {
+            "name": "agent_product_research",
+            "arguments": json.dumps({"keyword": "pet water fountain", "marketplace": "US"}),
+        }}],
+    }])
+    orch = AgentOrchestrator(client=llm_trend, dispatcher=AgentToolDispatcher(), external_modes=True)
+    resp = orch.handle_turn(
+        "只查美国站 pet water fountain 的搜索趋势，不做竞品和利润分析",
+        conversation_id="acc008-trend", mode="online",
+    )
+    assert counts == {"amazon": 0, "trends": 1}
+    assert resp.status == "completed"
+    assert len(resp.tool_calls) == 1
+    assert resp.tool_calls[0].arguments["dimension"] == "trend"
+    data = resp.tool_calls[0].result["data"]
+    assert data["executed_steps"] == [2]
+    assert data["candidates"] == []
+    assert [s["source"] for s in data["sources"]] == ["google_trends"]
+    for needle in ("US / pet water fountain", "google_trends", "2026-12-28T01:00:00+00:00", "未执行竞品分析、利润测算与综合评分"):
+        assert needle in resp.text
+
+    # 2) 趋势 429 阻塞：不重试、不跑九步、不补假数据
+    counts["amazon"] = counts["trends"] = 0
+    trend_mode["value"] = "429"
+    llm_429 = _ScriptedLLM([{
+        "role": "assistant", "content": None,
+        "tool_calls": [{"id": "c2", "type": "function", "function": {
+            "name": "agent_product_research",
+            "arguments": json.dumps({"keyword": "pet water fountain", "marketplace": "US", "dimension": "trend"}),
+        }}],
+    }])
+    orch_429 = AgentOrchestrator(client=llm_429, dispatcher=AgentToolDispatcher(), external_modes=True)
+    resp_429 = orch_429.handle_turn(
+        "只查美国站 pet water fountain 的搜索趋势，不做竞品和利润分析",
+        conversation_id="acc008-429", mode="online",
+    )
+    assert counts == {"amazon": 0, "trends": 1}
+    assert resp_429.status == "pending_verification"
+    assert "429" in resp_429.text and "阻塞说明" in resp_429.text and "不填模拟数据" in resp_429.text and "已停止该源" in resp_429.text
+    assert resp_429.tool_calls[0].result["data"]["recommendation"] == "待核实"
+    assert resp_429.tool_calls[0].result["data"]["candidates"] == []
+
+    # 3) 对照：仅查竞品（Trends 调用为 0）
+    counts["amazon"] = counts["trends"] = 0
+    trend_mode["value"] = "ok"
+    llm_comp = _ScriptedLLM([{
+        "role": "assistant", "content": None,
+        "tool_calls": [{"id": "c3", "type": "function", "function": {
+            "name": "agent_product_research",
+            "arguments": json.dumps({"keyword": "pet water fountain", "marketplace": "US", "dimension": "competitors"}),
+        }}],
+    }])
+    orch_comp = AgentOrchestrator(client=llm_comp, dispatcher=AgentToolDispatcher(), external_modes=True)
+    resp_comp = orch_comp.handle_turn(
+        "只查美国站 pet water fountain 的竞品，不做趋势和利润分析",
+        conversation_id="acc008-comp", mode="online",
+    )
+    assert counts == {"amazon": 1, "trends": 0}
+    assert resp_comp.status == "completed"
+    comp_data = resp_comp.tool_calls[0].result["data"]
+    assert comp_data["executed_steps"] == [4]
+    assert [s["source"] for s in comp_data["sources"]] == ["amazon"]
+    assert "B0DEMO9991" in resp_comp.text and "未执行趋势分析、利润测算与综合评分" in resp_comp.text
+
+
+# ---------------------------------------------------------------- ACC-009
+def test_acc009_general_qa_and_missing_keyword_clarification():
+    # 1) 新会话：零工具调用直接回答概念
+    llm_new = _ScriptedLLM([{
+        "role": "assistant",
+        "content": "贡献利润率 = 贡献利润 ÷ 净销售额，反映扣除变动成本与平台费用后对固定成本及利润的贡献比例。",
+    }])
+    orch = AgentOrchestrator(client=llm_new, dispatcher=AgentToolDispatcher(), external_modes=True)
+    r_new = orch.handle_turn("什么是贡献利润率？只解释概念", conversation_id="acc009-new", mode="online")
+    assert r_new.status == "completed"
+    assert r_new.tool_calls == ()
+    assert "贡献利润 ÷ 净销售额" in r_new.text
+
+    # 2) 有选品历史的会话：不得劫持概念问答并挂上 reused-online-1
+    dispatcher = AgentToolDispatcher()
+    dispatcher._online_session_results[("anon::online::acc009-hist", "US", "pet water fountain", "all")] = {
+        "status": "ok",
+        "data": {
+            "keyword": "pet water fountain", "marketplace": "US",
+            "sources": [{"source": "amazon", "status": "ok", "mode": "实时", "collected_at": "2026-12-28T01:00:00Z"}],
+            "candidates": [{"asin": "B0HIST0001", "rank": 1, "title": "Hist Fountain", "price": "29.99", "currency": "USD"}],
+        },
+        "meta": {"source": "online:amazon+google_trends", "completeness": "partial"},
+    }
+    dispatcher._online_session_latest["anon::online::acc009-hist"] = ("anon::online::acc009-hist", "US", "pet water fountain", "all")
+    llm_hist = _ScriptedLLM([{
+        "role": "assistant",
+        "content": "贡献利润率 = (净销售额 − 变动成本 − 平台/履约/广告变动费) ÷ 净销售额，例如 300 ÷ 850 = 35.29%。",
+    }])
+    orch_hist = AgentOrchestrator(client=llm_hist, dispatcher=dispatcher, external_modes=True)
+    r_hist = orch_hist.handle_turn("什么是贡献利润率？只解释概念", conversation_id="acc009-hist", mode="online")
+    assert r_hist.status == "completed"
+    assert r_hist.tool_calls == ()
+    assert "35.29%" in r_hist.text
+
+    # 3) 缺关键词/空白关键词业务请求：触发追问，不作为普通问答糊弄
+    llm_miss = _ScriptedLLM([{
+        "role": "assistant", "content": None,
+        "tool_calls": [{"id": "c-miss", "type": "function", "function": {
+            "name": "agent_product_research",
+            "arguments": json.dumps({"keyword": "   ", "marketplace": "US"}),
+        }}],
+    }])
+    orch_miss = AgentOrchestrator(client=llm_miss, dispatcher=AgentToolDispatcher(), external_modes=True)
+    r_miss = orch_miss.handle_turn("帮我做选品调研", conversation_id="acc009-miss", mode="online")
+    assert r_miss.status == "clarification_needed"
+    assert r_miss.missing_fields == ("keyword",)
+
+
+# ---------------------------------------------------------------- ACC-010
+def test_acc010_cli_web_parity_and_repl_commands():
+    env = dict(os.environ, PYTHONPATH=str(SRC))
+    with _web_server() as (_port, req):
+        cli_cmd = [
+            sys.executable, "-X", "utf8", "-m", "ecommerce_agent_platform.interface.cli",
+            "--mode", "mock", "--keyword", "pet water fountain", "--marketplace", "US",
+            "--dataset", "normal", "--sale-price", "30.00", "--fees-total", "15.00",
+            "--target-profit", "6.00", "--actual-quote", "8.00", "--format", "json",
+        ]
+        cli_proc = subprocess.run(cli_cmd, cwd=str(ROOT), env=env, capture_output=True, text=True, encoding="utf-8", timeout=20)
+        assert cli_proc.returncode == 0, cli_proc.stderr
+        cli_data = json.loads(cli_proc.stdout)
+
+        status, web_data = req("POST", "/api/product-research", {
+            "mode": "mock", "keyword": "pet water fountain", "marketplace": "US",
+            "dataset": "normal", "sale_price": "30.00", "fees_total": "15.00",
+            "target_profit": "6.00", "actual_quote": "8.00",
+        })
+        assert status == 200
+        for key in ("keyword", "marketplace", "overall_label", "contains_simulated", "recommendation", "profit_view", "missing_all"):
+            assert cli_data[key] == web_data[key], f"mismatch on {key}"
+        assert cli_data["score"]["total"] == web_data["score"]["total"] == "72.75"
+        assert cli_data["profit_view"]["max_purchase_price"] == "9.00"
+        assert cli_data["profit_view"]["net_profit"] == "7.00"
+        assert cli_data["profit_view"]["profit_margin_pct"] == "23.33"
+
+        # 缺失数据集对比
+        miss_proc = subprocess.run(
+            cli_cmd[:cli_cmd.index("normal")] + ["missing"] + cli_cmd[cli_cmd.index("normal") + 1:],
+            cwd=str(ROOT), env=env, capture_output=True, text=True, encoding="utf-8", timeout=20,
+        )
+        assert miss_proc.returncode == 0
+        miss_cli = json.loads(miss_proc.stdout)
+        miss_status, miss_web = req("POST", "/api/product-research", {
+            "mode": "mock", "keyword": "pet water fountain", "marketplace": "US", "dataset": "missing",
+        })
+        assert miss_status == 200
+        assert miss_cli["score"]["total"] is None and miss_web["score"]["total"] is None
+        assert miss_cli["recommendation"] == miss_web["recommendation"] == "待核实"
+
+        # 在线空关键词错误路径对比（CLI exit 2 vs Web HTTP 400）
+        err_proc = subprocess.run(
+            [sys.executable, "-X", "utf8", "-m", "ecommerce_agent_platform.interface.cli",
+             "--mode", "online", "--keyword", "   ", "--format", "json"],
+            cwd=str(ROOT), env=env, capture_output=True, text=True, encoding="utf-8", timeout=20,
+        )
+        assert err_proc.returncode == 2
+        assert json.loads(err_proc.stdout)["error"] == "missing_keyword"
+        err_status, err_web = req("POST", "/api/product-research", {"mode": "online", "keyword": "   "})
+        assert err_status == 400 and err_web["error"] == "missing_keyword"
+
+    # REPL 命令覆盖（/help /tools /clear /cache /exit）
+    inputs = iter(["/help", "/tools", "pet water fountain", "/clear", "/cache", "/exit"])
+    buf = io.StringIO()
+    rc = product_cli.main(["--repl", "--mode", "mock", "--dimension", "trend"], input_fn=lambda _p: next(inputs), stdout=buf)
+    assert rc == 0
+    out = buf.getvalue()
+    for needle in ("可用命令", "允许的工具清单", "维度：trend", "已清空当前 CLI 会话历史", "已退出"):
+        assert needle in out
+
+
+# ---------------------------------------------------------------- ACC-023
+def test_acc023_cache_hit_counting_isolation_ttl_and_session_security(tmp_path: Path):
+    clock = _FakeClock()
+    cache = OnlineResearchCache(db_path=tmp_path / "online_cache.sqlite3", ttls={"amazon": 60, "google_trends": 120}, wall_clock=clock)
+    limiter = SourceRateLimiter({"amazon": 0.0, "google_trends": 0.0}, clock=clock, sleeper=clock.sleep)
+    http_calls = {"amazon": 0, "trends": 0, "fail_next": False}
+
+    def fake_opener(request, timeout=15.0):
+        url = request.full_url
+        if "amazon." in url:
+            http_calls["amazon"] += 1
+            if http_calls["fail_next"]:
+                raise urllib.error.HTTPError(url, 503, "Unavailable", {}, io.BytesIO(b""))
+            return _FakeResp(_FAKE_AMAZON_HTML, 200, url)
+        http_calls["trends"] += 1
+        if "explore" in url:
+            body = ")]}'\n" + json.dumps({"widgets": [{"id": "TIMESERIES", "token": "tok", "request": {"q": "x"}}]})
+            return _FakeResp(body, 200, url)
+        body = ")]}'\n" + json.dumps({"default": {"timelineData": [{"time": "1735689600", "value": [60]}]}})
+        return _FakeResp(body, 200, url)
+
+    amz = providers.AmazonSearchCrawler(rate_limiter=limiter, cache=cache, opener=fake_opener)
+    trd = providers.GoogleTrendsProvider(rate_limiter=limiter, cache=cache, opener=fake_opener)
+
+    # 1) 首次采集
+    r1 = handle_online_research({"keyword": "pet water fountain", "marketplace": "US", "mode": "online"}, amazon_crawler=amz, trends_provider=trd)
+    assert r1["status"] == "pending_verification"  # online 缺评论/供应商/利润
+    assert http_calls["amazon"] == 1 and http_calls["trends"] == 2  # explore + widgetdata
+    ts_amz = r1["data"]["sources"][0]["collected_at"]
+    ts_trd = r1["data"]["sources"][1]["collected_at"]
+    assert r1["meta"]["cache_hit"] is False
+
+    # 2) 二次相同请求命中缓存：底层计数不增加、原采集时间保留
+    r2 = handle_online_research({"keyword": "  Pet  Water Fountain ", "marketplace": "US", "mode": "online"}, amazon_crawler=amz, trends_provider=trd)
+    assert http_calls["amazon"] == 1 and http_calls["trends"] == 2
+    assert r2["meta"]["cache_hit"] is True
+    assert r2["data"]["sources"][0]["cached"] is True and r2["data"]["sources"][0]["collected_at"] == ts_amz
+    assert r2["data"]["sources"][1]["cached"] is True and r2["data"]["sources"][1]["collected_at"] == ts_trd
+    assert cache.stats()["hits"] == 2
+
+    # 3) mock 模式不得读取或污染在线缓存
+    hits_before = cache.stats()["hits"]
+    entries_before = cache.stats()["entry_count"]
+    mock_r = handle_online_research({"keyword": "pet water fountain", "marketplace": "US", "mode": "mock"})
+    assert mock_r["data"]["contains_simulated"] is True
+    assert cache.stats()["hits"] == hits_before and cache.stats()["entry_count"] == entries_before
+
+    # 4) 换站点不串缓存
+    assert cache.get("amazon", "UK", "pet water fountain") is None
+    uk_r = handle_online_research({"keyword": "pet water fountain", "marketplace": "UK", "mode": "online"}, amazon_crawler=amz, trends_provider=trd)
+    assert uk_r["status"] == "stop"
+
+    # 5) 换关键词重新采集，失败不缓存
+    http_calls["fail_next"] = True
+    fail_r = handle_online_research({"keyword": "dog bed", "marketplace": "US", "mode": "online"}, amazon_crawler=amz, trends_provider=trd)
+    assert fail_r["status"] == "error"
+    assert cache.get("amazon", "US", "dog bed") is None
+    http_calls["fail_next"] = False
+    ok_r = handle_online_research({"keyword": "dog bed", "marketplace": "US", "mode": "online"}, amazon_crawler=amz, trends_provider=trd)
+    assert http_calls["amazon"] == 3  # 1(fountain) + 1(dog bed fail) + 1(dog bed ok)
+    assert ok_r["data"]["sources"][0]["cached"] is False
+
+    # 6) TTL 过期后重新采集
+    clock.now += 61.0
+    exp_r = handle_online_research({"keyword": "pet water fountain", "marketplace": "US", "mode": "online"}, amazon_crawler=amz, trends_provider=trd)
+    assert http_calls["amazon"] == 4
+    assert exp_r["data"]["sources"][0]["cached"] is False
+    assert exp_r["data"]["sources"][1]["cached"] is True  # trends TTL=120 未过期
+
+    # 7) 跨会话导出与历史隔离
+    rid = web_services._store_online_result(r1, "session-A")
+    with pytest.raises(web_services.ApiError) as exc_info:
+        web_services._get_online_result(rid, "session-B")
+    assert exc_info.value.status == 404
+    assert web_services._get_online_result(rid, "session-A")["data"]["keyword"] == "pet water fountain"
+
+
+# ---------------------------------------------------------------- ACC-017
+def test_acc017_role_matrix_forged_auth_and_non_course_boundary(tmp_path: Path):
+    db = tmp_path / "perm.sqlite3"
+    # 未指定 --course-db 却指定 --course-role 必须拒绝启动
+    with pytest.raises(ValueError, match="course-db"):
+        web_server.main(["--course-role", "viewer"])
+
+    # 未启用课程库时显式标注 auth_mode=demo_unauthenticated_memory
+    with _web_server(db=None) as (_port, req):
+        st_h, health = req("GET", "/api/health")
+        assert st_h == 200
+        assert health["course_auth_enforced"] is False
+        assert health["auth_mode"] == "demo_unauthenticated_memory"
+        st_s, state = req("GET", "/api/supply-chain/state")
+        assert st_s == 200 and state["course_auth_enforced"] is False
+
+    # 课程库 reviewer：伪造授权/错误角色一律 403 PermissionDenied，合法批准+模拟执行成功
+    with _web_server(db=db, role="reviewer") as (_port, req):
+        _, rep = req("POST", "/api/supply-chain/replenishment", {"sku": "white", "budget_cny": "4000"})
+        _, built = req("POST", "/api/supply-chain/purchase-orders", {"run_id": rep["run_id"], "supplier_id": "SUP-STD-01"})
+        aid = built["order"]["approval_id"]
+        for bad in (
+            {"actor_role": "finance"},
+            {"actor_role": "director"},
+            {"authorized": False},
+            {"authorized": "true"},
+            {"authorized": 1},
+            {"authorized": "false"},
+        ):
+            st, res = req("POST", "/api/supply-chain/approvals/decide", {"approval_id": aid, "action": "approve", "note": "x", **bad})
+            assert st == 403 and res["error"] == "PermissionDenied"
+        _, st_mid = req("GET", "/api/supply-chain/state")
+        assert st_mid["orders"][0]["state"] == "PENDING"
+        assert st_mid["orders"][0]["erp_receipt"] is None
+
+        st_ok, ok_res = req("POST", "/api/supply-chain/approvals/decide", {"approval_id": aid, "action": "approve", "note": "合规"})
+        assert st_ok == 200 and ok_res["order"]["state"] == "APPROVED"
+        st_ex, ex_res = req("POST", "/api/supply-chain/erp/execute", {"approval_id": aid})
+        assert st_ex == 200 and ex_res["erp_receipt"]["po_id"] == "SIM-PO-0001"
+        assert st_mid["course_auth_enforced"] is True and st_mid["course_role"] == "reviewer"
+
+    # viewer 与 finance：全部越权操作 403 PermissionDenied
+    for denied_role in ("viewer", "finance"):
+        with _web_server(db=db, role=denied_role) as (_port, req):
+            _, rep = req("POST", "/api/supply-chain/replenishment", {"sku": "white", "budget_cny": "4000"})
+            st_po, res_po = req("POST", "/api/supply-chain/purchase-orders", {"run_id": rep["run_id"], "supplier_id": "SUP-STD-01"})
+            assert st_po == 403 and res_po["error"] == "PermissionDenied"
+            st_rst, res_rst = req("POST", "/api/supply-chain/reset", {})
+            assert st_rst == 403 and res_rst["error"] == "PermissionDenied"
+            st_ex2, res_ex2 = req("POST", "/api/supply-chain/erp/execute", {"approval_id": "SIM-APR-0001"})
+            assert st_ex2 == 403 and res_ex2["error"] == "PermissionDenied"
+
+    # purchase_manager 不得审批广告实验（advertising_owner）
+    with _web_server(db=db, role="purchase_manager") as (_port, req):
+        st_ad, res_ad = req("POST", "/api/course/experiment", {"mode": "mock", "currency": "USD", "window": 7, "action": "submit"})
+        assert st_ad == 403 and res_ad["error"] == "PermissionDenied"

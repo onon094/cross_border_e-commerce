@@ -12,12 +12,19 @@ from decimal import Decimal
 
 from .models import Candidate, TrendSeries, now_iso, validate_date
 from .money import Money, format_money, format_percent, to_decimal
-from .profit import calculate_profit
+from .profit import ProfitResult, calculate_profit
 from .providers import collect_sources, load_mock_extras, matches_demo_sample
-from .scoring import score_dimensions
+from .scoring import ScoreResult, score_dimensions
 
 STEP_NAMES = ["市场概览", "趋势分析", "类目穿透", "竞品分析", "评论分析",
               "关键词研究", "利润测算", "供应商寻源", "综合评分"]
+VALID_DIMENSIONS = ("all", "trend", "competitors", "market")
+_DIMENSION_SOURCES = {
+    "all": None,
+    "trend": ("google_trends",),
+    "competitors": ("amazon",),
+    "market": ("amazon",),
+}
 
 
 @dataclass
@@ -27,6 +34,7 @@ class ResearchInput:
     currency: str = "USD"
     online: bool = False
     mode: str | None = None  # 三期：online/mock；None 时由 online 兼容映射
+    dimension: str = "all"   # all / trend / competitors / market（ACC-008 单工具查询）
     store_id: str = "store-A"
     as_of: str = "2026-12-26"
     sale_price: Money | None = None          # 缺省取主竞品价；演示验收可显式给 30 USD
@@ -66,6 +74,8 @@ class ResearchResult:
     recommendation: str
     generated_at: str
     mode: str = "mock"  # online / mock（三期数据模式）
+    dimension: str = "all"
+    executed_steps: list = field(default_factory=list)
 
 
 def _median_dec(values: list[Decimal]) -> Decimal | None:
@@ -76,57 +86,36 @@ def _median_dec(values: list[Decimal]) -> Decimal | None:
     return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / Decimal(2)
 
 
-def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
-                 extras: dict | None = None) -> ResearchResult:
-    validate_date(inp.as_of)
-    mode = inp.mode or ("online" if inp.online else "mock")
-    if mode not in ("online", "mock"):
-        raise ValueError(f"mode 须为 online/mock，收到 {mode!r}")
-    collected = collect_sources(inp.keyword, inp.marketplace, mode=mode,
-                                amazon_crawler=amazon_crawler, trends_provider=trends_provider,
-                                amazon_timeout=inp.amazon_timeout, trends_timeout=inp.trends_timeout)
-    candidates: list[Candidate] = collected["candidates"]
-    trend: TrendSeries = collected["trend"]
-    # PR-02/三期：extras 演示夹具仅用户主动模拟且命中演示样例才加载；
-    # 在线模式不加载演示 extras（评论/供应商缺失标待核实）；显式传入尊重调用方
-    if extras is None:
-        extras = (load_mock_extras()
-                  if mode == "mock" and matches_demo_sample(inp.keyword, inp.marketplace)
-                  else {})
-    extras_simulated = bool(extras.get("simulated", True)) if extras else False
-    contains_simulated = collected["contains_simulated"] or extras_simulated
-    if contains_simulated:
-        overall = "含模拟"
-    elif collected["overall_label"] != "实时":
-        overall = collected["overall_label"]
-    else:
-        overall = "实时"
-    steps: list[StepResult] = []
-
-    # 1 市场概览
-    prices = [c.price.amount for c in candidates if c.price and c.price.currency == inp.currency]
+def _build_market_step(candidates: list[Candidate], currency: str) -> StepResult:
+    prices = [c.price.amount for c in candidates if c.price and c.price.currency == currency]
     brands = Counter(c.brand for c in candidates if c.brand)
     brand_missing = sum(1 for c in candidates if not c.brand)
     top_brand_share = None
     if brands and sum(brands.values()):
         top_brand_share = Decimal(brands.most_common(1)[0][1]) / Decimal(sum(brands.values()))
     m1 = []
-    if not prices: m1.append("样本价格缺失，价格带待核实")
-    if brand_missing: m1.append(f"{brand_missing} 个样本品牌缺失，品牌集中度仅按已知品牌样本估算（标注估算）")
-    steps.append(StepResult(1, STEP_NAMES[0], "ok" if prices else "pending_verification",
+    if not prices:
+        m1.append("样本价格缺失，价格带待核实")
+    if brand_missing:
+        m1.append(f"{brand_missing} 个样本品牌缺失，品牌集中度仅按已知品牌样本估算（标注估算）")
+    return StepResult(
+        1, STEP_NAMES[0], "ok" if prices else "pending_verification",
         f"样本量 {len(candidates)}（搜索样本，非完整市场容量/真实销量）；"
-        + (f"价格带 {format_money(min(prices), inp.currency)}–{format_money(max(prices), inp.currency)}，"
-           f"中位价 {format_money(_median_dec(prices), inp.currency)}" if prices else "价格带待核实")
+        + (f"价格带 {format_money(min(prices), currency)}–{format_money(max(prices), currency)}，"
+           f"中位价 {format_money(_median_dec(prices), currency)}" if prices else "价格带待核实")
         + (f"；头部品牌样本占比（估算）{format_percent(top_brand_share)}" if top_brand_share is not None else "；品牌集中度待核实"),
         {"sample_size": len(candidates),
          "price_min": str(min(prices)) if prices else None,
          "price_max": str(max(prices)) if prices else None,
          "price_median": str(_median_dec(prices)) if prices else None,
-         "currency": inp.currency, "brands": dict(brands),
+         "currency": currency, "brands": dict(brands),
          "top_brand_share_estimate": str(top_brand_share) if top_brand_share is not None else None,
-         "sales_volume": None, "note": "样本不能视作完整市场容量/真实销量"}, m1))
+         "sales_volume": None, "note": "样本不能视作完整市场容量/真实销量"},
+        m1,
+    )
 
-    # 2 趋势分析（下行先判季节性，不自动淘汰）
+
+def _build_trend_step(trend: TrendSeries) -> tuple[StepResult, str | None]:
     vals = [p.value for p in trend.points if p.value is not None]
     direction = trend.direction
     if direction is None and len(vals) >= 6:
@@ -144,7 +133,8 @@ def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
         m2.append("同比增长率缺失（null），待核实，不编造")
     peak = trend.peak_months or ([{"month": max(trend.points, key=lambda p: p.value or -1).date[:7],
                                     "value": max(vals)}] if vals else [])
-    steps.append(StepResult(2, STEP_NAMES[1], trend_status,
+    step = StepResult(
+        2, STEP_NAMES[1], trend_status,
         f"相对热度方向：{direction or '待核实'}（指数非销量）；"
         f"增长率 {format_percent(trend.growth_rate) if trend.growth_rate is not None else '待核实'}；"
         f"峰值月份 {peak if peak else '待核实'}；同比 {format_percent(trend.yoy_growth) if trend.yoy_growth is not None else '待核实'}",
@@ -152,7 +142,95 @@ def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
          "yoy_growth": str(trend.yoy_growth) if trend.yoy_growth is not None else None,
          "peak_months": peak, "eliminated": eliminated,
          "monthly": [{"date": p.date, "value": p.value} for p in trend.points],
-         "note": "Google Trends 为相对热度指数，不冒充实际销量"}, m2))
+         "note": "Google Trends 为相对热度指数，不冒充实际销量"},
+        m2,
+    )
+    return step, direction
+
+
+def _build_competitors_step(candidates: list[Candidate]) -> tuple[StepResult, list[Candidate]]:
+    top = sorted(candidates, key=lambda c: (c.rank is None, c.rank or 0))[:5]
+    m4 = []
+    for c in top:
+        miss = c.missing_fields()
+        if miss:
+            m4.append(f"{c.asin or '未知ASIN'} 缺：{'、'.join(miss)}")
+    step = StepResult(
+        4, STEP_NAMES[3], "ok" if top else "pending_verification",
+        f"Top 竞品 {len(top)} 个（按搜索排名展示，排名不推销量；竞品估算销量无证据恒 null）",
+        {"competitors": [c.to_dict() for c in top]},
+        m4,
+    )
+    return step, top
+
+
+def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
+                 extras: dict | None = None) -> ResearchResult:
+    validate_date(inp.as_of)
+    mode = inp.mode or ("online" if inp.online else "mock")
+    if mode not in ("online", "mock"):
+        raise ValueError(f"mode 须为 online/mock，收到 {mode!r}")
+    dimension = str(inp.dimension or "all").strip().lower()
+    if dimension not in VALID_DIMENSIONS:
+        raise ValueError(f"dimension 须为 {'/'.join(VALID_DIMENSIONS)}，收到 {inp.dimension!r}")
+    collected = collect_sources(inp.keyword, inp.marketplace, mode=mode,
+                                amazon_crawler=amazon_crawler, trends_provider=trends_provider,
+                                amazon_timeout=inp.amazon_timeout, trends_timeout=inp.trends_timeout,
+                                dimensions=_DIMENSION_SOURCES[dimension])
+    candidates: list[Candidate] = collected["candidates"]
+    trend: TrendSeries = collected["trend"]
+    if dimension != "all":
+        overall = collected["overall_label"]
+        if dimension == "trend":
+            single_step, _dir = _build_trend_step(trend)
+            if any(st.status == "error" for st in collected["statuses"]):
+                single_step.status = "error"
+        elif dimension == "competitors":
+            single_step, _top = _build_competitors_step(candidates)
+            if any(st.status == "error" for st in collected["statuses"]):
+                single_step.status = "error"
+        else:
+            single_step = _build_market_step(candidates, inp.currency)
+            if any(st.status == "error" for st in collected["statuses"]):
+                single_step.status = "error"
+        skipped_profit = ProfitResult(
+            "pending_verification", inp.currency, None, None, None, None,
+            missing=["单工具查询未执行利润测算"],
+        )
+        skipped_score = ScoreResult(
+            "pending_verification", None, "待核实", "待核实", {},
+            missing=["单工具查询未执行综合评分与九步流程"],
+        )
+        missing_all = [f"第{single_step.index}步{single_step.name}：{m}" for m in single_step.missing]
+        return ResearchResult(
+            inp.keyword, inp.marketplace, inp.as_of, overall, collected["contains_simulated"],
+            collected["statuses"], candidates, trend, [single_step], skipped_profit, skipped_score,
+            missing_all, "待核实", now_iso(), mode=mode, dimension=dimension,
+            executed_steps=[single_step.index],
+        )
+
+    # PR-02/三期：extras 演示夹具仅用户主动模拟且命中演示样例才加载；
+    # 在线模式不加载演示 extras（评论/供应商缺失标待核实）；显式传入尊重调用方
+    if extras is None:
+        extras = (load_mock_extras()
+                  if mode == "mock" and matches_demo_sample(inp.keyword, inp.marketplace)
+                  else {})
+    extras_simulated = bool(extras.get("simulated", True)) if extras else False
+    contains_simulated = collected["contains_simulated"] or extras_simulated
+    if contains_simulated:
+        overall = "含模拟"
+    elif collected["overall_label"] != "实时":
+        overall = collected["overall_label"]
+    else:
+        overall = "实时"
+    steps: list[StepResult] = []
+
+    # 1 市场概览
+    steps.append(_build_market_step(candidates, inp.currency))
+
+    # 2 趋势分析（下行先判季节性，不自动淘汰）
+    step2, _direction = _build_trend_step(trend)
+    steps.append(step2)
 
     # 3 类目穿透（细分类目/机会/竞争门槛；BSR/规模为估算须标注，缺失待核实）
     cat = extras.get("category") or {}
@@ -168,15 +246,8 @@ def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
          "note": "类目 BSR/规模为估算，须标注"}, m3))
 
     # 4 竞品分析
-    top = sorted(candidates, key=lambda c: (c.rank is None, c.rank or 0))[:5]
-    m4 = []
-    for c in top:
-        miss = c.missing_fields()
-        if miss:
-            m4.append(f"{c.asin or '未知ASIN'} 缺：{'、'.join(miss)}")
-    steps.append(StepResult(4, STEP_NAMES[3], "ok" if top else "pending_verification",
-        f"Top 竞品 {len(top)} 个（按搜索排名展示，排名不推销量；竞品估算销量无证据恒 null）",
-        {"competitors": [c.to_dict() for c in top]}, m4))
+    step4, top = _build_competitors_step(candidates)
+    steps.append(step4)
 
     # 5 评论分析（词典情感置信度低须标注；无真实评论不编造）
     reviews = extras.get("reviews") or {}
@@ -275,7 +346,8 @@ def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
             missing_all.append(f"第{s.index}步{ s.name}：{m}")
     return ResearchResult(inp.keyword, inp.marketplace, inp.as_of, overall, contains_simulated,
                           collected["statuses"], candidates, trend, steps, profit, score,
-                          missing_all, recommendation, now_iso(), mode=mode)
+                          missing_all, recommendation, now_iso(), mode=mode, dimension="all",
+                          executed_steps=[s.index for s in steps])
 
 
 def export_markdown(result: ResearchResult) -> str:

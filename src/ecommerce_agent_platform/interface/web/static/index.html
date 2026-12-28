@@ -253,22 +253,22 @@ const WALKTHROUGH_ITEMS = [
   { id:"ACC-005", mod:"选品", name:"利润测算", st:"接入", live:"部分", page:"research", target:"research?tab=overview&wk=ACC-005", expect:"能够返回 FBA 费用明细、净利润与利润率。", gap:"模拟模式支持按报价复算；在线模式缺真实成本与头程运费时停止计算。" },
   { id:"ACC-006", mod:"选品", name:"综合评分", st:"接入", live:"部分", page:"research", target:"research?tab=overview&wk=ACC-006", expect:"能够返回加权总分、等级与推荐动作。", gap:"模拟样例总分 72.75（B 级/谨慎）；缺数集不硬打分。" },
   { id:"ACC-007", mod:"选品", name:"报告生成", st:"接入", live:"待真机", page:"research", target:"research?tab=overview&wk=ACC-007", expect:"能够生成含来源 / 证据 / 置信度的结构化报告。", gap:"已按会话头隔离导出 Markdown，需走查在线与模拟切换不串数据。" },
-  { id:"ACC-008", mod:"选品", name:"单工具查询", st:"待验证", live:"待真机", page:"chat", expect:"能够针对单一维度返回结构化结果。", gap:"需在 /chat/ 用真实模型验收“仅查趋势”不触发九步全套。" },
-  { id:"ACC-009", mod:"选品", name:"通用问答", st:"待验证", live:"待真机", page:"chat", expect:"能够对非工具类问题给出合理回答。", gap:"需在 /chat/ 逐句验收问答边界，确保不误调业务工具。" },
-  { id:"ACC-010", mod:"跨端与权限", name:"交互界面（CLI 与 Web）", st:"另验", live:"另验", page:"walkthrough", unimpl:true, expect:"CLI 与 Web 界面均可正常使用且同题一致。", gap:"CLI 入口需在命令行单独验收，单看网页不能签收。" },
+  { id:"ACC-008", mod:"选品", name:"单工具查询", st:"接入", live:"待真机", page:"chat", expect:"能够针对单一维度返回结构化结果。", gap:"已支持 dimension=trend/competitors/market 单源查询，离线核验另一源调用为 0；真实模型与 Trends 待真机抽验。" },
+  { id:"ACC-009", mod:"选品", name:"通用问答", st:"接入", live:"待真机", page:"chat", expect:"能够对非工具类问题给出合理回答。", gap:"纯概念问答已绕过历史结果劫持且零业务工具调用，缺关键词调研触发追问；真实模型待真机复验。" },
+  { id:"ACC-010", mod:"跨端与权限", name:"交互界面（CLI 与 Web）", st:"接入", live:"离线验", page:"research", target:"research?tab=overview&wk=ACC-010", expect:"CLI 与 Web 界面均可正常使用且同题一致。", gap:"已补薄层 CLI（含 /help /tools /clear /cache /exit），复用 Web 同一服务，离线对比关键字段一致。" },
   { id:"ACC-011", mod:"供应链", name:"补货数量计算", st:"接入", live:"缺字段", page:"supply", target:"supply?tab=replenish&sku=white&budget=4000.00&wk=ACC-011", expect:"主场景净缺口 230 → 建议 240 件、货值 4,800 CNY。", gap:"模拟主例通过；真实 ERP 补货缺上市日、活动/缺货标记与在途可用日。" },
   { id:"ACC-012", mod:"供应链", name:"停止条件", st:"接入", live:"缺字段", page:"supply", target:"supply?tab=cases&data_mode=mock&wk=ACC-012", expect:"运行八类金样并核对停止原因。", gap:"隔离模拟，超预算保量转审。" },
   { id:"ACC-013", mod:"供应链", name:"供应商评分", st:"接入", live:"缺字段", page:"supply", target:"supply?tab=suppliers&wk=ACC-013", expect:"推荐价高交期短供应商并说明理由（课程称 SUP-B）。", gap:"已接后端推荐 SUP-FAST-02 与理由展示；课程 SUP-B 无显式映射，真实 ERP 报价字段未齐。" },
   { id:"ACC-014", mod:"供应链", name:"采购订单", st:"接入", live:"不写入", page:"supply", target:"supply?tab=orders&wk=ACC-014", expect:"能够创建 PO 并流转审批。", gap:"模拟内存状态机已跑通建单、送审、批准与驳回；重启清空，严禁真实 ERP 写入。" },
   { id:"ACC-015", mod:"供应链", name:"ERP 写入", st:"接入", live:"不写入", page:"supply", target:"supply?tab=e2e&wk=ACC-015", expect:"能够幂等写入并返回模拟 PO 号（实际回执 SIM-PO-0001）。", gap:"批准前禁执行，批准后真实模拟回执 SIM-PO-0001（非课程示意 PO-2026-0001）；严禁真实采购。" },
   { id:"ACC-016", mod:"供应链", name:"供应链闭环", st:"接入", live:"未接", page:"supply", target:"supply?tab=e2e&data_mode=mock&wk=ACC-016", expect:"试算、审批、模拟采购至到货。", gap:"基于模拟回执和交期推进观察日，未接真实入库。" },
-  { id:"ACC-017", mod:"跨端与权限", name:"权限控制", st:"另验", live:"缺鉴权", page:"approvals", expect:"越权操作抛 PermissionDenied。", gap:"课程服务端固定角色，越权返回 403 PermissionDenied。未接多用户登录。" },
+  { id:"ACC-017", mod:"跨端与权限", name:"权限控制", st:"接入", live:"固定角色", page:"approvals", expect:"越权操作抛 PermissionDenied。", gap:"课程服务端固定角色越权返 403 PermissionDenied，--course-role 缺失 --course-db 拒绝启动；未接多用户登录。" },
   { id:"ACC-018", mod:"供应链", name:"策略版本", st:"接入", live:"未接", page:"supply", target:"supply?tab=policy&data_mode=mock&wk=ACC-018", expect:"同一金额跨版本复算不同风险档。", gap:"登记、切换、回滚仅影响模拟复算。" },
   { id:"ACC-019", mod:"供应链", name:"审计看板", st:"接入", live:"本机存档", page:"supply", target:"supply?tab=audit&wk=ACC-019", expect:"能够多维过滤与聚合统计。", gap:"课程服务持久保存本机审计摘要，订单和审批意见仅在内存。" },
   { id:"ACC-020", mod:"选品", name:"外部服务异常", st:"接入", live:"受阻", page:"research", target:"research?data_mode=online&wk=ACC-020", expect:"数据源不可用时能正确降级（空结构 + 说明），不崩溃。", gap:"降级保护已生效不伪造模拟数据；真实 Google Trends 线上遇 429 限流（见真实源列）。" },
   { id:"ACC-021", mod:"选品", name:"单工具失败", st:"接入", live:"部分", page:"research", target:"research?data_mode=online&wk=ACC-021", expect:"单个工具失败不中断整体 Pipeline。", gap:"在线模式已保留 Amazon 成功结果并单列失败数据源。" },
   { id:"ACC-022", mod:"选品", name:"LLM 解析失败", st:"接入", live:"待真机", page:"research", target:"research?data_mode=online&wk=ACC-022", expect:"意图 / 报告解析失败时能降级为默认处理。", gap:"证据校验未过时已回退确定性事实总结，需真机抽验异常文本。" },
-  { id:"ACC-023", mod:"选品", name:"缓存命中", st:"另验", live:"待真机", page:"diagnostics", expect:"相同参数重复调用能命中缓存，避免重复计算。", gap:"需对照后端缓存日志或多次请求时间戳单独核验。" },
+  { id:"ACC-023", mod:"选品", name:"缓存命中", st:"接入", live:"离线验", page:"diagnostics", expect:"相同参数重复调用能命中缓存，避免重复计算。", gap:"已用可计数离线提供方验证二次命中零新增采集、保留原 collected_at、错误不缓存、跨会话隔离导出。" },
   { id:"ACC-024", mod:"供应链", name:"异常处理", st:"接入", live:"受阻", page:"supply", target:"supply?tab=replenish&ds=missing&wk=ACC-024", expect:"遇阻即停，能够正确降级并给出可读提示。", gap:"缺销量停算、未审批禁执行已验证可读提示；真实 ERP 缺字段/目录分页限制单独在库存页签提示。" },
   { id:"ACC-025", mod:"供应链", name:"幂等", st:"接入", live:"内存态", page:"approvals", expect:"重复提交不产生副作用（同键只生成一次 PO）。", gap:"同 run_id 重复提交与重复执行均复用同一张 SIM-PO-0001，重启清空。" },
   { id:"ACC-026", mod:"供应链", name:"审批跳步", st:"接入", live:"内存态", page:"approvals", expect:"非法状态迁移抛异常。", gap:"跳过采购经理或驳回后再批准均被后端拦截，状态不变。" },
@@ -2669,8 +2669,11 @@ function renderApprovalsPage(){
   const pend = all.filter(a => a.state === "PENDING");
   const done = all.filter(a => a.state !== "PENDING");
   const list = S.aprTab === "pending" ? pend : done;
+  const authNote = (LIVE.scState && LIVE.scState.course_auth_enforced)
+    ? ("服务端固定课程角色 · " + esc(LIVE.scState.course_role || "viewer") + "（越权返回 403 PermissionDenied；未接多用户登录系统）")
+    : "未启用课程权限（仅内存演示，传统演示可自行声明角色；启用 --course-db 与 --course-role 后强制服务端校验）";
   return '<div class="task-bar"><button class="btn sm ghost" type="button" data-page="home">← 返回首页</button><span class="sep">/</span><span class="task-name">审批中心</span></div>' +
-    '<div class="page-head"><div><h1>审批中心</h1><p>服务端课程角色 · ' + esc((LIVE.scState && LIVE.scState.course_role) || "传统演示") + '。仅本机模拟，未连接多用户登录系统。</p></div></div>' + ads +
+    '<div class="page-head"><div><h1>审批中心</h1><p>' + authNote + '</p></div></div>' + ads +
     '<section class="card">' +
       '<div class="toolbar"><div class="seg"><button type="button" data-atab="pending" class="' + (S.aprTab==="pending"?"on":"") + '">待审批 ' + pend.length + '</button><button type="button" data-atab="done" class="' + (S.aprTab==="done"?"on":"") + '">已处理 ' + done.length + '</button></div></div>' +
       '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>审批号</th><th>模块</th><th>对象</th><th class="r">金额</th><th>风险</th><th>状态</th><th>操作</th></tr></thead><tbody>' +
