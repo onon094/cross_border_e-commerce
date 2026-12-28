@@ -189,7 +189,7 @@ def handle_online_research(payload: dict | None, amazon_crawler=None,
         "missing": list(result.missing_all),
     }
 
-    source = ("online:amazon+google_trends" if mode == "online" and dimension == "all"
+    source = ("online:amazon+google_trends" if mode == "online" and dimension in ("all", "trend_competitors")
               else (f"online:{result.statuses[0].source}" if mode == "online" and result.statuses
                     else "mock:product_research_demo"))
     cache_hit = any(s.cached for s in result.statuses)
@@ -205,9 +205,14 @@ def handle_online_research(payload: dict | None, amazon_crawler=None,
         return _envelope("pending_verification", data, mode, source,
                          "missing", warnings)
     if dimension != "all":
-        single_ok = bool(ok_sources) and result.steps and result.steps[0].status == "ok"
-        return _envelope("ok" if single_ok else "pending_verification", data, mode, source,
-                         "complete" if single_ok else "partial", warnings, cache_hit=cache_hit)
+        all_ok = (
+            bool(ok_sources)
+            and len(ok_sources) == len(result.statuses)
+            and bool(result.steps)
+            and all(st.status == "ok" for st in result.steps)
+        )
+        return _envelope("ok" if all_ok else "pending_verification", data, mode, source,
+                         "complete" if all_ok else "partial", warnings, cache_hit=cache_hit)
     if profit.status != "ok" or score.status != "ok" \
             or result.recommendation == "待核实":
         return _envelope("pending_verification", data, mode, source,

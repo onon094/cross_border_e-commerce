@@ -79,8 +79,8 @@ _TOOLS: tuple[dict[str, Any], ...] = (
                     "as_of": {"type": "string", "description": "ISO 日期 YYYY-MM-DD"},
                     "dimension": {
                         "type": "string",
-                        "enum": ["all", "trend", "competitors", "market"],
-                        "description": "查询维度：trend 仅查搜索趋势，competitors 仅查竞品，market 仅查市场概览，all 完整九步",
+                        "enum": ["all", "trend", "competitors", "market", "trend_competitors"],
+                        "description": "查询维度：trend 仅查搜索趋势，competitors 仅查竞品，market 仅查市场概览，trend_competitors 仅查趋势和竞品（步骤2、4），all 完整九步",
                     },
                 },
                 "required": ["keyword"],
@@ -175,7 +175,8 @@ def tool_definitions(mode: str | None = None, *, external_modes: bool = False) -
                 "在线调研指定关键词的 Amazon 搜索结果（US 站）及 Google Trends 相对热度。"
                 "当前为已授权的 online 模式，无需 simulation_selected，可直接调用。"
                 "若用户明确只查单一维度（如只查搜索趋势、不做竞品和利润分析），必须传入 dimension=\"trend\"；"
-                "若只查竞品传 dimension=\"competitors\"；仅查市场概览传 dimension=\"market\"；完整调研传 dimension=\"all\"。"
+                "若只查竞品传 dimension=\"competitors\"；仅查市场概览传 dimension=\"market\"；"
+                "若明确只查搜索趋势和竞品（不做利润分析）传 dimension=\"trend_competitors\"；完整调研传 dimension=\"all\"。"
                 "若部分数据源受限（如趋势 HTTP 429），会保留已采集的 Amazon 商品、价格、来源与采集时间，"
                 "并明确标注趋势缺失、不做综合推荐；绝不要建议改用模拟数据代替真实数据。"
                 "仅只读查询不下单，不推断销量、不编造利润。"
@@ -183,7 +184,7 @@ def tool_definitions(mode: str | None = None, *, external_modes: bool = False) -
         elif mode == "mock":
             fn["description"] = (
                 "运行指定关键词的离线模拟选品分析。当前为用户主动选择的模拟模式，"
-                "支持 dimension=trend/competitors/market 单工具查询或 all 完整九步；"
+                "支持 dimension=trend/competitors/market/trend_competitors 限定维度查询或 all 完整九步；"
                 "结果必须标明为模拟数据；不联网、不下单，供应商仅为线索。"
             )
         elif mode in {"erp", "import"}:
@@ -468,9 +469,9 @@ class AgentToolDispatcher:
             )
         marketplace = str(arguments.get("marketplace") or "US").strip().upper()
         dimension = str(arguments.get("dimension") or "all").strip().lower()
-        if dimension not in {"all", "trend", "competitors", "market"}:
+        if dimension not in {"all", "trend", "competitors", "market", "trend_competitors"}:
             return self._error_outcome(
-                f"dimension 仅允许 all/trend/competitors/market，收到 {dimension!r}",
+                f"dimension 仅允许 all/trend/competitors/market/trend_competitors，收到 {dimension!r}",
                 mode=mode,
                 source="online:product_research",
                 reason_code="invalid_dimension",

@@ -351,8 +351,8 @@ def _research_mode(body: dict[str, Any]) -> str:
 def product_research(body: dict[str, Any]) -> dict[str, Any]:
     mode = _research_mode(body)
     dimension = str(body.get("dimension") or "all").strip().lower()
-    if dimension not in ("all", "trend", "competitors", "market"):
-        raise ApiError("dimension 只能是 all / trend / competitors / market")
+    if dimension not in ("all", "trend", "competitors", "market", "trend_competitors"):
+        raise ApiError("dimension 只能是 all / trend / competitors / market / trend_competitors")
     if mode == "online":
         from .research_online import handle_online_research
 

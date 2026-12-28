@@ -256,8 +256,8 @@ def test_acc008_single_tool_trend_and_competitors_and_429(monkeypatch):
         ("r2", "只查美国站 pet water fountain 的搜索趋势，不做竞品和利润分析", "competitors", {"amazon": 0, "trends": 1}, "trend", [2]),
         ("r3", "只查美国站 pet water fountain 的竞品，不看趋势", "all", {"amazon": 1, "trends": 0}, "competitors", [4]),
         ("r4", "仅查美国站 pet water fountain 的竞品，不做搜索趋势分析", "all", {"amazon": 1, "trends": 0}, "competitors", [4]),
-        # 明确要求两项时不得误收束为单维度
-        ("r5", "只查美国站 pet water fountain 的搜索趋势和竞品，不做利润分析", "all", {"amazon": 1, "trends": 1}, "all", None),
+        # 04-B-13-2：双维度（搜索趋势和竞品，不做利润分析）必须仅执行步骤 [2, 4]
+        ("r5", "只查美国站 pet water fountain 的搜索趋势和竞品，不做利润分析。", "all", {"amazon": 1, "trends": 1}, "trend_competitors", [2, 4]),
     ]
     for cid, prompt, model_dim, expected_counts, expected_dim, expected_steps in matrix:
         counts["amazon"] = counts["trends"] = 0
@@ -273,11 +273,58 @@ def test_acc008_single_tool_trend_and_competitors_and_429(monkeypatch):
         resp_case = orch_case.handle_turn(prompt, conversation_id=f"acc008-{cid}", mode="online")
         assert counts == expected_counts, f"{cid}: expected {expected_counts}, got {counts}"
         assert resp_case.tool_calls[0].arguments["dimension"] == expected_dim
-        if expected_steps is not None:
-            assert resp_case.status == "completed"
-            assert resp_case.tool_calls[0].result["data"]["executed_steps"] == expected_steps
-        else:
-            assert resp_case.tool_calls[0].result["data"]["dimension"] == "all"
+        assert resp_case.status == "completed"
+        res_data = resp_case.tool_calls[0].result["data"]
+        assert res_data["dimension"] == expected_dim
+        assert res_data["executed_steps"] == expected_steps
+        assert [s["index"] for s in res_data["steps"]] == expected_steps
+        if expected_dim == "trend_competitors":
+            assert "未执行市场概览、类目穿透、评论分析、关键词研究、利润测算、供应商寻源与综合评分" in resp_case.text
+
+    # 5) 04-B-13-2：双维度下趋势 429 部分失败仍仅执行 [2, 4]，不补假数据
+    counts["amazon"] = counts["trends"] = 0
+    trend_mode["value"] = "429"
+    llm_dual_429 = _ScriptedLLM([{
+        "role": "assistant", "content": None,
+        "tool_calls": [{"id": "c-r5-429", "type": "function", "function": {
+            "name": "agent_product_research",
+            "arguments": json.dumps({"keyword": "pet water fountain", "marketplace": "US", "dimension": "all"}),
+        }}],
+    }])
+    resp_dual_429 = AgentOrchestrator(
+        client=llm_dual_429, dispatcher=AgentToolDispatcher(), external_modes=True,
+    ).handle_turn(
+        "只查美国站 pet water fountain 的搜索趋势和竞品，不做利润分析。",
+        conversation_id="acc008-r5-429", mode="online",
+    )
+    assert counts == {"amazon": 1, "trends": 1}
+    assert resp_dual_429.status == "pending_verification"
+    dual_429_data = resp_dual_429.tool_calls[0].result["data"]
+    assert dual_429_data["dimension"] == "trend_competitors"
+    assert dual_429_data["executed_steps"] == [2, 4]
+    assert [s["index"] for s in dual_429_data["steps"]] == [2, 4]
+    assert "429" in resp_dual_429.text and "B0DEMO9991" in resp_dual_429.text
+
+    # 6) 04-B-13-2：明确要求完整九步仍保留 [1,2,3,4,5,6,7,8,9]
+    counts["amazon"] = counts["trends"] = 0
+    trend_mode["value"] = "ok"
+    llm_full = _ScriptedLLM([{
+        "role": "assistant", "content": None,
+        "tool_calls": [{"id": "c-full", "type": "function", "function": {
+            "name": "agent_product_research",
+            "arguments": json.dumps({"keyword": "pet water fountain", "marketplace": "US", "dimension": "all"}),
+        }}],
+    }, {"role": "assistant", "content": "已完成完整九步调研。"}])
+    resp_full = AgentOrchestrator(
+        client=llm_full, dispatcher=AgentToolDispatcher(), external_modes=True,
+    ).handle_turn(
+        "执行美国站 pet water fountain 的完整九步选品调研",
+        conversation_id="acc008-full", mode="online",
+    )
+    assert counts == {"amazon": 1, "trends": 1}
+    full_data = resp_full.tool_calls[0].result["data"]
+    assert full_data["dimension"] == "all"
+    assert full_data["executed_steps"] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
 
 
 # ---------------------------------------------------------------- ACC-009

@@ -18,12 +18,13 @@ from .scoring import ScoreResult, score_dimensions
 
 STEP_NAMES = ["市场概览", "趋势分析", "类目穿透", "竞品分析", "评论分析",
               "关键词研究", "利润测算", "供应商寻源", "综合评分"]
-VALID_DIMENSIONS = ("all", "trend", "competitors", "market")
+VALID_DIMENSIONS = ("all", "trend", "competitors", "market", "trend_competitors")
 _DIMENSION_SOURCES = {
     "all": None,
     "trend": ("google_trends",),
     "competitors": ("amazon",),
     "market": ("amazon",),
+    "trend_competitors": ("amazon", "google_trends"),
 }
 
 
@@ -181,32 +182,56 @@ def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
     trend: TrendSeries = collected["trend"]
     if dimension != "all":
         overall = collected["overall_label"]
-        if dimension == "trend":
+        status_by_src = {st.source: st.status for st in collected["statuses"]}
+        if dimension == "trend_competitors":
+            step2, _dir = _build_trend_step(trend)
+            if status_by_src.get("google_trends") == "error":
+                step2.status = "error"
+            step4, _top = _build_competitors_step(candidates)
+            if status_by_src.get("amazon") == "error":
+                step4.status = "error"
+            selected_steps = [step2, step4]
+            profit_missing = ["双维度查询未执行利润测算"]
+            score_missing = ["双维度查询未执行综合评分与九步流程"]
+        elif dimension == "trend":
             single_step, _dir = _build_trend_step(trend)
             if any(st.status == "error" for st in collected["statuses"]):
                 single_step.status = "error"
+            selected_steps = [single_step]
+            profit_missing = ["单工具查询未执行利润测算"]
+            score_missing = ["单工具查询未执行综合评分与九步流程"]
         elif dimension == "competitors":
             single_step, _top = _build_competitors_step(candidates)
             if any(st.status == "error" for st in collected["statuses"]):
                 single_step.status = "error"
+            selected_steps = [single_step]
+            profit_missing = ["单工具查询未执行利润测算"]
+            score_missing = ["单工具查询未执行综合评分与九步流程"]
         else:
             single_step = _build_market_step(candidates, inp.currency)
             if any(st.status == "error" for st in collected["statuses"]):
                 single_step.status = "error"
+            selected_steps = [single_step]
+            profit_missing = ["单工具查询未执行利润测算"]
+            score_missing = ["单工具查询未执行综合评分与九步流程"]
         skipped_profit = ProfitResult(
             "pending_verification", inp.currency, None, None, None, None,
-            missing=["单工具查询未执行利润测算"],
+            missing=profit_missing,
         )
         skipped_score = ScoreResult(
             "pending_verification", None, "待核实", "待核实", {},
-            missing=["单工具查询未执行综合评分与九步流程"],
+            missing=score_missing,
         )
-        missing_all = [f"第{single_step.index}步{single_step.name}：{m}" for m in single_step.missing]
+        missing_all = [
+            f"第{st.index}步{st.name}：{m}"
+            for st in selected_steps
+            for m in st.missing
+        ]
         return ResearchResult(
             inp.keyword, inp.marketplace, inp.as_of, overall, collected["contains_simulated"],
-            collected["statuses"], candidates, trend, [single_step], skipped_profit, skipped_score,
+            collected["statuses"], candidates, trend, selected_steps, skipped_profit, skipped_score,
             missing_all, "待核实", now_iso(), mode=mode, dimension=dimension,
-            executed_steps=[single_step.index],
+            executed_steps=[st.index for st in selected_steps],
         )
 
     # PR-02/三期：extras 演示夹具仅用户主动模拟且命中演示样例才加载；

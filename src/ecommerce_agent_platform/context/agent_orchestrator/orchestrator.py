@@ -186,10 +186,18 @@ def _infer_single_research_dimension(user_message: str) -> str | None:
     text = (user_message or "").strip()
     if not text:
         return None
+    if re.search(r"(?:完整九步|全部九步|九步流程|完整调研|全面调研|全部维度|全流程)", text):
+        return None
     cleaned = _NEGATED_COMPETITOR_RE.sub(" ", text)
-    if _ONLY_TREND_RE.search(cleaned) and not re.search(r"竞品|利润", cleaned):
+    has_restrict = bool(re.search(r"(?:只查|仅查|单独查|只看|仅看)", cleaned))
+    has_trend = bool(re.search(r"(?:搜索趋势|热度趋势|趋势)", cleaned))
+    has_comp = bool(re.search(r"(?:竞品|商品列表|候选商品)", cleaned))
+    has_profit = bool(re.search(r"利润", cleaned))
+    if has_restrict and has_trend and has_comp and not has_profit:
+        return "trend_competitors"
+    if _ONLY_TREND_RE.search(cleaned) and not has_comp and not has_profit:
         return "trend"
-    if _ONLY_COMPETITORS_RE.search(cleaned) and not re.search(r"趋势|利润", cleaned):
+    if _ONLY_COMPETITORS_RE.search(cleaned) and not has_trend and not has_profit:
         return "competitors"
     return None
 
@@ -874,7 +882,7 @@ class AgentOrchestrator:
                     t.tool_name == "agent_product_research"
                     and isinstance(t.result, dict)
                     and isinstance(t.result.get("data"), dict)
-                    and str(t.result["data"].get("dimension") or "all").lower() in {"trend", "competitors", "market"}
+                    and str(t.result["data"].get("dimension") or "all").lower() in {"trend", "competitors", "market", "trend_competitors"}
                     for t in traces
                 )
             ):
@@ -1117,6 +1125,72 @@ class AgentOrchestrator:
                 continue
             r_data = trace.result.get("data") if isinstance(trace.result.get("data"), dict) else {}
             dim = str(r_data.get("dimension") or "all").lower()
+            if dim == "trend_competitors":
+                kw = r_data.get("keyword") or trace.arguments.get("keyword") or ""
+                mp = r_data.get("marketplace") or trace.arguments.get("marketplace") or "US"
+                sources_raw = [s for s in (r_data.get("sources") or []) if isinstance(s, dict)]
+                src_map = {str(s.get("source") or ""): s for s in sources_raw}
+                steps_map = {
+                    int(s.get("index")): s
+                    for s in (r_data.get("steps") or [])
+                    if isinstance(s, dict) and s.get("index") is not None
+                }
+                lines = [
+                    f"限定维度查询（维度：`trend_competitors` · 执行步骤 `{list(r_data.get('executed_steps') or [2, 4])}` · 未执行九步完整流程）",
+                    f"- 站点 / 关键词：{mp} / {kw}",
+                    "- 已跳过：未执行市场概览、类目穿透、评论分析、关键词研究、利润测算、供应商寻源与综合评分。",
+                ]
+                for key, label in (("google_trends", "google_trends"), ("amazon", "amazon")):
+                    s_obj = src_map.get(key) or {}
+                    s_st = s_obj.get("status") or "error"
+                    s_mode = s_obj.get("mode") or "实时"
+                    s_cached = bool(s_obj.get("cached")) or s_mode == "缓存"
+                    s_ts = s_obj.get("collected_at") or (trace.result.get("meta") or {}).get("updated_at") or "待核实"
+                    s_code = s_obj.get("http_status")
+                    lines.append(
+                        f"- 数据来源 {label}：状态={s_st}"
+                        + (f"（HTTP {s_code}）" if s_code is not None else "")
+                        + f"；模式={s_mode}；缓存={'命中' if s_cached else '未命中'}；采集时间={s_ts}"
+                    )
+                trend_s = src_map.get("google_trends") or {}
+                trend_obj = r_data.get("trend") if isinstance(r_data.get("trend"), dict) else {}
+                pts = trend_obj.get("data") or []
+                if trend_s.get("status") == "ok" and pts:
+                    t_sum = (steps_map.get(2) or {}).get("summary") or "已获取时间序列"
+                    lines.append(f"- 趋势结果：{t_sum}（数据点数：{len(pts)}；相对热度非销量）")
+                else:
+                    lines.append(f"- 趋势阻塞说明：{trend_s.get('failure_reason') or '趋势数据缺失，已停止该源，不填模拟数据。'}")
+                amz_s = src_map.get("amazon") or {}
+                cands = [c for c in (r_data.get("candidates") or []) if isinstance(c, dict)]
+                if amz_s.get("status") == "ok" and cands:
+                    lines.append(f"- 竞品结果：返回 {len(cands)} 款样本（排名不推销量）：")
+                    for c in cands[:5]:
+                        p_txt = f"{c.get('price')} {c.get('currency') or 'USD'}" if c.get("price") is not None else "待核实"
+                        lines.append(f"  - 排名 {c.get('rank') or '—'} | {c.get('asin') or '待核实'} | {p_txt} | {str(c.get('title') or '')[:80]}")
+                else:
+                    lines.append(f"- 竞品阻塞说明：{amz_s.get('failure_reason') or '竞品数据缺失，已停止该源，不填模拟数据。'}")
+                all_ok = (
+                    (trend_s.get("status") == "ok")
+                    and (amz_s.get("status") == "ok")
+                )
+                missing_fields = tuple(
+                    dict.fromkeys(
+                        f"{s.get('source')}:{s.get('error_code') or 'error'}"
+                        for s in sources_raw
+                        if s.get("status") == "error" and s.get("source")
+                    )
+                )
+                return self._response(
+                    "completed" if all_ok else "pending_verification",
+                    "\n".join(lines),
+                    traces=traces,
+                    missing_fields=missing_fields,
+                    error_code=None,
+                    mode="online",
+                    real_model_succeeded=real_model_succeeded,
+                    answer_verified=False,
+                    answer_source="program_facts",
+                )
             if dim in {"trend", "competitors", "market"}:
                 kw = r_data.get("keyword") or trace.arguments.get("keyword") or ""
                 mp = r_data.get("marketplace") or trace.arguments.get("marketplace") or "US"
