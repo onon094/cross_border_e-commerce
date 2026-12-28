@@ -390,6 +390,33 @@ def test_acc009_general_qa_and_missing_keyword_clarification():
     assert r_hist.tool_calls == ()
     assert "35.29%" in r_hist.text
 
+    # 2b) 04-B-13-4：有选品历史时，含 ASIN/搜索趋势/FBA/报价 的概念问答均不得被历史结果劫持
+    concept_cases = [
+        ("什么是 ASIN？只解释概念", "ASIN 是亚马逊平台为每件商品分配的 10 位唯一标准识别码。"),
+        ("什么是搜索趋势？只解释概念", "搜索趋势反映某关键词在不同时间段内的相对搜索热度变化，并非实际销量。"),
+        ("FBA 是什么？", "FBA 是亚马逊提供的仓储与履约配送服务，由卖家将库存发往亚马逊仓库。"),
+        ("什么是报价？只解释概念", "报价是供应商针对特定产品、数量与交易条款给出的单价及费用说明。"),
+    ]
+    for idx, (question, concept_ans) in enumerate(concept_cases, 1):
+        r_concept = AgentOrchestrator(
+            client=_ScriptedLLM([{"role": "assistant", "content": concept_ans}]),
+            dispatcher=dispatcher,
+            external_modes=True,
+        ).handle_turn(question, conversation_id="acc009-hist", mode="online")
+        assert r_concept.status == "completed", f"concept_{idx}: {r_concept.status}"
+        assert r_concept.tool_calls == ()
+        assert concept_ans in r_concept.text
+        for leaked in ("B0HIST0001", "29.99", "Hist Fountain", "pet water fountain"):
+            assert leaked not in r_concept.text, f"concept_{idx} leaked {leaked!r}"
+
+    # 2c) 正常追问仍应引用会话内历史选品结果
+    r_followup = AgentOrchestrator(
+        client=_ScriptedLLM([{"role": "assistant", "content": "占位回答"}]),
+        dispatcher=dispatcher,
+        external_modes=True,
+    ).handle_turn("刚才第一款价格是多少", conversation_id="acc009-hist", mode="online")
+    assert "29.99" in r_followup.text and "B0HIST0001" in r_followup.text
+
     # 3) 缺关键词/空白关键词业务请求：触发追问，不作为普通问答糊弄
     llm_miss = _ScriptedLLM([{
         "role": "assistant", "content": None,
