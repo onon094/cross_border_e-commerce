@@ -70,7 +70,7 @@ def test_walkthrough_46_items_match_prd_ch17_and_split_live_status():
     for item, tab in (("ACC-012", "cases"), ("ACC-016", "e2e"), ("ACC-018", "policy")):
         assert by_id[item]["st"] == "接入"
         assert by_id[item]["target"] == f"supply?tab={tab}&data_mode=mock&wk={item}"
-    assert by_id["ACC-033"]["st"] == "示例"
+    assert by_id["ACC-033"]["st"] == "接入"
     assert "<th>真实源现状</th>" in js
     assert "liveTag(r.live)" in js
 
@@ -262,8 +262,8 @@ def test_ads_binds_group_payload_and_removes_hardcoded_experiment():
     assert "liveD.inventory_budget" in render_ads
     assert "liveD.experiment" in render_ads
     assert "liveD.blocked_change" in render_ads
-    assert "adOpenDemoApr" in render_ads
-    assert "缺少依据或尚未接入当前分组原生审批" in render_ads
+    assert "adOpenDemoApr" not in render_ads
+    assert "isMock && !stale && hasBasis && liveD.course_review" in render_ads
 
     ad_usd = module_data.advertising_operations({"mode": "mock", "store_id": "store-A", "currency": "USD", "window": "7", "start_date": "2026-12-01", "end_date": "2026-12-15"})
     ad_cny = module_data.advertising_operations({"mode": "mock", "store_id": "store-A", "currency": "CNY", "window": "14", "start_date": "2026-12-01", "end_date": "2026-12-15"})

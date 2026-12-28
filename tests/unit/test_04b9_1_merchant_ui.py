@@ -211,7 +211,7 @@ def test_home_walkthrough_modes_site_and_race_guards():
     assert all(v == 1 for v in Counter(ids).values())
     by_id = {x[0]: (x[1], x[2]) for x in items}
     assert by_id["ACC-028"][1] == "profit?tab=profit&sku=store-A_T恤_白_M&wk=ACC-028"
-    assert by_id["ACC-033"][0] == "示例"
-    assert by_id["ACC-033"][1] == "ads?tab=funnel&wk=ACC-033"
+    assert by_id["ACC-033"][0] == "接入"
+    assert by_id["ACC-033"][1] == "ads?tab=funnel&data_mode=mock&wk=ACC-033"
     assert by_id["ACC-034"][0] == "接入"
     assert by_id["ACC-034"][1] == "ads?tab=overview&wk=ACC-034"

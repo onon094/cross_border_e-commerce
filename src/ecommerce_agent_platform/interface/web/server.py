@@ -21,6 +21,14 @@ MAX_BODY = 8_000_000
 
 
 class Handler(BaseHTTPRequestHandler):
+    @property
+    def workspace(self):
+        return getattr(self.server, "workspace", None)
+
+    @property
+    def supply(self):
+        return self.workspace.supply if self.workspace else svc.SUPPLY
+
     server_version = "RouteAWebDemo/1.0"
 
     def log_message(self, fmt: str, *args) -> None:  # 简洁日志（剥离查询串，防泄露 result_id / session_id）
@@ -116,7 +124,7 @@ class Handler(BaseHTTPRequestHandler):
                     "data_modes": ["mock", "erp", "import", "online"],
                     "default_data_mode": "mock",
                     "erp_label": "教学 ERP",
-                    "supply_generation": svc.SUPPLY.generation,
+                    "supply_generation": self.supply.generation,
                 })
             elif path == "/api/product-research":
                 self._json(svc.product_research(params))
@@ -135,23 +143,30 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, md, "text/markdown; charset=utf-8",
                            {"Content-Disposition": f'attachment; filename="product_research_{ds}.md"'})
             elif path == "/api/supply-chain/catalog":
-                self._json(svc.SUPPLY.catalog(params))
+                self._json(self.supply.catalog(params))
             elif path == "/api/supply-chain/inventory":
-                self._json(svc.SUPPLY.inventory_preview(params))
+                self._json(self.supply.inventory_preview(params))
             elif path == "/api/supply-chain/candidates":
-                self._json(svc.SUPPLY.replenishment_candidates(params))
+                self._json(self.supply.replenishment_candidates(params))
             elif path == "/api/erp/status":
                 from .bootstrap import erp_bootstrap_status
                 self._json(erp_bootstrap_status())
             elif path == "/api/supply-chain/state":
-                self._json(svc.SUPPLY.state())
+                data = self.supply.state()
+                if self.workspace:
+                    data["course_role"] = self.workspace.role
+                    data["ad_reviews"] = self.workspace.reviews()
+                self._json(data)
+            elif path == "/api/course/archive" and self.workspace:
+                self._json(self.workspace.history())
             elif path == "/api/supply-chain/audit":
-                self._json(svc.SUPPLY.audit(params.get("run_id") or None))
+                self._json(self.supply.audit(params.get("run_id") or None))
             elif path == "/api/profit-reconciliation":
                 self._json(svc.profit_reconciliation(params))
             elif path == "/api/advertising-operations":
                 from . import module_data
-                self._json(module_data.advertising_operations(params))
+                data = module_data.advertising_operations(params)
+                self._json(self.workspace.ads(data, params) if self.workspace else data)
             elif path == "/api/customer-service":
                 from . import module_data
                 self._json(module_data.customer_service_workbench(params))
@@ -253,6 +268,29 @@ class Handler(BaseHTTPRequestHandler):
         path = unquote(urlparse(self.path).path)
         try:
             body = self._body()
+            if self.workspace:
+                if path.startswith(("/api/course/", "/api/supply-chain/")):
+                    if self.headers.get_content_type() != "application/json":
+                        raise svc.ApiError("课程操作要求 JSON", 415)
+                    if self.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none"):
+                        raise svc.ApiError("请从本机工作台操作", 403, "PermissionDenied")
+                if path.startswith("/api/course/"):
+                    if body.get("mode") != "mock":
+                        raise svc.ApiError("仅支持课程样例")
+                    if path == "/api/course/snapshot":
+                        return self._json(self.workspace.snapshot(body))
+                    if path == "/api/course/experiment":
+                        from . import module_data
+                        if body.get("action") not in ("submit", "approve", "reject"):
+                            raise svc.ApiError("请选择有效操作")
+                        args = {k: body.get(k) for k in ("currency", "window", "mode")}
+                        data = self.workspace.ads(module_data.advertising_operations(args), body, body["action"])
+                        return self._json(data["course_review"])
+                if path.startswith("/api/supply-chain/"):
+                    with self.supply.lock:
+                        self.workspace.authorize(path, body)
+                        if path == "/api/supply-chain/approvals/decide":
+                            return self._json(self.supply.decide(body))
             if path == "/api/product-research":
                 self._json(svc.product_research(body))
             elif path == "/api/product-research/online":
@@ -288,22 +326,22 @@ class Handler(BaseHTTPRequestHandler):
                 from .bootstrap import clear_erp_credentials
                 self._json(clear_erp_credentials())
             elif path == "/api/supply-chain/replenishment":
-                self._json(svc.SUPPLY.replenishment(body))
+                self._json(self.supply.replenishment(body))
             elif path == "/api/supply-chain/suppliers":
-                self._json(svc.SUPPLY.suppliers(str(body.get("sku_key") or "store-A_T恤_白_M")))
+                self._json(self.supply.suppliers(str(body.get("sku_key") or "store-A_T恤_白_M")))
             elif path in ("/api/supply-chain/purchase-orders", "/api/supply-chain/drafts"):
-                self._json(svc.SUPPLY.build_and_submit(body))
+                self._json(self.supply.build_and_submit(body))
             elif path == "/api/supply-chain/approvals/decide":
-                self._json(svc.SUPPLY.decide(body))
+                self._json(self.supply.decide(body))
             elif path == "/api/supply-chain/erp/execute":
-                self._json(svc.SUPPLY.execute_erp(body))
+                self._json(self.supply.execute_erp(body))
             elif path in ("/api/supply-chain/cases", "/api/supply-chain/policy", "/api/supply-chain/arrival"):
-                self._json(svc.SUPPLY.course(path.rsplit("/", 1)[1], body))
+                self._json(self.supply.course(path.rsplit("/", 1)[1], body))
             elif path == "/api/supply-chain/reset":
-                with svc.SUPPLY.lock:
-                    svc.SUPPLY.reset()
+                with self.supply.lock:
+                    self.supply.reset()
                 self._json({"status": "ok", "message": "供应链演示状态已重置（内存草稿、审批单、模拟 ERP、审计已清空）",
-                            "generation": svc.SUPPLY.generation})
+                            "generation": self.supply.generation})
             elif path == "/api/profit-reconciliation":
                 self._json(svc.profit_reconciliation({k: str(v) for k, v in body.items() if v is not None}))
             elif path == "/api/advertising-operations":
@@ -335,11 +373,18 @@ class Handler(BaseHTTPRequestHandler):
 ALLOWED_HOSTS = ("127.0.0.1", "localhost", "0.0.0.0")
 
 
-def make_server(host: str = "127.0.0.1", port: int = 8508) -> ThreadingHTTPServer:
+def make_server(host: str = "127.0.0.1", port: int = 8508, *, course_db=None, course_role="viewer") -> ThreadingHTTPServer:
     if host not in ALLOWED_HOSTS:
         raise ValueError("仅允许监听 127.0.0.1、localhost 或 0.0.0.0")
+    workspace = None
+    if course_db:
+        if host not in ("localhost", "127.0.0.1"):
+            raise ValueError("课程存档服务只允许本机访问")
+        from .course_workspace import Workspace
+        workspace = Workspace(course_db, course_role)
     bootstrap_runtime()
     httpd = ThreadingHTTPServer((host, port), Handler)
+    httpd.workspace = workspace
     httpd.daemon_threads = True
     return httpd
 
@@ -348,8 +393,10 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="跨境电商 Agent 平台 · 路线 A 本地 Web 演示（离线）")
     parser.add_argument("--port", type=int, default=8508)
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--course-db", help="本机模拟课程 SQLite 存档路径")
+    parser.add_argument("--course-role", default="viewer", help="服务端固定课程角色，默认只读")
     args = parser.parse_args(argv)
-    httpd = make_server(args.host, args.port)
+    httpd = make_server(args.host, args.port, course_db=args.course_db, course_role=args.course_role)
     display_host = "127.0.0.1" if args.host in ("127.0.0.1", "localhost", "0.0.0.0") else args.host
     scope = "可选全网卡访问" if args.host == "0.0.0.0" else "仅本机访问"
     print(

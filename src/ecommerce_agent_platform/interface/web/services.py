@@ -628,7 +628,8 @@ def product_research_analyze(
 class SupplyChainRuntime:
     """单例工作流：保留内存草稿、审批单、模拟 ERP 与审计。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, ledger_factory=InMemoryAuditLedger) -> None:
+        self.ledger_factory = ledger_factory
         self.lock = threading.RLock()
         self.reset()
 
@@ -638,7 +639,7 @@ class SupplyChainRuntime:
         self.draft_repo = InMemoryReplenishmentDraftRepository()
         repl = ReplenishmentSimulationService(draft_repository=self.draft_repo, snapshot_repository=snap_repo)
         self.supplier_repo = JsonMockSupplierRepository()
-        self.ledger = InMemoryAuditLedger()
+        self.ledger = self.ledger_factory()
         self.workflow = SupplyChainMvpWorkflowService(
             replenishment_service=repl,
             po_repository=InMemoryPurchaseOrderRepository(),
@@ -1553,7 +1554,7 @@ class SupplyChainRuntime:
                 order["run_id"], approval_id,
                 ApprovalAction.APPROVE if action == "approve" else ApprovalAction.REJECT,
                 actor_role=str(actor),
-                authorized=None if authorized is None else bool(authorized),
+                authorized=authorized is True,
                 note=str(body.get("note") or ""),
             )
             return {

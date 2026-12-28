@@ -1,0 +1,167 @@
+"""Loopback-only practice workspace. All writes here are local simulations."""
+import json
+import sqlite3
+from contextlib import closing
+from datetime import date
+from uuid import uuid4
+
+from ecommerce_agent_platform.context.advertising_operations.funnel import calculate_funnel, read_funnel_records
+from ecommerce_agent_platform.control_plane.infrastructure.memory_audit_ledger import InMemoryAuditLedger
+
+from . import module_data, services
+from .serialize import to_jsonable
+
+ROLES = ("viewer", "reviewer", "purchase_manager", "finance", "director", "advertising_owner")
+RIGHTS = {r: {r} for r in ROLES}
+RIGHTS["reviewer"] = {"purchase_manager", "advertising_owner"}
+
+
+class PermissionDenied(services.ApiError):
+    def __init__(self):
+        super().__init__("当前服务角色无权执行此操作，单据未变更。", 403, "PermissionDenied")
+
+
+class ArchiveLedger(InMemoryAuditLedger):
+    def __init__(self, workspace):
+        super().__init__()
+        self.workspace = workspace
+        self.batch = uuid4().hex
+
+    def append(self, **kwargs):
+        with self._lock:
+            entry = super().append(**kwargs)
+            # Free text (including approval comments), SKU and raw identifiers stay in memory.
+            event = {k: getattr(entry, k) for k in (
+                "entry_id", "occurred_at", "action_type", "result", "risk_level", "policy_version",
+            )}
+            event["actor_role"] = entry.actor_role if entry.actor_role in (*ROLES, "planner", "system", "buyer") else "other"
+            try:
+                with closing(self.workspace.connect()) as db, db:
+                    db.execute("INSERT INTO archive(batch,event) VALUES(?,?)", (self.batch, json.dumps(event)))
+            except Exception:
+                self._entries.pop()
+                self._sequence -= 1
+                raise
+            return entry
+
+
+def funnel_sample():
+    record = dict(ad_id="ACC-033", currency="USD", attribution_window_days=7,
+                  impressions=10000, clicks=200, conversions=20, spend="100", revenue="800",
+                  source="mock", is_mock=True, collected_at="2026-12-26T00:00:00Z")
+    g = calculate_funnel(read_funnel_records([record])).groups[0]
+    return {k: format(getattr(g, k) * 100, ".2f") + "%" if k in ("ctr", "cvr", "acos")
+            else format(getattr(g, k), ".2f") for k in ("ctr", "cpc", "cvr", "acos", "roas")}
+
+
+class Workspace:
+    def __init__(self, path, role):
+        if role not in ROLES:
+            raise ValueError("未知本机课程角色")
+        self.path, self.role = path, role
+        with closing(self.connect()) as db, db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS archive(id INTEGER PRIMARY KEY, batch TEXT, event TEXT);
+                CREATE TABLE IF NOT EXISTS experiments(id INTEGER PRIMARY KEY, scope TEXT UNIQUE, status TEXT);
+                CREATE TABLE IF NOT EXISTS snapshots(ticket TEXT, day TEXT, data TEXT, PRIMARY KEY(ticket,day));
+            """)
+        self.supply = services.SupplyChainRuntime(ledger_factory=lambda: ArchiveLedger(self))
+
+    def connect(self):
+        return sqlite3.connect(self.path, timeout=5)
+
+    def check(self, required, body):
+        if (required not in RIGHTS[self.role] or body.get("authorized", True) is not True
+                or body.get("actor_role") not in (None, required)):
+            raise PermissionDenied()
+
+    def authorize(self, path, body):
+        if path == "/api/supply-chain/approvals/decide":
+            if not isinstance(body.get("approval_id"), str):
+                raise PermissionDenied()
+            rec = self.supply.workflow._control_plane.get_approval_record(body.get("approval_id"))
+            required = rec.next_required_role if rec else None
+            self.check(required, body)
+            body["actor_role"] = required
+        elif self.role == "viewer" and path not in (
+            "/api/supply-chain/replenishment", "/api/supply-chain/suppliers", "/api/supply-chain/cases"
+        ):
+            raise PermissionDenied()
+        elif path in ("/api/supply-chain/purchase-orders", "/api/supply-chain/drafts",
+                      "/api/supply-chain/erp/execute", "/api/supply-chain/arrival", "/api/supply-chain/reset"):
+            self.check("purchase_manager", body)
+
+    def history(self):
+        with closing(self.connect()) as db:
+            events = db.execute("SELECT id,batch,event FROM archive ORDER BY id DESC LIMIT 500").fetchall()
+            total = db.execute("SELECT count(*) FROM archive").fetchone()[0]
+            return dict(total=total, rows=[dict(json.loads(e), archive_id=i, batch=b[:10])
+                                           for i, b, e in reversed(events)])
+
+    def reviews(self):
+        with closing(self.connect()) as db:
+            result = []
+            for key, scope, status in db.execute("SELECT id,scope,status FROM experiments ORDER BY id DESC"):
+                store, currency, window, exp = json.loads(scope)
+                result.append(dict(id=key, store=store, currency=currency, window=window,
+                                   variable=exp["primary_variable"], status=status))
+            return result
+
+    def ads(self, data, params, action=None):
+        if params.get("mode") != "mock" or not data.get("is_mock"):
+            if action:
+                raise services.ApiError("仅允许课程样例")
+            return data
+        data["course_sample"] = funnel_sample()
+        g = data.get("selected_group") or {}
+        exp = (data.get("experiment") or {}).get("experiment") or {}
+        valid = (data.get("status") == "ok" and not data.get("recommendations_blocked")
+                 and params.get("dataset", "normal") == "normal"
+                 and params.get("store_id", "store-A") == "store-A"
+                 and g.get("currency") == params.get("currency")
+                 and str(g.get("attribution_window_days")) == str(params.get("window"))
+                 and all(exp.get(k) for k in ("experiment_id", "primary_variable", "stop_line", "rollback", "budget_cap")))
+        if not valid:
+            if action:
+                raise services.ApiError("实验依据缺失或分组不一致")
+            return data
+        scope = json.dumps(["store-A", g["currency"], g["attribution_window_days"], exp], sort_keys=True)
+        with closing(self.connect()) as db, db:
+            if action:
+                self.check("advertising_owner", params)
+                db.execute("BEGIN IMMEDIATE")
+                if action == "submit":
+                    db.execute("INSERT OR IGNORE INTO experiments(scope,status) VALUES(?, 'PENDING')", (scope,))
+                elif action in ("approve", "reject"):
+                    status = "APPROVED" if action == "approve" else "REJECTED"
+                    if type(params.get("approval_id")) is not int:
+                        raise services.ApiError("请输入有效的实验审批号")
+                    count = db.execute("UPDATE experiments SET status=? WHERE scope=? AND id=? AND status='PENDING'",
+                                       (status, scope, params.get("approval_id"))).rowcount
+                    if not count:
+                        raise services.ApiError("审批单已处理或与当前分组不符", 409)
+                else:
+                    raise services.ApiError("未知审批操作")
+            row = db.execute("SELECT id,status FROM experiments WHERE scope=?", (scope,)).fetchone()
+        data["course_review"] = dict(id=row[0] if row else None, status=row[1] if row else "DRAFT",
+                                     executed=False, is_mock=True)
+        return data
+
+    def snapshot(self, body):
+        ticket = body.get("ticket_id")
+        if ticket not in [f"CS-{n:04d}" for n in range(7, 13)]:
+            raise services.ApiError("请选择有效模拟工单")
+        service = module_data.CustomerService(module_data.load_bundle())
+        with closing(self.connect()) as db, db:
+            if body.get("action") == "record":
+                if self.role == "viewer":
+                    raise PermissionDenied()
+                for day in (None, date(2027, 1, 2)):
+                    result = to_jsonable(service.record_conclusion(ticket, as_of=day))
+                    saved = {k: result[k] for k in ("ticket_id", "concluded_at", "status", "citations", "conclusion_text")}
+                    db.execute("INSERT OR IGNORE INTO snapshots VALUES(?,?,?)",
+                               (ticket, saved["concluded_at"], json.dumps(saved)))
+            elif body.get("action") != "read":
+                raise services.ApiError("未知快照操作")
+            rows = db.execute("SELECT data FROM snapshots WHERE ticket=? ORDER BY day", (ticket,)).fetchall()
+        return dict(ticket_id=ticket, rows=[json.loads(r[0]) for r in rows], is_mock=True)
