@@ -18,6 +18,27 @@ from .bootstrap import bootstrap_runtime
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_BODY = 8_000_000
+MAX_TRENDS_CSV_BYTES = 256 * 1024
+
+
+def _safe_trends_error_message(exc: Exception, csv_text: str) -> str:
+    msg = str(exc).strip()
+    if not msg or len(msg) > 200 or "\n" in msg or "\r" in msg:
+        return "Trends CSV 内容无效"
+    raw_csv = csv_text.strip()
+    if raw_csv and raw_csv in msg:
+        return "Trends CSV 内容无效"
+    for line in csv_text.splitlines():
+        s_line = line.strip()
+        if len(s_line) >= 4 and s_line in msg:
+            return "Trends CSV 内容无效"
+        for cell in line.split(","):
+            s_cell = cell.strip().strip('"').strip("'")
+            if not s_cell:
+                continue
+            if (len(s_cell) >= 6 and s_cell in msg) or f"'{s_cell}'" in msg or f'"{s_cell}"' in msg:
+                return "Trends CSV 内容无效"
+    return msg
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -137,6 +158,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(svc.product_research(body))
             elif path == "/api/product-research/proxy-status":
                 self._json(svc.product_research_proxy_status())
+            elif path == "/api/sourcing/1688/status":
+                from ecommerce_agent_platform.infrastructure.sourcing.apify_1688_client import get_apify_status
+                self._json(get_apify_status())
             elif path == "/api/product-research/export-markdown":
                 ds = params.get("dataset") or "normal"
                 if ds not in ("normal", "missing", "online"):
@@ -341,6 +365,46 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/product-research/analyze":
                 sid = self.headers.get("X-Research-Session")
                 self._json(svc.product_research_analyze(body, session_id=sid))
+            elif path == "/api/product-research/sourcing-fx":
+                from . import sourcing_fx
+                from .bootstrap import current_data_service
+                try:
+                    if body == {"action": "read_rate"}:
+                        return self._json(sourcing_fx.budget_rate(current_data_service()))
+                    return self._json(sourcing_fx.estimate(body))
+                except ValueError as exc:
+                    raise svc.ApiError(str(exc), 400) from None
+            elif path == "/api/product-research/trends-csv":
+                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype in ("multipart/form-data", "text/csv"):
+                    raise svc.ApiError("仅支持 JSON 请求")
+                keyword = body.get("keyword")
+                csv_text = body.get("csv_text")
+                if not isinstance(keyword, str) or not keyword.strip():
+                    raise svc.ApiError("keyword 须为非空字符串")
+                if not isinstance(csv_text, str) or not csv_text.strip():
+                    raise svc.ApiError("csv_text 须为非空字符串")
+                if len(keyword.encode("utf-8")) > MAX_TRENDS_CSV_BYTES or len(csv_text.encode("utf-8")) > MAX_TRENDS_CSV_BYTES:
+                    raise svc.ApiError("请求内容不能超过 256 KiB")
+                from ecommerce_agent_platform.context.product_research.trends_csv import summarize_csv_text, TrendsCsvError
+                try:
+                    return self._json(summarize_csv_text(body["csv_text"], body["keyword"]))
+                except (TrendsCsvError, ValueError) as exc:
+                    raise svc.ApiError(_safe_trends_error_message(exc, csv_text), 400)
+            elif path == "/api/sourcing/1688/search":
+                from ecommerce_agent_platform.infrastructure.sourcing.apify_1688_client import Apify1688Client
+                res = Apify1688Client().search_items(
+                    str(body.get("keyword") or ""),
+                    max_results=int(body.get("max_results") or body.get("page_size") or 3),
+                    cache_only=bool(body.get("cache_only", False)),
+                )
+                http_code = 400 if res.error_code == "invalid_input" else 200
+                self._json(res.to_dict(), http_code)
+            elif path == "/api/sourcing/1688/item-detail":
+                from ecommerce_agent_platform.infrastructure.sourcing.apify_1688_client import Apify1688Client
+                res = Apify1688Client().get_item_detail(body.get("item_id") or "")
+                http_code = 400 if res.error_code == "invalid_input" else 200
+                self._json(res.to_dict(), http_code)
             elif path == "/api/chat":
                 from .chat_api import handle_chat
                 payload, status = handle_chat(body)

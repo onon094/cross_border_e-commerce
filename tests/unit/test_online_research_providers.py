@@ -5,7 +5,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from ecommerce_agent_platform.context.product_research import collect_sources
 from ecommerce_agent_platform.context.product_research.providers import (
-    AmazonSearchCrawler, online_marketplace_supported, trends_geo, trends_hl,
+    AmazonSearchCrawler, GoogleTrendsProvider, online_marketplace_supported, trends_geo, trends_hl,
 )
 
 
@@ -14,8 +14,39 @@ def test_trends_uk_maps_to_gb():
     assert trends_geo("uk") == "GB"
     assert trends_geo("GB") == "GB"
     assert trends_hl("UK") == "en-GB"
-    assert trends_geo("US") == "" and trends_hl("US") == "en-US"
+    assert trends_geo("US") == "US" and trends_hl("US") == "en-US"
+    assert trends_geo("GLOBAL") == ""
     assert trends_geo("DE") == "DE"
+
+
+class _FakeTrendsCache:
+    def __init__(self, payload, collected_at="2026-01-01T00:00:00+00:00"):
+        self.payload = payload
+        self.collected_at = collected_at
+
+    def get(self, source, marketplace, keyword, timeframe=""):
+        return (self.payload, self.collected_at)
+
+
+class _CooldownLimiter:
+    def check_cooldown(self, source):
+        return 30
+
+
+def test_trends_cache_hit_requires_matching_geo():
+    stale_cache = _FakeTrendsCache({"keyword": "pet water fountain", "geo": "", "data": []})
+    provider = GoogleTrendsProvider(timeout=1, cache=stale_cache, rate_limiter=_CooldownLimiter())
+    assert provider.fetch("pet water fountain", marketplace="US") is None
+    assert provider.last_cached is False
+    assert provider.last_error_code == "cooldown_active"
+
+    global_hit = provider.fetch("pet water fountain", marketplace="GLOBAL")
+    assert global_hit is not None and global_hit["geo"] == "" and provider.last_cached is True
+
+    us_cache = _FakeTrendsCache({"keyword": "pet water fountain", "geo": "US", "data": []})
+    provider_us = GoogleTrendsProvider(timeout=1, cache=us_cache, rate_limiter=_CooldownLimiter())
+    us_hit = provider_us.fetch("pet water fountain", marketplace="US")
+    assert us_hit is not None and us_hit["geo"] == "US" and provider_us.last_cached is True
 
 
 def test_amazon_online_non_us_unsupported_explicit():

@@ -219,7 +219,8 @@ def _render_online_markdown(online: dict[str, Any], result_id: str) -> str:
         f"- 查询结果 ID：`{result_id}`",
         f"- 关键词：{keyword}",
         f"- 站点：{marketplace or '待核实'}",
-        "- 数据模式：online（在线采集，绝不自动切换模拟）",
+        ("- 数据模式：Amazon 查询与 Google Trends CSV 导入（非实时）"
+         if trend.get("source") == "google_trends_csv" else "- 数据模式：online（在线采集，绝不自动切换模拟）"),
         f"- 总体标注：{data.get('overall_label') or '待核实'}",
         f"- 整体状态：{online.get('status') or 'error'}",
         f"- 完整度：{meta.get('completeness') or 'missing'}",
@@ -366,10 +367,31 @@ def product_research(body: dict[str, Any]) -> dict[str, Any]:
             "mode": "online",
             "dimension": dimension,
         }
-        for key in ("sale_price", "target_profit", "fees_total", "actual_quote", "dimension_scores"):
+        for key in ("sale_price", "target_profit", "fees_total", "actual_quote", "dimension_scores", "sourcing_keyword", "sourcing_max_results"):
             if key in body and body.get(key) not in (None, ""):
                 online_body[key] = body.get(key)
-        result = handle_online_research(online_body)
+        if "trends_csv" in body:
+            text = body["trends_csv"]
+            if (dimension != "all" or online_body["marketplace"] != "US"
+                    or not isinstance(text, str) or not text.strip()
+                    or len(text.encode("utf-8")) > 256 * 1024):
+                raise ApiError("请选择美国站完整调研，并上传不超过 256 KiB 的趋势 CSV")
+            from ecommerce_agent_platform.context.product_research.trends_csv import summarize_csv_text
+            try:
+                summary = summarize_csv_text(text, online_body["keyword"])
+            except ValueError:
+                raise ApiError("趋势 CSV 与当前关键词不匹配或数据无效，请重新导入") from None
+
+            class ImportedTrend:
+                last_collected_at = summary["collected_at"]
+
+                def fetch(self, keyword, marketplace, timeframe):
+                    return summary
+
+            result = handle_online_research(online_body, trends_provider=ImportedTrend())
+            result["meta"]["source"] = "online:amazon+import:google_trends_csv"
+        else:
+            result = handle_online_research(online_body)
         data = result.get("data") if isinstance(result.get("data"), dict) else None
         payload = dict(result)
         payload["is_mock"] = False

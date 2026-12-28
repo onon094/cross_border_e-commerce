@@ -55,10 +55,8 @@ MARKETPLACE_DOMAINS = {"US": "com", "UK": "co.uk", "DE": "de", "JP": "co.jp", "C
 # 三期：Amazon 在线本轮仅支持美国站演示，非 US 不按 USD 乱解析（见 search 守卫）
 MARKETPLACE_CURRENCY = {"US": "USD"}
 ONLINE_SUPPORTED_MARKETPLACES = {"US"}
-# Google Trends 地区代码：英国站 marketplace=UK 对应 geo=GB（pytrends 与 explore 均用 GB）
-# 注：保留 US→"" 以兼容既有单元测试 test_trends_uk_maps_to_gb；已知 Google Trends 语义中 "" 为全球、"US" 为美国，
-# 已在 04-C 交付报告中单独标注待产品/Alpha 决策是否修正。
-TRENDS_GEO = {"US": "", "GLOBAL": "", "UK": "GB", "GB": "GB", "DE": "DE",
+# Google Trends 地区代码：US→US，GLOBAL→""（全球），英国站 marketplace=UK 对应 geo=GB（pytrends 与 explore 均用 GB）
+TRENDS_GEO = {"US": "US", "GLOBAL": "", "UK": "GB", "GB": "GB", "DE": "DE",
               "JP": "JP", "CA": "CA", "AU": "AU"}
 TRENDS_HL = {"US": "en-US", "UK": "en-GB", "GB": "en-GB", "DE": "de-DE",
              "JP": "ja-JP", "CA": "en-CA", "AU": "en-AU"}
@@ -76,7 +74,7 @@ _AMAZON_BOILERPLATE_TITLES = {
 
 
 def trends_geo(marketplace: str) -> str:
-    """marketplace → Google Trends geo 代码（UK→GB；US 暂留空串以兼容既有单测）。"""
+    """marketplace → Google Trends geo 代码（US→US，GLOBAL→""，UK→GB）。"""
     return TRENDS_GEO.get((marketplace or "").strip().upper(), (marketplace or "").strip().upper())
 
 
@@ -488,11 +486,12 @@ class GoogleTrendsProvider:
             hit = self._cache.get("google_trends", mp, keyword, timeframe=tf)
             if hit is not None:
                 cached_data, collected_at = hit
-                self.last_cached = True
-                self.last_collected_at = collected_at
-                self.last_error_code = ERROR_OK
-                self.last_elapsed_ms = int((time.perf_counter() - started) * 1000)
-                return dict(cached_data)
+                if isinstance(cached_data, dict) and cached_data.get("geo") == geo:
+                    self.last_cached = True
+                    self.last_collected_at = collected_at
+                    self.last_error_code = ERROR_OK
+                    self.last_elapsed_ms = int((time.perf_counter() - started) * 1000)
+                    return dict(cached_data)
 
         if self._rate_limiter is not None:
             cooldown_left = self._rate_limiter.check_cooldown("google_trends")

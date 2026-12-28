@@ -1,4 +1,20 @@
-# 跨境电商 AI Agent 平台（任务 01：单商品补货试算）
+# 跨境电商 AI Agent 平台
+
+> **当前默认入口（2026-12 更新）**：全新统一前端位于 [`streamlit_workbench/`](streamlit_workbench/README.md)（shadcn-admin 极简风格，集成「选品调研 / 供应链与补货 / 利润与对账 / 广告运营 / 客服与退货 / 审批中心」）。
+> 早期 `run_web_demo.py`（原 8519/8529/8530 演示服务）与旧版 `streamlit_app.py` 已**停运**，仅保留底层代码供适配器与回归测试复用。
+>
+> **快速启动当前工作台**：
+> ```powershell
+> Set-Location streamlit_workbench
+> $env:NO_PROXY = "localhost,127.0.0.1,::1"
+> python -X utf8 -m streamlit run app.py --server.port 8501 --browser.gatherUsageStats false
+> ```
+>
+> **数据口径说明**：支持「本地样例（推荐）」离线演示与「教学 ERP / 在线」只读接入；所有写操作仅在本地演示队列中生成草稿/审批单，不会向真实 ERP 或电商平台下单、发信或调价。
+
+---
+
+## 历史说明（原任务 01 架构与测试指南）
 
 本工程遵循领域驱动设计（DDD）分层架构，采用 Python + Streamlit 一体化实现。周二联演统一入口按顺序接入三页：选品调研、供应链与模拟采购、利润与对账；三页仍可按独立端口分别启动。
 

@@ -98,8 +98,21 @@ def _parse_scores(value, warnings: list) -> dict | None:
     return out
 
 
+def _lookup_cached_1688_suppliers(sourcing_keyword: str, *, sourcing_client=None, max_results: int = 10):
+    """仅读取已有 1688 真实缓存，绝不自动发起付费 Apify 采集。"""
+    if not sourcing_keyword:
+        return None
+    try:
+        if sourcing_client is None:
+            from ecommerce_agent_platform.infrastructure.sourcing.apify_1688_client import Apify1688Client
+            sourcing_client = Apify1688Client()
+        return sourcing_client.search_items(sourcing_keyword, max_results=max_results, cache_only=True)
+    except Exception:
+        return None
+
+
 def handle_online_research(payload: dict | None, amazon_crawler=None,
-                           trends_provider=None) -> dict:
+                           trends_provider=None, sourcing_client=None) -> dict:
     """在线选品入口（mode 缺省 online；payload.mode="mock" 为用户主动模拟）。"""
     payload = payload or {}
     mode = str(payload.get("mode") or "online").strip().lower()
@@ -136,17 +149,81 @@ def handle_online_research(payload: dict | None, amazon_crawler=None,
         fees={"其他费用": fees_total},
         actual_quote=quote, dimension_scores=scores,
     )
-    # 在线不加载演示 extras；模拟由 pipeline 按演示样例匹配决定
+    # 仅在 online 完整流程下尝试读取已有 1688 真实缓存（绝不自动发起付费采集、绝不填入模拟供应商）
+    sourcing_keyword = str(payload.get("sourcing_keyword") or "").strip() or keyword
+    sourcing_res = None
+    real_suppliers: list[dict] = []
+    if mode == "online" and dimension == "all":
+        sourcing_res = _lookup_cached_1688_suppliers(
+            sourcing_keyword,
+            sourcing_client=sourcing_client,
+            max_results=int(payload.get("sourcing_max_results") or 10),
+        )
+        if sourcing_res is not None and getattr(sourcing_res, "items", None):
+            real_suppliers = list(sourcing_res.items)
+
+    # 在线不加载演示 extras；若有真实 1688 缓存则显式标 simulated=False；模拟由 pipeline 按演示样例匹配决定
+    if mode == "online":
+        online_extras = {"simulated": False, "suppliers": real_suppliers} if real_suppliers else {}
+    else:
+        online_extras = None
     result = run_research(inp, amazon_crawler=amazon_crawler,
                           trends_provider=trends_provider,
-                          extras={} if mode == "online" else None)
+                          extras=online_extras)
 
     source_failures = [s.failure_reason for s in result.statuses
                        if s.status == "error" and s.failure_reason]
     warnings.extend(source_failures)
+
+    sup_price_currency = None
+    if real_suppliers:
+        sup_curs: set[str] = set()
+        sup_cur_bad = False
+        for s in real_suppliers:
+            sc = str(s.get("currency") or "").strip().upper()
+            if sc:
+                sup_curs.add(sc)
+            else:
+                sup_cur_bad = True
+            if bool(s.get("currency_conflict")):
+                sup_cur_bad = True
+            for tr in (s.get("price_tiers") or []):
+                if isinstance(tr, dict):
+                    tc = str(tr.get("currency") or "").strip().upper()
+                    if tc:
+                        sup_curs.add(tc)
+        if not sup_cur_bad and len(sup_curs) == 1:
+            sup_price_currency = next(iter(sup_curs))
+
     if mode == "online" and dimension == "all":
-        warnings.extend(_ONLINE_MISSING_WARNINGS)
+        if real_suppliers:
+            warnings.append("评论正文数据缺失（在线搜索结果不含评论正文），好评原因/差评痛点待核实，不编造")
+            if sup_price_currency:
+                warnings.append(f"1688 货源为未审核真实缓存线索（报价 {sup_price_currency} / 售价 USD 分列未自动换汇）；承诺发货时间≠采购总交期")
+            else:
+                warnings.append("1688 货源为未审核真实缓存线索（报价币种待核实：缺失或冲突，不默认 CNY 且不落入 USD 利润）；承诺发货时间≠采购总交期")
+        else:
+            warnings.extend(_ONLINE_MISSING_WARNINGS)
     warnings.extend(result.missing_all)
+
+    step8 = next((s for s in result.steps if s.index == 8), None)
+    supplier_leads = None
+    if mode == "online" and dimension == "all":
+        supplier_leads = {
+            "source": "apify_1688" if real_suppliers else None,
+            "sourcing_keyword": sourcing_keyword,
+            "status": step8.status if step8 else "pending_verification",
+            "cached": bool(getattr(sourcing_res, "cached", False)) if real_suppliers else False,
+            "collected_at": getattr(sourcing_res, "collected_at", None) if real_suppliers else None,
+            "error_code": getattr(sourcing_res, "error_code", None) if sourcing_res is not None else "cache_miss",
+            "message": getattr(sourcing_res, "message", "暂无 1688 真实缓存，未自动发起付费采集。") if sourcing_res is not None else "暂无 1688 真实缓存，未自动发起付费采集。",
+            "items": real_suppliers,
+            "capital_note": (step8.details or {}).get("capital_note") if step8 else None,
+            "missing_fields": list(step8.missing) if step8 else ["1688货源缓存缺失，未自动发起付费采集"],
+            "price_currency": sup_price_currency,
+            "sale_currency": "USD",
+            "is_mock": False,
+        }
 
     profit, score = result.profit, result.score
     data = {
@@ -169,8 +246,9 @@ def handle_online_research(payload: dict | None, amazon_crawler=None,
         "candidates": [c.to_dict() for c in result.candidates],
         "trend": result.trend.to_dict(),
         "steps": [{"index": s.index, "name": s.name, "status": s.status,
-                   "summary": s.summary, "missing": list(s.missing)}
+                   "summary": s.summary, "details": s.details, "missing": list(s.missing)}
                   for s in result.steps],
+        "supplier_leads": supplier_leads,
         "profit": {
             "status": profit.status,
             "max_purchase_price": profit.max_purchase_price.display()

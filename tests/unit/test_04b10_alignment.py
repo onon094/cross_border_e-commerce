@@ -285,7 +285,7 @@ def test_customer_service_live_tickets_empty_and_error_states():
     assert "liveCs.knowledge" in render_cs
     assert "未回退静态示例工单 TK-1001" in render_cs
     assert "已禁止回退为静态 TK-1001" in render_cs
-    assert "纯前端规则预览（与上方后端工单独立）" in render_cs
+    assert "买家消息快速模拟测试" in render_cs
 
     # 校验全部 6 个后端模拟工单与安全边界
     statuses = {}

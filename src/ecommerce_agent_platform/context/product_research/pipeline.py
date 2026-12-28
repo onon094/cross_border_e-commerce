@@ -8,7 +8,7 @@
 from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 
 from .models import Candidate, TrendSeries, now_iso, validate_date
 from .money import Money, format_money, format_percent, to_decimal
@@ -180,6 +180,13 @@ def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
                                 dimensions=_DIMENSION_SOURCES[dimension])
     candidates: list[Candidate] = collected["candidates"]
     trend: TrendSeries = collected["trend"]
+    imported_trend = mode == "online" and trend.source == "google_trends_csv"
+    if imported_trend:
+        for src in collected["statuses"]:
+            if src.source == "google_trends":
+                src.mode = "CSV 导入（非实时）"
+        collected["overall_label"] = " + ".join(
+            f"{src.source}（{src.mode}）" for src in collected["statuses"])
     if dimension != "all":
         overall = collected["overall_label"]
         status_by_src = {st.source: st.status for st in collected["statuses"]}
@@ -255,6 +262,8 @@ def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
 
     # 2 趋势分析（下行先判季节性，不自动淘汰）
     step2, _direction = _build_trend_step(trend)
+    if imported_trend:
+        step2.summary = f"美国站 CSV 导入（非实时）· {trend.timeframe} · {len(trend.points)} 周 · " + step2.summary
     steps.append(step2)
 
     # 3 类目穿透（细分类目/机会/竞争门槛；BSR/规模为估算须标注，缺失待核实）
@@ -318,31 +327,227 @@ def run_research(inp: ResearchInput, amazon_crawler=None, trends_provider=None,
                            for k, v in profit.fee_breakdown.items()}},
         m7 + warn7))
 
-    # 8 供应商寻源（只是线索未审核）
+    # 8 供应商寻源（只是线索未审核；区分模拟供应商与真实 1688 缓存线索，严禁把发货时间当作总交期）
     suppliers = extras.get("suppliers") or []
     m8 = []
+    moq_cost = None
+    has_real_sourcing = bool(suppliers) and not extras_simulated
     if not suppliers:
         m8.append("无供应商线索，报价/MOQ/交期待核实")
-    sup_summary = "供应商只是线索、未审核；" + ("；".join(
-        f"{s.get('name')} 报价 {s.get('quote')} {s.get('currency')}、MOQ {s.get('moq')}、交期 {s.get('lead_time_days')} 天、风险 {s.get('risk')}"
-        for s in suppliers) if suppliers else "待核实")
-    # 资金占用演示样例（演示假设）：报价40元×MOQ500=20000；试销100多备400占用16000
-    capital_note = None
-    for s in suppliers:
-        if s.get("quote") is not None and s.get("moq"):
-            total = to_decimal(str(s["quote"])) * int(s["moq"])
-            capital_note = f"首批资金占用（演示假设）：{s['quote']} {s.get('currency')} × MOQ {s['moq']} = {format_money(total, s.get('currency') or 'CNY')}"
-    steps.append(StepResult(8, STEP_NAMES[7], "ok" if suppliers else "pending_verification",
+    if extras_simulated or not suppliers:
+        sup_summary = "供应商只是线索、未审核；" + ("；".join(
+            f"{s.get('name')} 报价 {s.get('quote')} {s.get('currency')}、MOQ {s.get('moq')}、交期 {s.get('lead_time_days')} 天、风险 {s.get('risk')}"
+            for s in suppliers) if suppliers else "待核实")
+        capital_note = None
+        for s in suppliers:
+            if s.get("quote") is not None and s.get("moq"):
+                total = to_decimal(str(s["quote"])) * int(s["moq"])
+                capital_note = f"首批资金占用（演示假设）：{s['quote']} {s.get('currency')} × MOQ {s['moq']} = {format_money(total, s.get('currency') or 'CNY')}"
+        step8_status = "ok" if suppliers else "pending_verification"
+    else:
+        def _safe_dec(val):
+            if val is None or isinstance(val, bool):
+                return None
+            try:
+                d = to_decimal(str(val))
+                return d if d >= 0 else None
+            except Exception:
+                return None
+
+        def _safe_pos_int(val):
+            if val is None or isinstance(val, bool):
+                return None
+            if isinstance(val, int):
+                return val if val > 0 else None
+            try:
+                d = to_decimal(str(val))
+                return int(d) if d > 0 and d == int(d) else None
+            except Exception:
+                return None
+
+        def _safe_nonneg_int(val):
+            if val is None or isinstance(val, bool):
+                return None
+            if isinstance(val, int):
+                return val if val >= 0 else None
+            try:
+                d = to_decimal(str(val))
+                return int(d) if d >= 0 and d == int(d) else None
+            except Exception:
+                return None
+
+        parts = []
+        capital_note = None
+        seen_missing: set[str] = set()
+        seen_summary_curs: set[str] = set()
+        has_unverified_cur = False
+
+        def _add_m8(msg: str) -> None:
+            if msg and msg not in seen_missing:
+                seen_missing.add(msg)
+                m8.append(msg)
+
+        for idx, s in enumerate(suppliers):
+            tiers = s.get("price_tiers") if isinstance(s.get("price_tiers"), list) else []
+            cur_set: set[str] = set()
+            raw_cur = str(s.get("currency") or "").strip().upper()
+            if raw_cur:
+                cur_set.add(raw_cur)
+            for tr in tiers:
+                if isinstance(tr, dict):
+                    tc = str(tr.get("currency") or "").strip().upper()
+                    if tc:
+                        cur_set.add(tc)
+            if bool(s.get("currency_conflict")) or len(cur_set) > 1:
+                cur_state, cur = "conflict", None
+                has_unverified_cur = True
+                _add_m8("币种冲突，起订金额与跨币利润待核实")
+            elif len(cur_set) == 0:
+                cur_state, cur = "missing", None
+                has_unverified_cur = True
+                _add_m8("币种缺失，起订金额与跨币利润待核实")
+            else:
+                cur_state, cur = "ok", next(iter(cur_set))
+                seen_summary_curs.add(cur)
+            cur_label = cur if cur_state == "ok" else ("币种冲突待核实" if cur_state == "conflict" else "币种待核实")
+
+            q0_dec = _safe_dec(s.get("quote"))
+            q1_dec = _safe_dec(s.get("price_max"))
+            q0_txt = format(q0_dec.quantize(Decimal("0.01")), "f") if q0_dec is not None else None
+            q1_txt = format(q1_dec.quantize(Decimal("0.01")), "f") if q1_dec is not None else None
+            is_range = q0_dec is not None and q1_dec is not None and q1_dec != q0_dec
+            tier_prices_all = [
+                _safe_dec(tr.get("price"))
+                for tr in tiers
+                if isinstance(tr, dict) and _safe_dec(tr.get("price")) is not None
+            ]
+            q_indep_flag = s.get("quote_is_independent")
+            legacy_unverified_quote = (
+                q0_dec is not None
+                and not is_range
+                and bool(tiers)
+                and (q_indep_flag is False or (q_indep_flag is None and q0_dec in tier_prices_all))
+            )
+            if is_range:
+                price_txt = f"{q0_txt}–{q1_txt} {cur_label}"
+            elif q0_txt is not None and not legacy_unverified_quote:
+                price_txt = f"{q0_txt} {cur_label}"
+            elif tiers:
+                price_txt = "独立报价待核实（仅含阶梯价）"
+            else:
+                price_txt = "报价待核实"
+
+            moq_val = _safe_pos_int(s.get("moq"))
+            unit_val = s.get("unit") or ""
+            moq_txt = f"{moq_val}{(' ' + unit_val) if unit_val else ''}" if moq_val is not None else "待核实"
+            if s.get("lead_time_days") is not None:
+                lt_txt = f"交期 {s.get('lead_time_days')} 天"
+            elif s.get("logistics_text"):
+                lt_txt = f"采购交期待核实（仅标发货：{s.get('logistics_text')}）"
+            else:
+                lt_txt = "采购交期待核实"
+            pf_txt = f"{s.get('post_fee')} {cur_label}" if s.get("post_fee") is not None else "待核实"
+            parts.append(f"{s.get('name') or '待核实供应商'} 采购价 {price_txt}、MOQ {moq_txt}、{lt_txt}、运费 {pf_txt}")
+
+            if idx == 0:
+                raw_sid = s.get("supplier_id")
+                if raw_sid is None or (isinstance(raw_sid, str) and not raw_sid.strip()):
+                    raw_sid = s.get("item_id")
+                sid_val = str(raw_sid).strip() if raw_sid is not None and str(raw_sid).strip() else None
+
+                if cur_state != "ok":
+                    reason = "币种冲突" if cur_state == "conflict" else "币种缺失"
+                    capital_note = f"首批资金估算待核实（{reason}，不默认 CNY 或落入 USD 利润）"
+                elif moq_val is not None:
+                    eligible: list[tuple[int, Decimal]] = []
+                    for tr in tiers:
+                        if not isinstance(tr, dict):
+                            continue
+                        mq_i = _safe_nonneg_int(tr.get("min_qty"))
+                        tp_d = _safe_dec(tr.get("price"))
+                        if mq_i is not None and tp_d is not None and mq_i <= moq_val:
+                            eligible.append((mq_i, tp_d))
+                    if eligible:
+                        best_qty = max(mq_i for mq_i, _ in eligible)
+                        best_prices = {tp_d for mq_i, tp_d in eligible if mq_i == best_qty}
+                        if len(best_prices) == 1:
+                            unit_dec = next(iter(best_prices))
+                            unit_str = format(unit_dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "f")
+                            total = unit_dec * Decimal(moq_val)
+                            total_str = format(total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "f")
+                            capital_note = (
+                                f"首批资金估算（按 MOQ {moq_val} 适用阶梯 ≥{best_qty} 单价，未含运费/税费）："
+                                f"{unit_str} {cur} × MOQ {moq_val} = {format_money(total, cur)}"
+                            )
+                            moq_cost = {
+                                "supplier_id": sid_val,
+                                "currency": cur,
+                                "moq": moq_val,
+                                "unit_price": unit_str,
+                                "goods_total": total_str,
+                                "price_source": "tier",
+                                "tier_min_qty": best_qty,
+                            }
+                        else:
+                            capital_note = f"首批资金估算待核实（阶梯门槛 ≥{best_qty} 存在冲突单价，未含运费/税费）"
+                            _add_m8("阶梯门槛单价冲突，起订金额待核实")
+                    elif q0_dec is not None and not is_range:
+                        if legacy_unverified_quote:
+                            capital_note = f"首批资金估算待核实（MOQ {moq_val} 无适用阶梯门槛且无明确独立单价，不采用来源不明或未达门槛的阶梯价）"
+                            _add_m8("无适用阶梯门槛且无独立单价，起订金额待核实")
+                        else:
+                            unit_str = format(q0_dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "f")
+                            total = q0_dec * Decimal(moq_val)
+                            total_str = format(total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "f")
+                            capital_note = f"首批资金估算（按起订价，未含运费/税费）：{unit_str} {cur} × MOQ {moq_val} = {format_money(total, cur)}"
+                            moq_cost = {
+                                "supplier_id": sid_val,
+                                "currency": cur,
+                                "moq": moq_val,
+                                "unit_price": unit_str,
+                                "goods_total": total_str,
+                                "price_source": "independent",
+                                "tier_min_qty": None,
+                            }
+                    elif is_range:
+                        capital_note = f"首批资金估算待核实（无适用 MOQ 阶梯价，仅有区间价 {q0_txt}–{q1_txt} {cur}，不取下限作确定起订价）"
+                        _add_m8("无适用 MOQ 阶梯价且仅有区间价，起订金额待核实")
+                    elif tiers:
+                        capital_note = f"首批资金估算待核实（MOQ {moq_val} 未达到任何阶梯门槛，且无明确独立单价，不采用未达门槛的阶梯价）"
+                        _add_m8("未达到阶梯起订门槛且无独立单价，起订金额待核实")
+
+            for mf in (s.get("missing_fields") or []):
+                _add_m8(str(mf))
+
+        if has_unverified_cur or not seen_summary_curs:
+            cur_summary = "报价币种待核实（缺失/冲突，不落入 USD 利润）"
+        else:
+            cur_summary = f"报价币种 {'/'.join(sorted(seen_summary_curs))}，未与 USD 售价自动换汇"
+        sup_summary = f"1688 真实货源线索 {len(suppliers)} 条（未审核，{cur_summary}）；" + "；".join(parts)
+        step8_status = "pending_verification" if m8 else "ok"
+    step8_details = {
+        "suppliers": suppliers or None, "capital_note": capital_note,
+        "is_simulated": bool(extras_simulated) if suppliers else False,
+        "source": "mock" if (extras_simulated and suppliers) else (suppliers[0].get("source") if suppliers else None),
+        "note": "供应商只是线索未审核；承诺发货时间≠大货采购总交期",
+    }
+    if has_real_sourcing:
+        step8_details["moq_cost"] = moq_cost
+    steps.append(StepResult(8, STEP_NAMES[7], step8_status,
         sup_summary + (f"；{capital_note}" if capital_note else ""),
-        {"suppliers": suppliers or None, "capital_note": capital_note,
-         "note": "供应商只是线索未审核"}, m8))
+        step8_details, m8))
 
     # 9 综合评分（多重守卫：任一触发则建议强制待核实，不输出确定建议）
     # PR-01 利润未核实 / 三期在线采集失败 / 无市场证据（无候选且无趋势）
-    score = score_dimensions(inp.dimension_scores)
+    scores = dict(inp.dimension_scores or {})
+    if imported_trend and (step2.status != "ok" or not _direction or trend.growth_rate is None):
+        scores.pop("趋势", None)
+    score = score_dimensions(scores)
     recommendation = score.recommendation
     step9_status, step9_missing = score.status, list(score.missing)
     gate_notes = []
+    if imported_trend and score.dimension_scores["趋势"] is None:
+        gate_notes.append("趋势占 15%，CSV 缺少可核实的趋势评分，热度变化率不能直接当作分数")
     if profit.status != "ok":
         gate_notes.append("利润待核实（费用等缺失/非法），选品建议待核实，不输出依赖利润的确定建议")
     if mode == "online" and any(st.status == "error" for st in collected["statuses"]):
