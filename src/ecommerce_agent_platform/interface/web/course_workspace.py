@@ -6,6 +6,7 @@ import sqlite3
 import sys
 import time
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from datetime import date
 from uuid import uuid4
 
@@ -131,7 +132,23 @@ class Workspace:
         elif action == "decide":
             self.supply.decide(body)
         elif action == "execute_erp":
-            self.supply.execute_erp(body)
+            orig_ts = body.get("_receipt_occurred_at")
+            clean_body = {k: v for k, v in body.items() if not k.startswith("_receipt_")}
+            res = self.supply.execute_erp(clean_body)
+            if orig_ts and isinstance(res, dict) and isinstance(res.get("erp_receipt"), dict):
+                receipt = res["erp_receipt"]
+                idem_key = receipt.get("idempotency_key")
+                writer = getattr(self.supply.workflow, "_erp_writer", None)
+                by_key = getattr(writer, "_by_key", None)
+                if isinstance(by_key, dict) and idem_key in by_key:
+                    by_key[idem_key] = replace(by_key[idem_key], occurred_at=str(orig_ts))
+                approval_id = clean_body.get("approval_id")
+                order = next((o for o in self.supply.orders if o["approval_id"] == approval_id), None)
+                if order is not None and isinstance(order.get("erp_receipt"), dict):
+                    order["erp_receipt"]["occurred_at"] = str(orig_ts)
+                    if order.get("lead_days") is not None:
+                        from .supply_course import arrival as calc_arrival
+                        order["arrival"] = calc_arrival(order["erp_receipt"], order["lead_days"])
         elif action == "arrival":
             self.supply.course("arrival", body)
         elif action == "reset":
@@ -154,7 +171,7 @@ class Workspace:
             finally:
                 self._replaying = False
 
-    def record_supply(self, action, body):
+    def record_supply(self, action, body, *, result=None):
         stored = dict(body or {})
         if action == "decide":
             # Free-text approval comments stay in memory and are not persisted in SQLite.
@@ -164,6 +181,13 @@ class Workspace:
                 "actor_role": stored.get("actor_role"),
                 "note": "已驳回" if stored.get("action") == "reject" and stored.get("note") else "",
             }
+        elif action == "execute_erp":
+            receipt = result.get("erp_receipt") if isinstance(result, dict) else None
+            if isinstance(receipt, dict):
+                if receipt.get("reused"):
+                    return
+                if receipt.get("occurred_at"):
+                    stored["_receipt_occurred_at"] = str(receipt["occurred_at"])
         elif action == "reset":
             stored = {}
         with closing(self.connect()) as db, db:

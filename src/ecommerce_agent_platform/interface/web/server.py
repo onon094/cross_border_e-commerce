@@ -315,7 +315,7 @@ class Handler(BaseHTTPRequestHandler):
                             return self._json(res)
                         if path == "/api/supply-chain/erp/execute":
                             res = self.supply.execute_erp(body)
-                            self.workspace.record_supply("execute_erp", body)
+                            self.workspace.record_supply("execute_erp", body, result=res)
                             return self._json(res)
                         if path == "/api/supply-chain/arrival":
                             res = self.supply.course("arrival", body)

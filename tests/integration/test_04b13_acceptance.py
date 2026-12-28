@@ -1099,19 +1099,46 @@ def test_acc017_cross_server_shared_course_db_http_flow(tmp_path: Path):
         st_res, res_exec = req_planner("POST", "/api/supply-chain/erp/execute", {"approval_id": aid})
         assert st_res == 200 and res_exec["status"] == "ok"
         po_id = res_exec["erp_receipt"]["po_id"]
+        orig_occurred_at = res_exec["erp_receipt"]["occurred_at"]
+        orig_ordered_on = res_exec["order"]["arrival"]["ordered_on"]
+        orig_eta = res_exec["order"]["arrival"]["eta"]
         assert po_id == "SIM-PO-0001"
 
-        # 4) 重复执行不得生成第二张采购单（A/B 两端均为幂等同一张 PO）
+        # 4) 重复执行不得生成第二张采购单，且回执时间、下单日、ETA 保持完全一致
+        import time as _time
+        _time.sleep(0.05)
         st_dup_a, dup_a = req_planner("POST", "/api/supply-chain/erp/execute", {"approval_id": aid})
         st_dup_b, dup_b = req_pm("POST", "/api/supply-chain/erp/execute", {"approval_id": aid})
         assert st_dup_a == 200 and dup_a["erp_receipt"]["po_id"] == po_id
         assert st_dup_b == 200 and dup_b["erp_receipt"]["po_id"] == po_id
+        assert dup_a["erp_receipt"]["occurred_at"] == orig_occurred_at
+        assert dup_b["erp_receipt"]["occurred_at"] == orig_occurred_at
+        assert dup_b["order"]["arrival"]["ordered_on"] == orig_ordered_on
+        assert dup_b["order"]["arrival"]["eta"] == orig_eta
 
         _, final_a = req_planner("GET", "/api/supply-chain/state")
         _, final_b = req_pm("GET", "/api/supply-chain/state")
         assert len(final_a["orders"]) == 1 and len(final_b["orders"]) == 1
         assert final_a["orders"][0]["erp_receipt"]["po_id"] == po_id
         assert final_b["orders"][0]["erp_receipt"]["po_id"] == po_id
+        assert final_a["orders"][0]["erp_receipt"]["occurred_at"] == orig_occurred_at
+        assert final_b["orders"][0]["erp_receipt"]["occurred_at"] == orig_occurred_at
+
+    # 5) 04-B-13-11：新进程重启回放并再次重复执行，回执时间、下单日、ETA 仍零漂移
+    _time.sleep(0.05)
+    with _web_server(db=db, role="planner") as (_port_c, req_restarted):
+        _, st_c = req_restarted("GET", "/api/supply-chain/state")
+        assert len(st_c["orders"]) == 1
+        assert st_c["orders"][0]["erp_receipt"]["po_id"] == po_id
+        assert st_c["orders"][0]["erp_receipt"]["occurred_at"] == orig_occurred_at
+        assert st_c["orders"][0]["arrival"]["ordered_on"] == orig_ordered_on
+        assert st_c["orders"][0]["arrival"]["eta"] == orig_eta
+        st_dup_c, dup_c = req_restarted("POST", "/api/supply-chain/erp/execute", {"approval_id": aid})
+        assert st_dup_c == 200
+        assert dup_c["erp_receipt"]["po_id"] == po_id
+        assert dup_c["erp_receipt"]["occurred_at"] == orig_occurred_at
+        assert dup_c["order"]["arrival"]["ordered_on"] == orig_ordered_on
+        assert dup_c["order"]["arrival"]["eta"] == orig_eta
 
 
 def test_acc017_concurrent_two_process_replenishment_no_collision(tmp_path: Path):
