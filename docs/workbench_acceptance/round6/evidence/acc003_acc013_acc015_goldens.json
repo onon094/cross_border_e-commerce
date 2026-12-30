@@ -1,0 +1,60 @@
+{
+  "ACC-003": {
+    "fr": "FR-004",
+    "honest_disclosure": "Amazon 搜索结果样本量（非完整市场容量）",
+    "external_gap": "缺少全平台总市场容量/真实总销量官方 API，严禁硬编码或伪造容量",
+    "status_grade": "B"
+  },
+  "ACC-013": {
+    "fixture_label": "教学测试夹具（非真实供应商报价）",
+    "weights": {
+      "price": "40%",
+      "lead_time": "30%",
+      "quality": "20%",
+      "moq": "10%"
+    },
+    "ranked": [
+      {
+        "supplier_id": "SUP-B",
+        "total_score": "92.00",
+        "price_score": "80.0",
+        "lead_time_score": "100",
+        "quality_score": "100",
+        "moq_score": "100"
+      },
+      {
+        "supplier_id": "SUP-A",
+        "total_score": "85.00",
+        "price_score": "100",
+        "lead_time_score": "50.0",
+        "quality_score": "100",
+        "moq_score": "100"
+      }
+    ],
+    "recommended_supplier_id": "SUP-B",
+    "reason": "推荐供应商 SUP-B，综合得分 92 分（价格分 80、交期分 100、质量分 100、MOQ 分 100）。相较于 SUP-A（价格分 100、交期分 50），SUP-B 价格分更低、交期分更高（即价格更高但交期更短），以较高采购成本换取更短交期，有助于降低缺货风险。"
+  },
+  "ACC-015": {
+    "po_example_note": "需求书 §17.1 中 PO-2026-0001 为示例编号，§8.2.10 FR-028 规定输出为 PO 号 + confirmed/rejected + 消息；模拟实现采用 SIM-PO-0001 (is_mock=True)",
+    "unapproved_blocked": true,
+    "first_receipt": {
+      "status": "confirmed",
+      "po_id": "SIM-PO-0001",
+      "reused": false,
+      "is_mock": true,
+      "approval_id": "SIM-APR-0001"
+    },
+    "repeat_receipt": {
+      "status": "confirmed",
+      "po_id": "SIM-PO-0001",
+      "reused": true
+    },
+    "conflict_receipt": {
+      "status": "rejected",
+      "po_id": null,
+      "message": "idempotency_conflict：幂等键 'R6-ERP-KEY-1' 已存在模拟 PO SIM-PO-0001，冲突字段：qty，禁止覆盖或重复建单"
+    },
+    "writer_count": 1,
+    "executed_po_id": "SIM-PO-0001"
+  }
+}

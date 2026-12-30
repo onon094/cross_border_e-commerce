@@ -1363,7 +1363,7 @@ class AgentOrchestrator:
             )
             model_used_for_text = False
         else:
-            model_name = getattr(self.client, "model", None) or "deepseek-chat"
+            model_name = getattr(self.client, "model", None) or "deepseek-flash"
             verified = verify_online_chat_reply(
                 active_payload,
                 user_message,

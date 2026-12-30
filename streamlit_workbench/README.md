@@ -2,6 +2,10 @@
 
 当前项目默认统一前端入口，已集成至主仓库 `streamlit_workbench/` 目录，并自动定位仓库根目录下的 `src/` 与 `config/`（也可通过环境变量 `ECOM_REPO_ROOT` 覆盖）。
 
+## 统一首页
+
+直接访问根地址。原来的六张业务卡片下方展示模拟店铺经营概览。五个业务页在本地样例模式下可以展开“店铺经营”。商品联查、日期推进和备份位于同一侧栏。演示角色默认计划员，完整模拟流程可选择管理员。
+
 ## 快速运行（Windows PowerShell）
 
 ```powershell
@@ -9,10 +13,10 @@
 Set-Location streamlit_workbench
 pip install -r requirements.txt
 $env:NO_PROXY = "localhost,127.0.0.1,::1"
-python -X utf8 -m streamlit run app.py --server.port 8501 --browser.gatherUsageStats false
+python -X utf8 -m streamlit run app.py --server.address 127.0.0.1 --server.port 8502 --browser.gatherUsageStats false
 ```
 
-启动后访问：`http://127.0.0.1:8501/`。
+启动后访问：`http://127.0.0.1:8502/`。
 
 ## 目录结构
 

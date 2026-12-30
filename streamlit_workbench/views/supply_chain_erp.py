@@ -24,6 +24,7 @@ from adapters.supply_adapter import (
     get_erp_env_status,
     recompute_stock_statuses,
 )
+from agent_ui import render_agent_panel
 from ui_components import (
     badge_html,
     esc,
@@ -80,6 +81,8 @@ def _force_refresh_erp() -> None:
 def _load_snapshot(low_threshold: int) -> dict:
     now_ts = time.time()
     cached = st.session_state.get("sc_erp_snapshot")
+    if cached and not cached["data"].get("ok") and cached["expires_at"] > now_ts + 30:
+        cached = None  # Discard failures stored under the old ten-minute policy.
     force = bool(st.session_state.get("sc_erp_force_refresh", False))
     if not force and cached and now_ts < cached.get("expires_at", 0):
         snap = cached["data"]
@@ -89,7 +92,9 @@ def _load_snapshot(low_threshold: int) -> dict:
     if force or not cached or now_ts >= cached.get("expires_at", 0):
         with st.spinner("正在只读同步教学 ERP 商品、库存、供应商与报价…"):
             snap = fetch_erp_supply_snapshot(timeout_seconds=12.0, low_stock_threshold=low_threshold)
-        st.session_state["sc_erp_snapshot"] = {"data": snap, "expires_at": now_ts + SNAP_TTL_SECONDS}
+        failed = bool(snap.get("errors") or not snap.get("ok"))
+        expiry = time.time() + (30 if failed else SNAP_TTL_SECONDS)
+        st.session_state["sc_erp_snapshot"] = {"data": snap, "expires_at": expiry}
         st.session_state["sc_erp_force_refresh"] = False
     return snap
 
@@ -162,6 +167,9 @@ def render_supply_chain_erp() -> None:
         badges=[("教学 ERP（只读）", "success"), ("教学数据 · 非线上实盘", "warning"), (f"当前角色：{role}", "neutral")],
     )
 
+    from ui_components import render_online_handoff
+    render_online_handoff()
+
     if not env["repo_exists"] or not env["profile_loaded"] or not env["enabled"]:
         render_conclusion_banner(
             "error",
@@ -174,8 +182,14 @@ def render_supply_chain_erp() -> None:
     low_th = int(st.session_state.get("sc_erp_low_threshold", 50))
     snap = _load_snapshot(low_th)
     if not snap.get("ok"):
-        render_conclusion_banner("error", "教学 ERP 读取失败", "未能从教学 ERP 拉取商品或库存数据", snap.get("error") or "未知错误")
-        st.button("重试同步教学 ERP", on_click=_force_refresh_erp, type="primary")
+        detail = snap.get("error") or "未知错误"
+        if "ErpReadOnlyNetworkError" in detail:
+            st.warning("暂时连不上教学 ERP。请检查网络和本机代理，恢复后点击下方按钮重新同步。")
+            with st.expander("查看各接口报错"):
+                st.text(detail)
+        else:
+            render_conclusion_banner("error", "教学 ERP 读取失败", "未能从教学 ERP 拉取商品或库存数据", detail)
+        st.button("重试同步 ERP", on_click=_force_refresh_erp, type="primary")
         return
 
     meta = snap.get("meta", {})
@@ -227,6 +241,20 @@ def render_supply_chain_erp() -> None:
         _render_erp_risk(snap, products, role)
     else:
         _render_erp_overview(snap, products, sku_map)
+
+    render_agent_panel(
+        "supply_chain",
+        page_context={
+            "erp_snap": snap,
+            "is_erp": True,
+            "data_source": "教学ERP只读数据",
+        },
+        examples=[
+            "哪些SKU存在断货风险？",
+            "教学 ERP 当前有哪些缺货 SKU？",
+        ],
+        key_prefix="agent_ui_sc_erp",
+    )
 
 
 def _render_erp_overview(snap: dict, products: list[dict], sku_map: dict[str, dict]) -> None:

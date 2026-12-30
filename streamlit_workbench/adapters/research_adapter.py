@@ -107,50 +107,24 @@ def calc_profit_real(
     freight: float = 3.50,
     duty: float = 1.00,
     target_margin: float = 25.0,
+    other: float = 0.00,
 ) -> dict[str, Any]:
-    """调用原仓库 calculate_profit（Decimal 精确计算，不提前舍入）。"""
-    from ecommerce_agent_platform.context.product_research.money import Money, format_percent
-    from ecommerce_agent_platform.context.product_research.profit import calculate_profit
+    """调用共享利润引擎（底层复用原仓库 calculate_profit，未舍入 Decimal 判阈值）。"""
+    from workbench_core import compute_research_profit
 
-    p_dec = Decimal(str(price)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    c_dec = Decimal(str(cost)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    referral = max(Decimal("0.30"), (p_dec * Decimal("0.15")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)) if p_dec > 0 else Decimal("0.00")
-    fba = FBA_FEES.get(tier, Decimal("5.50"))
-    s_dec = Decimal(str(storage)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    f_dec = Decimal(str(freight)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    d_dec = Decimal(str(duty)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    target_amt = (p_dec * Decimal(str(target_margin)) / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-
-    fees = {
-        "佣金": Money(referral, "USD"),
-        "FBA": Money(fba, "USD"),
-        "仓储": Money(s_dec, "USD"),
-        "头程": Money(f_dec, "USD"),
-        "关税": Money(d_dec, "USD"),
-    }
-    res = calculate_profit(
-        sale_price=Money(p_dec, "USD"),
-        target_profit=Money(target_amt, "USD"),
-        fees=fees,
-        actual_quote=Money(c_dec, "USD"),
+    res = compute_research_profit(
+        sale_price=price,
+        purchase_cost=cost,
+        tier=tier,
+        storage_fee=storage,
+        freight_fee=freight,
+        duty_fee=duty,
+        other_fee=other,
+        currency="USD",
+        target_margin_pct=target_margin,
     )
-    fees_val = float(res.fees_total.amount) if res.fees_total is not None else 0.0
-    net_val = float(res.net_profit.amount) if res.net_profit is not None else None
-    margin_pct = float((res.profit_margin * Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)) if res.profit_margin is not None else None
-    max_buy = float(res.max_purchase_price.amount) if res.max_purchase_price is not None else None
-    return {
-        "status": res.status,
-        "referral": float(referral),
-        "fba": float(fba),
-        "fees": fees_val,
-        "net": net_val,
-        "margin": margin_pct,
-        "margin_display": format_percent(res.profit_margin) if res.profit_margin is not None else None,
-        "max_purchase_price": max_buy,
-        "missing": list(res.missing),
-        "warnings": list(res.warnings),
-        "summary_lines": res.summary_lines(),
-    }
+    res["margin_display"] = f"{res['margin']:.2f}%" if res.get("margin") is not None else None
+    return res
 
 
 def _safe_dec_or_none(val: Any) -> Decimal | None:
@@ -183,6 +157,8 @@ def _normalize_supplier(item: dict[str, Any]) -> dict[str, Any]:
         "tags": tags or ["未审核线索"],
         "price_min": _safe_dec_or_none(item.get("quote")),
         "price_max": _safe_dec_or_none(item.get("price_max")),
+        "price_tiers": list(item.get("price_tiers") or []),
+        "quote_is_independent": item.get("quote_is_independent"),
         "currency": item.get("currency"),
         "currency_conflict": bool(item.get("currency_conflict")),
         "moq": item.get("moq"),
@@ -249,7 +225,8 @@ def _fetch_real_category_tree(asin: str, mp: str, rate_limiter: Any, timeout: fl
         )
         if rate_limiter is not None:
             rate_limiter.wait_turn("amazon_detail")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        from ecommerce_agent_platform.context.product_research.providers import AmazonSearchCrawler
+        with AmazonSearchCrawler(timeout=timeout)._urlopen(req) as resp:
             raw_html = resp.read().decode("utf-8", errors="ignore")
         if _detect_amazon_bot_block(raw_html, ""):
             return {"ok": False, "rows": [], "breadcrumb": [], "bsr_text": None, "error": "详情页触发验证码/反爬拦截，已立即停止，不绕过限制。"}
@@ -306,6 +283,177 @@ def _fetch_real_category_tree(asin: str, mp: str, rate_limiter: Any, timeout: fl
         return {"ok": False, "rows": [], "breadcrumb": [], "bsr_text": None, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def load_trends_csv_bytes(
+    raw_bytes: bytes,
+    keyword: str,
+    marketplace: str = "US",
+) -> dict[str, Any]:
+    """复用原仓库 trends_csv.summarize_csv_text 校验 Google Trends 官方周度 CSV（仅 US · 非实时 · 不写缓存）。
+
+    使用实际文件内容 SHA-256 前 16 位作为稳定摘要，杜绝同名同周数不同内容误命中旧缓存。
+    """
+    import hashlib
+
+    if (marketplace or "US").strip().upper() != "US":
+        return {"ok": False, "error": f"当前 CSV 导入仅支持 US 站点（收到 {marketplace}），拒绝错地区数据。"}
+    try:
+        from ecommerce_agent_platform.context.product_research.trends_csv import summarize_csv_text
+
+        content_digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
+        text = raw_bytes.decode("utf-8-sig")
+        summary = summarize_csv_text(text, keyword)
+        summary["content_digest"] = content_digest
+        return {"ok": True, "data": summary, "content_digest": content_digest, "error": None}
+    except UnicodeDecodeError as exc:
+        return {"ok": False, "error": f"CSV 编码非法（须为 UTF-8）：{exc}"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+_GENERIC_EV_SET = frozenset({
+    "", "ok", "true", "verified", "manual", "已核验", "已核验维度输入", "人工", "人工输入", "测试", "pass", "none", "nan", "待核实",
+})
+
+
+def _evaluate_real_score_dimensions(
+    supplied_scores: dict[str, Any] | None,
+    supplied_evidence: dict[str, str] | None,
+    *,
+    has_market: bool,
+    has_trend: bool,
+    has_competitors: bool,
+    has_profit: bool,
+    has_suppliers: bool,
+) -> dict[str, Any]:
+    """复用原仓库 WEIGHTS / score_dimensions，严格按可核验证据传分；缺维度不补零、拒绝空泛无证据分。"""
+    from ecommerce_agent_platform.context.product_research.scoring import WEIGHTS, score_dimensions
+
+    backing_ok = {
+        "市场需求": has_market,
+        "趋势": has_trend,
+        "竞争": has_competitors,
+        "利润": has_profit,
+        "供应链": has_suppliers,
+    }
+    raw_scores = dict(supplied_scores or {})
+    raw_ev = dict(supplied_evidence or {})
+    clean_input: dict[str, Any] = {}
+    dim_evidence: dict[str, str] = {}
+    rejected_notes: list[str] = []
+
+    for dim in WEIGHTS:
+        val = raw_scores.get(dim)
+        if val is None:
+            dim_evidence[dim] = "未提供可核验维度分（待核实）" if backing_ok[dim] else "缺少该维度有效证据（待核实）"
+            continue
+        if not backing_ok[dim]:
+            rejected_notes.append(f"{dim}缺少有效上游证据，已驳回未核实分")
+            dim_evidence[dim] = "缺少上游证据，已驳回未核实分"
+            continue
+        ev_txt = str(raw_ev.get(dim) or "").strip()
+        if not ev_txt or ev_txt.lower() in _GENERIC_EV_SET:
+            rejected_notes.append(f"{dim}缺少具体可追溯证据（禁止空泛或无证据人工评分）")
+            dim_evidence[dim] = "缺少具体证据，已驳回人工评分"
+            continue
+        clean_input[dim] = val
+        dim_evidence[dim] = ev_txt
+
+    sr = score_dimensions(clean_input)
+    missing_all = list(sr.missing) + [n for n in rejected_notes if n not in sr.missing]
+    weights_int = {k: int(v) for k, v in WEIGHTS.items()}
+    dim_scores_str = {k: (str(v) if v is not None else None) for k, v in sr.dimension_scores.items()}
+    scores_bars = (
+        [{"label": k, "weight": f"{weights_int[k]}%", "score": float(sr.dimension_scores[k])} for k in WEIGHTS]
+        if sr.status == "ok" and sr.total is not None
+        else []
+    )
+    return {
+        "score_result": {
+            "status": sr.status,
+            "total": f"{sr.total:.2f}" if sr.total is not None else None,
+            "grade": sr.grade,
+            "recommendation": sr.recommendation,
+            "weights": weights_int,
+            "dimension_scores": dim_scores_str,
+            "dimension_evidence": dim_evidence,
+            "missing": missing_all,
+            "method": "score_dimensions (30/15/25/20/10)",
+        },
+        "scores": scores_bars,
+        "notes": "；".join(missing_all) if missing_all else "五维证据齐备，已按原仓库规则加权计算。",
+    }
+
+
+def run_offline_model_check(
+    analyzer: Callable[[dict[str, Any]], dict[str, Any]] | None,
+    *,
+    facts: dict[str, Any],
+    allowed_refs: list[str],
+    model_configured: bool = False,
+) -> dict[str, Any]:
+    """统一模型调用与失败降级包装：仅接受已采集证据子集引用，异常/越界均安全降级。"""
+    if analyzer is None:
+        return {
+            "model_called": False,
+            "model_provider": "deepseek",
+            "model_configured": bool(model_configured),
+            "status": "not_called",
+            "summary": None,
+            "evidence_refs": [],
+            "error": None,
+        }
+    allowed_set = {str(x).strip() for x in allowed_refs if str(x).strip()}
+    try:
+        out = analyzer(facts)
+        if not isinstance(out, dict):
+            return {
+                "model_called": True,
+                "model_provider": "deepseek",
+                "model_configured": bool(model_configured),
+                "status": "degraded",
+                "summary": None,
+                "evidence_refs": [],
+                "error": "ModelOutputError: 输出非 dict 结构",
+            }
+        refs = [str(r).strip() for r in (out.get("evidence_refs") or []) if str(r).strip()]
+        invalid_refs = [r for r in refs if r not in allowed_set]
+        if not refs or invalid_refs:
+            return {
+                "model_called": True,
+                "model_provider": "deepseek",
+                "model_configured": bool(model_configured),
+                "status": "degraded",
+                "summary": None,
+                "evidence_refs": [],
+                "error": f"EvidenceRefError: 缺失或越界引用 {invalid_refs or ['empty']}",
+            }
+        return {
+            "model_called": True,
+            "model_provider": "deepseek",
+            "model_configured": bool(model_configured),
+            "status": "ok",
+            "summary": str(out.get("summary") or "").strip(),
+            "evidence_refs": refs,
+            "error": None,
+        }
+    except Exception as exc:
+        return {
+            "model_called": True,
+            "model_provider": "deepseek",
+            "model_configured": bool(model_configured),
+            "status": "degraded",
+            "summary": None,
+            "evidence_refs": [],
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+def sourcing_term(query: str, override: str = "") -> str:
+    aliases = {"pet water fountain": "宠物饮水机", "mobile phone": "手机",
+               "cell phone": "手机", "smartphone": "手机", "phone": "手机"}
+    return override.strip() or aliases.get(" ".join(query.lower().split()), query.strip())
+
+
 def run_real_research(
     query: str,
     mp: str,
@@ -316,7 +464,16 @@ def run_real_research(
     profit_price: float = 30.0,
     profit_cost: float = 8.0,
     profit_tier: str = "大号标准件 (1~3 lb)",
+    storage_fee: float = 0.50,
+    freight_fee: float = 3.50,
+    duty_fee: float = 1.00,
+    other_fee: float = 0.00,
     sourcing_keyword: str = "",
+    trends_csv_data: dict[str, Any] | None = None,
+    dimension_scores: dict[str, Any] | None = None,
+    dimension_evidence: dict[str, str] | None = None,
+    refresh_amazon: bool = False,
+    llm_analyzer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     progress_cb: Callable[[int, int, str, str, int], None] | None = None,
 ) -> dict[str, Any]:
     """调用原仓库真实只读爬虫/管道/计算器并归一化为 views/research.py 标准结构。"""
@@ -373,6 +530,9 @@ def run_real_research(
     category_meta: dict[str, Any] = {}
     suppliers: list[dict[str, Any]] = []
     supplier_msg = ""
+    history = None
+    supplier_at = None
+    skw = sourcing_term(query, sourcing_keyword or "")
     supplier_error_code: str | None = None
     profit_real: dict[str, Any] | None = None
     score_result: dict[str, Any] | None = None
@@ -396,7 +556,7 @@ def run_real_research(
         crawler = AmazonSearchCrawler(timeout=15.0, rate_limiter=limiter, cache=cache)
         t0 = time.perf_counter()
         try:
-            raw_items = crawler.search(query, marketplace=mp, limit=10)
+            raw_items = crawler.search(query, marketplace=mp, limit=10, **({"refresh": True} if refresh_amazon else {}))
             ms = int((time.perf_counter() - t0) * 1000)
             amazon_meta = {
                 "source": "amazon",
@@ -481,6 +641,55 @@ def run_real_research(
                 _emit(key, f"完成（{tag_cache}，{len(candidates)} 款样本）", ms)
 
         elif key == "trend":
+            # 若用户显式上传并通过校验的 Google Trends 官方 CSV（仅 US · 非实时 · 不写缓存），优先采用
+            if isinstance(trends_csv_data, dict) and trends_csv_data.get("data"):
+                raw_tr = trends_csv_data
+                pts = [TrendPoint(date=str(p.get("date") or ""), value=p.get("value")) for p in raw_tr["data"] if p.get("date")]
+                ts = TrendSeries(
+                    keyword=query,
+                    direction=raw_tr.get("direction"),
+                    growth_rate=_safe_dec_or_none(raw_tr.get("growth")),
+                    yoy_growth=None,
+                    points=pts,
+                    peak_months=list(raw_tr.get("peak_months") or []),
+                    collected_at=raw_tr.get("collected_at") or now_str,
+                    source="google_trends_csv",
+                )
+                step2, direction = _build_trend_step(ts)
+                trend_direction = direction
+                trend_growth = step2.details.get("growth")
+                trend_labels = [p.date for p in pts]
+                trend_y = [p.value for p in pts]
+                trend_source_label = "Google Trends 官方 CSV（导入非实时，不写缓存）"
+                trend_peak_val = (
+                    f"峰值 {raw_tr['peak_months'][0]['value']}（{raw_tr['peak_months'][0]['month']}）"
+                    if raw_tr.get("peak_months")
+                    else None
+                )
+                ms = int((time.perf_counter() - t_stage) * 1000)
+                trend_meta = {
+                    "source": "google_trends_csv",
+                    "cached": False,
+                    "collected_at": raw_tr.get("collected_at") or now_str,
+                    "elapsed_ms": ms,
+                    "error": None,
+                }
+                if direction == "下行" and not ignore_early_stop:
+                    statuses[key] = "stop"
+                    stopped = True
+                    stop_reason = f"规则 9.1.1：Google Trends CSV 趋势方向为下行（{len(pts)} 周）"
+                    notes[key] = stop_reason
+                    evidence_rows.append({"结论模块": label, "来源": trend_source_label, "证据": step2.summary, "置信度": "Medium", "更新时间": trend_meta["collected_at"]})
+                    _emit(key, f"触发终止：{stop_reason}", ms)
+                else:
+                    statuses[key] = "done" if step2.status == "ok" else "warn"
+                    notes[key] = "；".join(step2.missing)
+                    evidence_rows.append({"结论模块": label, "来源": trend_source_label, "证据": step2.summary, "置信度": "Medium", "更新时间": trend_meta["collected_at"]})
+                    _emit(key, f"完成（CSV 导入非实时，{len(pts)} 周）", ms)
+                elapsed_ms[key] = ms
+                sources_meta.append(trend_meta)
+                continue
+
             provider = GoogleTrendsProvider(timeout=15.0, rate_limiter=limiter, cache=cache)
             try:
                 raw_tr = provider.fetch(query, marketplace=mp, timeframe="12m")
@@ -627,20 +836,35 @@ def run_real_research(
                     price=profit_price,
                     cost=profit_cost,
                     tier=profit_tier,
+                    storage=storage_fee,
+                    freight=freight_fee,
+                    duty=duty_fee,
+                    other=other_fee,
                     target_margin=target_margin,
                 )
                 ms = int((time.perf_counter() - t_stage) * 1000)
-                margin_val = profit_real.get("margin")
-                if margin_val is not None and margin_val < target_margin and not ignore_early_stop:
+                if profit_real["status"] != "ok":
                     statuses[key] = "stop"
                     stopped = True
-                    stop_reason = f"净利润率 {margin_val:.2f}% 低于目标线 {target_margin:.0f}%"
+                    stop_reason = "；".join(profit_real["missing"]) or "利润参数不完整"
+                    notes[key] = stop_reason
+                    evidence_rows.append({"结论模块": label, "来源": "原仓库 calculate_profit（参数拦截）", "证据": stop_reason, "置信度": "Low", "更新时间": now_str})
+                    _emit(key, f"拦截：{stop_reason}", ms)
+                elif (not profit_real["passes_target"]) and (not ignore_early_stop):
+                    statuses[key] = "stop"
+                    stopped = True
+                    if profit_real.get("target_unreachable"):
+                        stop_reason = f"目标利润率 {target_margin:.0f}% 不可达（最高采购价 {profit_real['max_purchase_price']:.2f} USD）"
+                    elif profit_real.get("is_loss"):
+                        stop_reason = f"亏损拦截：单件净利 {profit_real['net']:.2f} USD（{profit_real['margin']:.2f}%）"
+                    else:
+                        stop_reason = f"净利润率 {profit_real['margin']:.2f}% 低于目标线 {target_margin:.0f}%"
                     notes[key] = f"按当前假设（售价 ${profit_price:.2f} / 成本 ${profit_cost:.2f}），{stop_reason}。"
                     evidence_rows.append({"结论模块": label, "来源": "原仓库 calculate_profit（可调假设）", "证据": "；".join(profit_real["summary_lines"]), "置信度": "Medium", "更新时间": now_str})
                     _emit(key, f"触发终止：{stop_reason}", ms)
                 else:
-                    statuses[key] = "done" if profit_real["status"] == "ok" else "warn"
-                    notes[key] = "；".join(profit_real["missing"] + profit_real["warnings"])
+                    statuses[key] = "done"
+                    notes[key] = "；".join(profit_real["warnings"])
                     evidence_rows.append({"结论模块": label, "来源": "原仓库 calculate_profit（可调假设）", "证据": "；".join(profit_real["summary_lines"]), "置信度": "Medium", "更新时间": now_str})
                     _emit(key, f"完成（净利 ${profit_real['net']:.2f} / {profit_real['margin']:.2f}%）", ms)
             except Exception as exc:
@@ -652,12 +876,13 @@ def run_real_research(
             elapsed_ms[key] = ms
 
         elif key == "supplier":
-            skw = (sourcing_keyword or "").strip() or query
             try:
-                sres = Apify1688Client().search_items(skw, max_results=3, cache_only=True)
+                client = Apify1688Client()
+                sres = client.search_items(skw, max_results=3, cache_only=True)
                 ms = int((time.perf_counter() - t_stage) * 1000)
                 supplier_error_code = sres.error_code
                 supplier_msg = sres.message
+                supplier_at = sres.collected_at
                 sources_meta.append({
                     "source": "apify_1688",
                     "cached": bool(sres.cached),
@@ -690,27 +915,77 @@ def run_real_research(
 
         elif key == "score":
             try:
-                # 真实证据不足时不编造 0~100 维度分，原仓库 score_dimensions 严格返回「待核实」
-                sr = score_dimensions({})
+                if dimension_scores is not None:
+                    # 显式传入人工分时，走严格证据校验（禁止空泛或无证据人工评分）
+                    eval_sc = _evaluate_real_score_dimensions(
+                        dimension_scores,
+                        dimension_evidence,
+                        has_market=bool(market_stats.get("sample_size") is not None),
+                        has_trend=bool(trend_y),
+                        has_competitors=bool(competitors),
+                        has_profit=bool(profit_real and profit_real.get("status") == "ok"),
+                        has_suppliers=bool(suppliers),
+                    )
+                else:
+                    # 默认：完全从原始业务指标自动计算五维评分（无需前端人工传分）
+                    from research_scoring import compute_auto_five_dim_score
+
+                    tr_src_lbl = locals().get("trend_source_label") or ("Google Trends（命中缓存）" if trend_meta.get("cached") else "Google Trends（真实）")
+                    tr_tf_val = f"{trend_labels[0]} 至 {trend_labels[-1]}（共 {len(trend_labels)} 点）" if len(trend_labels) >= 2 else None
+                    eval_sc = compute_auto_five_dim_score(
+                        market_stats=market_stats,
+                        trend_y=trend_y,
+                        trend_direction=trend_direction,
+                        trend_growth=trend_growth,
+                        trend_source=tr_src_lbl,
+                        trend_timeframe=tr_tf_val,
+                        competitors=competitors,
+                        profit_result=profit_real,
+                        suppliers=suppliers,
+                        fx_rate=REF_FX,
+                        source_tag="Amazon 搜索/在线采集（真实）",
+                        collected_at=amazon_meta.get("collected_at") or trend_meta.get("collected_at") or now_str,
+                    )
+                score_result = eval_sc["score_result"]
+                real_scores_bars = eval_sc["scores"]
                 ms = int((time.perf_counter() - t_stage) * 1000)
-                score_result = {
-                    "status": sr.status,
-                    "total": str(sr.total) if sr.total is not None else None,
-                    "grade": sr.grade,
-                    "recommendation": sr.recommendation,
-                    "missing": list(sr.missing),
-                }
-                statuses[key] = "done" if sr.status == "ok" else "warn"
-                notes[key] = "缺少五维完整真实评分证据，综合评分保持「待核实」，不强行补零打分。"
-                evidence_rows.append({"结论模块": label, "来源": "原仓库 score_dimensions", "证据": "；".join(sr.missing), "置信度": "Low", "更新时间": now_str})
-                _emit(key, "待核实（缺五维完整证据，不硬打分）", ms)
+                statuses[key] = "done" if score_result["status"] == "ok" else "warn"
+                notes[key] = eval_sc["notes"]
+                ev_conf = "Medium" if score_result["status"] == "ok" else "Low"
+                ev_txt = (
+                    f"总分 {score_result['total']} / {score_result['grade']} 级 / {score_result['recommendation']}（{score_result['method']}）"
+                    if score_result["status"] == "ok"
+                    else f"待核实（不补零、不重分配权重）：{'；'.join(score_result['missing'])}"
+                )
+                evidence_rows.append({"结论模块": label, "来源": f"score_dimensions（{score_result.get('rule_version') or '规则'}）", "证据": ev_txt, "置信度": ev_conf, "更新时间": now_str})
+                _emit(key, f"完成（{score_result['total']} 分 / {score_result['grade']}）" if score_result["status"] == "ok" else "待核实（缺完整原始证据）", ms)
             except Exception as exc:
                 ms = int((time.perf_counter() - t_stage) * 1000)
+                real_scores_bars = []
                 statuses[key] = "warn"
                 notes[key] = f"评分异常：{type(exc).__name__}: {exc}"
                 evidence_rows.append({"结论模块": label, "来源": "score_dimensions", "证据": notes[key], "置信度": "Low", "更新时间": now_str})
                 _emit(key, f"异常：{exc}", ms)
             elapsed_ms[key] = ms
+
+    env_st = get_backend_env_status()
+    allowed_refs = [f"ASIN:{c['ASIN']}" for c in competitors if c.get("ASIN")]
+    if trend_y:
+        allowed_refs.append("CSV:trends" if trend_meta.get("source") == "google_trends_csv" else "TREND:google_trends")
+    model_status = run_offline_model_check(
+        llm_analyzer,
+        facts={"keyword": query, "marketplace": mp, "evidence_refs": allowed_refs},
+        allowed_refs=allowed_refs,
+        model_configured=bool(env_st["deepseek_dpapi_exists"] or env_st["deepseek_key_env"]),
+    )
+    trend_timeframe = f"{trend_labels[0]} 至 {trend_labels[-1]}（共 {len(trend_labels)} 点）" if len(trend_labels) >= 2 else (f"{trend_labels[0]}（共 1 点）" if trend_labels else None)
+    if "supplier" in effective_set and not suppliers:
+        try:
+            old = Apify1688Client().lookup_cached_items(skw, max_results=3, history_only=True)
+            if old.error_code == "expired" and old.items:
+                history = {"at": old.collected_at, "rows": [_normalize_supplier(i) for i in old.items]}
+        except Exception as exc:
+            supplier_msg += f" 历史缓存不可读（{type(exc).__name__}）。"
 
     any_real_source_failed = bool(amazon_error and (not trend_y or trend_error))
     return {
@@ -720,6 +995,8 @@ def run_real_research(
         "scenario": "real",
         "target_margin": target_margin,
         "updated_at": now_str,
+        "collected_at": amazon_meta.get("collected_at") or trend_meta.get("collected_at") or now_str,
+        "param_version": (profit_real or {}).get("param_version"),
         "effective_keys": effective_keys,
         "statuses": statuses,
         "notes": notes,
@@ -735,15 +1012,23 @@ def run_real_research(
         "trend_labels": trend_labels,
         "trend_direction": trend_direction,
         "trend_growth": trend_growth,
+        "trend_timeframe": trend_timeframe,
+        "trend_source": locals().get("trend_source_label") or trend_meta.get("source"),
+        "trend_peak": locals().get("trend_peak_val"),
         "competitors": competitors,
         "category_rows": category_rows,
         "category_meta": category_meta,
         "keywords": {"核心词": [{"关键词": query, "搜索量参考": "待核实", "竞争度": "待核实", "建议 CPC (USD)": "待核实"}], "长尾词": [], "低竞争词": []},
         "profit_real": profit_real,
+        "profit_result": profit_real,
+        "review_insights": None,
         "suppliers": suppliers,
         "supplier_msg": supplier_msg,
         "supplier_error_code": supplier_error_code,
-        "sourcing_keyword": (sourcing_keyword or "").strip() or query,
+        "sourcing_keyword": skw,
+        "supplier_history": history,
+        "supplier_at": supplier_at,
         "score_result": score_result,
-        "scores": [],
+        "scores": locals().get("real_scores_bars", []),
+        "model_status": model_status,
     }

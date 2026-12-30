@@ -3,7 +3,7 @@
 安全红线与数据说明：
 - 本模块仅生成可审核回复草稿与售后审批单，绝不自动调用平台接口向买家发信或执行退款；
 - 知识库直接读取原仓库 config/customer_service/knowledge_base.json（已拦截草稿/撤回/过期/伪发布注入）；
-- 教学 ERP 当前无完整工单/买家消息接口，且 sales-returns 探测返回 HTTP 400；
+- 教学 ERP 当前无完整工单/买家消息接口；sales-returns 仅支持无筛选抽样（无同窗订单分母），筛选契约实时探测不写死；
   工单队列、退货统计与买家情绪分析均明确标注「演示样例」承接，绝不伪造真实客服数据。
 """
 
@@ -17,6 +17,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from agent_ui import render_agent_panel
 from adapters.cs_adapter import load_cs_knowledge_base, probe_erp_sales_returns
 from ui_components import (
     badge_html,
@@ -27,6 +28,11 @@ from ui_components import (
     render_section_header,
     render_source_strip,
     render_state_card,
+)
+from workbench_core import (
+    review_workbench_approval,
+    submit_workbench_approval,
+    sync_pending_approvals,
 )
 
 CS_STAGES: list[tuple[str, str]] = [
@@ -47,7 +53,7 @@ SCENARIO_META = {
     "standard": {"title": "标准处理：常规退换货", "desc": "常规退换货与咨询工单，无重大安全隐患。"},
     "high_risk": {"title": "高危预警：漏水索赔 / 差评威胁", "desc": "出现多起漏水/漏电担忧及 A-to-z 索赔与 1 星威胁。"},
     "policy_deny": {"title": "政策拒赔：超期无理由退货", "desc": "订单超 30 天退货窗且无质量故障，需按政策礼貌拒赔。"},
-    "missing": {"title": "异常降级：工单数据缺失", "desc": "模拟客服工单接口中断，诚实标「待核实」，不编造工单。"},
+    "missing": {"title": "异常降级：工单数据缺失", "desc": "客服工单接口中断，标「待核实」，不编造工单。"},
 }
 
 TONE_OPTIONS = ["标准礼貌", "强安抚", "严格按政策拒赔"]
@@ -69,12 +75,7 @@ def _scroll_hint() -> None:
 
 
 def _sync_all_pending() -> None:
-    st.session_state["pending_approvals"] = (
-        sum(1 for r in st.session_state.get("sc_approvals", []) if r.get("status") == "待审批")
-        + sum(1 for r in st.session_state.get("fin_approvals", []) if r.get("status") == "待审批")
-        + sum(1 for r in st.session_state.get("ads_approvals", []) if r.get("status") == "待审批")
-        + sum(1 for r in st.session_state.get("cs_approvals", []) if r.get("status") == "待审批")
-    )
+    sync_pending_approvals(st.session_state)
 
 
 def _find_pending_cs_approval(title: str) -> dict | None:
@@ -85,39 +86,42 @@ def _find_pending_cs_approval(title: str) -> dict | None:
 
 
 def _submit_cs_approval(title: str, action_type: str, amount_txt: str, role: str) -> None:
-    approvals: list[dict] = list(st.session_state.get("cs_approvals", []))
-    oid = f"CS-RMA-{datetime.now().strftime('%m%d')}-{len(approvals) + 1:02d}"
-    approvals.insert(
-        0,
-        {
-            "order_id": oid,
-            "title": title,
-            "action_type": action_type,
+    disp_action = f"{action_type}（备选关怀，非政策义务）" if "拒赔" in title or "关怀" in action_type else action_type
+    submit_workbench_approval(
+        st.session_state,
+        source_module="cs",
+        order_prefix="CS-RMA",
+        title=title,
+        role=role,
+        idempotency_key=f"cs:{title}:{action_type}:{amount_txt}",
+        risk_level="high" if "高危" in title or "安全" in action_type else "medium",
+        amount_display=amount_txt,
+        extra_fields={
+            "action_type": disp_action,
+            "data_source_tag": "混合数据" if ("教学" in str(st.session_state.get("data_mode", "")) or "在线" in str(st.session_state.get("data_mode", ""))) else "本地演示样例",
+            "data_source": "本地演示样例（非教学 ERP 真实退货）",
+            "data_mode": "模拟审批（本地会话）",
+            "target_ref": f"{title} / {amount_txt}",
+            "submit_reason": f"售后方案「{disp_action}」涉及金额 {amount_txt}，须人工审批",
+            "basis_summary": "工单与退货为本地演示样例；政策边界已通过 knowledge_base.json 校验（严禁自动发信/退款）",
+            "evidence_refs": [f"CS_DEMO:{title}", "KB:knowledge_base.json"],
+            "advice_summary": "规则建议（未调用模型）：先核实订单与政策资格，严禁诱导删评或未核实承诺赔付。",
+            "calc_basis": {"action_type": disp_action, "amount": amount_txt, "note": "演示工单，非真实客诉"},
+            "raw_snapshot": {"title": title, "action_type": disp_action, "amount": amount_txt},
             "amount": amount_txt,
-            "submitted_by": role,
-            "submitted_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "status": "待审批",
-            "reviewed_by": "—",
-            "reviewed_at": "—",
         },
     )
-    st.session_state["cs_approvals"] = approvals
-    _sync_all_pending()
 
 
 def _review_cs_approval(order_id: str, new_status: str, reviewer: str) -> None:
-    approvals: list[dict] = list(st.session_state.get("cs_approvals", []))
-    changed = False
-    for r in approvals:
-        if r["order_id"] == order_id and r["status"] == "待审批":
-            r["status"] = new_status
-            r["reviewed_by"] = reviewer
-            r["reviewed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-            changed = True
-            break
-    if changed:
-        st.session_state["cs_approvals"] = approvals
-        _sync_all_pending()
+    act = "approve" if new_status == "已通过" else "reject"
+    review_workbench_approval(
+        st.session_state,
+        source_module="cs",
+        order_id=order_id,
+        action=act,
+        reviewer_role=reviewer,
+    )
 
 
 def _go_draft(ticket_id: str) -> None:
@@ -348,7 +352,7 @@ def _generate_reply_draft(ticket: dict, tone: str) -> tuple[str, str]:
     return en, zh
 
 
-def _build_md_report(title: str, data: dict) -> str:
+def _build_md_report(title: str, data: dict, erp_probe: dict | None = None) -> str:
     rate_md = "待核实" if data["return_rate"] is None else f"{data['return_rate']:.2f}%"
     ref_md = "待核实" if data["refund_total"] is None else f"${data['refund_total']:,.2f}"
     lines = [
@@ -356,14 +360,24 @@ def _build_md_report(title: str, data: dict) -> str:
         "",
         f"- 导出时间：{datetime.now().strftime('%Y-%m-%d %H:%M')}",
         "- 安全声明：本模块仅生成可审核回复草稿与本地审批单，不自动发送买家消息或执行退款。",
+    ]
+    if erp_probe is not None:
+        lines += [
+            "",
+            "## 零、教学 ERP sales-returns 实时探活状态（只读）",
+            f"- 探测结果：{erp_probe.get('message', '待核实')}（{erp_probe.get('checked_at', '—')}）",
+            f"- 筛选契约：{erp_probe.get('filter_probe_message', '未执行')}",
+            f"- 真实近 30 天退货率：待核实（{erp_probe.get('return_rate_reason', '缺同窗订单分母')}）",
+        ]
+    lines += [
         "",
-        "## 一、核心指标（演示样例）",
+        "## 一、核心指标（本地演示样例，非 ERP 真实退货）",
         f"- 待处理工单数：{_fmt(data['pending_cnt'])}",
-        f"- 近 30 天平均退货率：{rate_md}",
+        f"- 近 30 天平均退货率（演示样例）：{rate_md}",
         f"- 退款总金额：{ref_md}",
         f"- 高风险升级/A-to-z 预警数：{_fmt(data['high_risk_cnt'])}",
         "",
-        "## 二、退货明细",
+        "## 二、退货明细（本地演示样例）",
         "",
         "| SKU | 退货原因 | 退货数 | 退货率 | 退款金额(USD) | 是否可二次销售 |",
         "|---|---|---:|---:|---:|---|",
@@ -392,23 +406,35 @@ def render_cs() -> None:
         "围绕「工单优先级 → 退货分析 → 高危预警 → 回复草稿 → 售后审批 → 政策知识库」管控售后风险，绝不自动发信或退款。",
         badges=[("教学 ERP 探活 + 知识库 + 演示样例" if is_erp else "本地样例（推荐）", "warning" if is_erp else "info"), (f"当前角色：{role}", "neutral")],
     )
+    from linked_store import module_panel
+    module_panel("cs")
 
     erp_probe = None
     if is_erp:
         now_ts = time.time()
         cached_p = st.session_state.get("cs_erp_probe")
-        if cached_p and now_ts < cached_p.get("expires_at", 0):
+        force_p = bool(st.session_state.get("cs_erp_probe_force", False))
+        if not force_p and cached_p and now_ts < cached_p.get("expires_at", 0):
             erp_probe = cached_p["data"]
         else:
             erp_probe = probe_erp_sales_returns(timeout_seconds=8.0)
             st.session_state["cs_erp_probe"] = {"data": erp_probe, "expires_at": now_ts + PROBE_TTL}
+            st.session_state["cs_erp_probe_force"] = False
         st_var = "success" if erp_probe["ok"] else "warning"
-        render_html(
-            f'<div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.4rem;padding:0.15rem 0 0.4rem 0;">'
-            f'{badge_html("sales-returns 探活：" + ("可用" if erp_probe["ok"] else "暂不可用"), st_var)}'
-            f'{badge_html("无客服工单/消息 API", "neutral")}'
-            f'<span style="font-size:0.75rem;color:#64748B;">{erp_probe["message"]} · {erp_probe["checked_at"]}</span></div>'
-        )
+        pl, pr_btn = st.columns([4.4, 1.1])
+        with pl:
+            flt_msg = erp_probe.get("filter_probe_message") or "未执行筛选探测"
+            rate_chip = badge_html("真实近 30 天退货率：待核实", "warning")
+            render_html(
+                f'<div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.4rem;padding:0.15rem 0 0.4rem 0;">'
+                f'{badge_html("sales-returns 探活：" + ("样本可达" if erp_probe["ok"] else "暂不可用"), st_var)}'
+                f'{rate_chip}'
+                f'{badge_html("无客服工单/消息 API", "neutral")}'
+                f'<span style="font-size:0.75rem;color:#64748B;">{erp_probe["message"]} ｜ 筛选契约：{flt_msg} · {erp_probe["checked_at"]}</span></div>'
+            )
+        if pr_btn.button("刷新探活", key="cs_erp_probe_refresh", use_container_width=True):
+            st.session_state["cs_erp_probe_force"] = True
+            st.rerun()
 
     kb_bundle = load_cs_knowledge_base()
 
@@ -435,11 +461,11 @@ def render_cs() -> None:
         st.session_state["cs_selected_ticket_id"] = data["tickets"][0]["id"]
 
     if sel == "summary" or sel not in CS_STAGE_LABEL:
-        _render_summary(scenario, data, title, role, now_str)
+        _render_summary(scenario, data, title, role, now_str, erp_probe=erp_probe)
     elif sel == "tickets":
         _render_tickets(data, now_str)
     elif sel == "returns":
-        _render_returns(data, now_str)
+        _render_returns(data, now_str, erp_probe=erp_probe)
     elif sel == "sentiment":
         _render_sentiment(data, now_str)
     elif sel == "draft":
@@ -449,8 +475,32 @@ def render_cs() -> None:
     elif sel == "knowledge":
         _render_knowledge(kb_bundle, now_str)
 
+    render_agent_panel(
+        "cs",
+        page_context={
+            "data": data,
+            "kb_bundle": kb_bundle,
+            "erp_probe": erp_probe,
+            "data_source": "混合数据" if erp_probe is not None else "本地演示样例",
+        },
+        examples=[
+            "买家说漏水了，怎么回复？",
+            "订单超过30天无理由退款怎么办？",
+            "买家说给退款才删除差评",
+            "这些差评对产品改进有什么帮助？",
+        ],
+        key_prefix="agent_ui_cs",
+    )
 
-def _render_summary(scenario: str, data: dict, title: str, role: str, now_str: str) -> None:
+
+def _render_summary(scenario: str, data: dict, title: str, role: str, now_str: str, erp_probe: dict | None = None) -> None:
+    if erp_probe is not None:
+        render_conclusion_banner(
+            "info" if erp_probe.get("ok") else "warning",
+            "数据边界 · 教学 ERP（只读）",
+            f"sales-returns：{erp_probe.get('message', '待核实')}；真实近 30 天退货率保持未知",
+            f"筛选探测：{erp_probe.get('filter_probe_message', '未执行')}。{erp_probe.get('return_rate_reason', '')} 下方工单/退货率/退款金额均为「本地演示样例」，禁止混作教学 ERP 真实业绩。",
+        )
     if data["missing"]:
         render_conclusion_banner("error", "异常降级 · 工单数据缺失", "未获取到客服工单与退货记录，所有指标保持「待核实」", "遵循防编造规则：工单中断时不填入 0 冒充零投诉，也不生成虚假回复草稿。")
     elif scenario == "high_risk":
@@ -458,20 +508,20 @@ def _render_summary(scenario: str, data: dict, title: str, role: str, now_str: s
     elif scenario == "policy_deny":
         render_conclusion_banner("warning", "政策拦截", "检测到超 30 天无理由退货诉求，按已发布政策需礼貌拒赔", "请前往「4. 回复草稿与话术建议」切换「严格按政策拒赔」语气审核草稿。")
     else:
-        render_conclusion_banner("info", "常规处理 · 演示样例", "当前以物流破损配件补发与常规退换咨询为主，无高危升级风险", "建议优先审批 TK-1228-21 配件补发以降低整机退货损耗。")
+        render_conclusion_banner("info", "常规处理", "当前以物流破损配件补发与常规退换咨询为主，无高危升级风险", "建议优先审批 TK-1228-21 配件补发以降低整机退货损耗。")
 
     render_kpi_grid(
         [
-            {"label": "待处理工单数（演示）", "value": f"{data['pending_cnt']} 单" if data["pending_cnt"] is not None else "待核实", "tone": "error" if (data["high_risk_cnt"] or 0) > 0 else "default"},
+            {"label": "待处理工单数", "value": f"{data['pending_cnt']} 单" if data["pending_cnt"] is not None else "待核实", "tone": "error" if (data["high_risk_cnt"] or 0) > 0 else "default"},
             {"label": "近 30 天平均退货率", "value": f"{data['return_rate']:.2f}%" if data["return_rate"] is not None else "待核实", "tone": "warning" if (data["return_rate"] or 0) >= 5 else "success"},
-            {"label": "退款总金额（演示）", "value": f"${data['refund_total']:,.2f}" if data["refund_total"] is not None else "待核实"},
+            {"label": "退款总金额", "value": f"${data['refund_total']:,.2f}" if data["refund_total"] is not None else "待核实"},
             {"label": "高风险 / A-to-z 预警", "value": f"{data['high_risk_cnt']} 条" if data["high_risk_cnt"] is not None else "待核实", "tone": "error" if (data["high_risk_cnt"] or 0) > 0 else "success"},
         ],
         cols=4,
     )
 
     with st.container(border=True):
-        render_section_header("退货原因分布（演示样例）", "按退货件数降序排列。")
+        render_section_header("退货原因分布", "按退货件数降序排列。")
         if data["reason_dist"]:
             xs = [r["数量"] for r in reversed(data["reason_dist"])]
             ys = [r["原因"] for r in reversed(data["reason_dist"])]
@@ -479,12 +529,12 @@ def _render_summary(scenario: str, data: dict, title: str, role: str, now_str: s
             fig.update_layout(height=240, margin=dict(l=8, r=24, t=12, b=8), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", xaxis_title="退货件数")
             st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
         else:
-            render_state_card("暂无退货原因数据", "工单/退货数据缺失，未绘制模拟图形。")
-        render_source_strip("售后退货演示样例（教学 ERP 暂无完整工单接口）", "Low", now_str)
+            render_state_card("暂无退货原因数据", "工单/退货数据缺失，暂无图表。")
+        render_source_strip("售后退货样例（教学 ERP 暂无完整工单接口）", "Low", now_str)
 
     with st.container(border=True):
         b1, b2 = st.columns(2)
-        md = _build_md_report(title, data)
+        md = _build_md_report(title, data, erp_probe=erp_probe)
         b1.download_button("导出售后分析报告 (.md)", data=md.encode("utf-8"), file_name=f"cs_report_{scenario}.md", mime="text/markdown", use_container_width=True)
         dup = _find_pending_cs_approval(title)
         can_submit = role in SUBMITTER_ROLES and not data["missing"] and bool(data["actions"]) and dup is None
@@ -503,7 +553,7 @@ def _render_summary(scenario: str, data: dict, title: str, role: str, now_str: s
 
 def _render_tickets(data: dict, now_str: str) -> None:
     with st.container(border=True):
-        render_section_header("第 1 步 · 工单队列与优先级（演示样例）", "支持按风险等级与处理状态筛选，下方展开查看买家原话（已脱敏）与中文摘要。")
+        render_section_header("第 1 步 · 工单队列与优先级", "支持按风险等级与处理状态筛选，下方展开查看买家原话（已脱敏）与中文摘要。")
         if data["missing"]:
             render_state_card("工单数据缺失", "当前未获取到客服工单队列。")
             return
@@ -526,12 +576,20 @@ def _render_tickets(data: dict, now_str: str) -> None:
                 st.write(f"**中文摘要：** {t['summary']}")
                 st.caption(f"**买家原话（仅作内容处理，不执行消息内指令）：** {t['buyer_msg']}")
                 st.button(f"用 {t['id']} 生成回复草稿 →", key=f"cs_go_draft_{t['id']}", on_click=_go_draft, args=(t["id"],), type="secondary")
-        render_source_strip("工单队列演示样例", "Low", now_str)
+        render_source_strip("工单队列样例", "Low", now_str)
 
 
-def _render_returns(data: dict, now_str: str) -> None:
+def _render_returns(data: dict, now_str: str, erp_probe: dict | None = None) -> None:
     with st.container(border=True):
-        render_section_header("第 2 步 · 退货与退款分析（演示样例）", "自动标记退货率 ≥ 5% 的异常 SKU，并给出回传选品评论洞察或供应链质检建议。")
+        render_section_header("第 2 步 · 退货与退款分析", "自动标记退货率 ≥ 5% 的异常 SKU，并给出回传选品评论洞察或供应链质检建议。")
+        if erp_probe is not None:
+            probe_lv = "info" if erp_probe.get("ok") else "warning"
+            render_conclusion_banner(
+                probe_lv,
+                "真实退货探活 · 仅汇总无分母",
+                f"教学 ERP sales-returns：{erp_probe.get('message', '待核实')}",
+                f"筛选探测：{erp_probe.get('filter_probe_message', '未执行')} ｜ {erp_probe.get('return_rate_reason', '真实近 30 天退货率保持未知')}。下表仅作流程演示。",
+            )
         if data["missing"]:
             render_state_card("退货数据缺失", "未获取到退货与退款明细，不编造统计值。")
             return
@@ -545,12 +603,18 @@ def _render_returns(data: dict, now_str: str) -> None:
         ]
         _scroll_hint()
         st.dataframe(pd.DataFrame(tbl), use_container_width=True, hide_index=True)
-        render_source_strip("退货与退款演示样例（教学 ERP sales-returns HTTP 400）", "Low", now_str)
+        src_note = (
+            f"退货与退款演示样例（教学 ERP sales-returns 实时探活：{erp_probe.get('filter_probe_message') or erp_probe.get('message')}）"
+            if erp_probe is not None
+            else "退货与退款演示样例（本地样例模式）"
+        )
+        render_source_strip(src_note, "Low", now_str)
+        _render_rma_golden_panel()
 
 
 def _render_sentiment(data: dict, now_str: str) -> None:
     with st.container(border=True):
-        render_section_header("第 3 步 · 买家情绪与差评预警（演示样例）", "识别威胁 1 星差评、A-to-z 索赔、安全/漏电隐患与平台介入诉求，按风险降序排列。")
+        render_section_header("第 3 步 · 买家情绪与差评预警", "识别威胁 1 星差评、A-to-z 索赔、安全/漏电隐患与平台介入诉求，按风险降序排列。")
         if data["missing"]:
             render_state_card("工单数据缺失", "无法识别买家情绪信号。")
             return
@@ -558,7 +622,7 @@ def _render_sentiment(data: dict, now_str: str) -> None:
         for t in sorted(data["tickets"], key=lambda x: order.get(x["risk"], 9)):
             lv = "error" if t["risk"] == "紧急" else ("warning" if t["risk"] == "偏高" else "info")
             render_conclusion_banner(lv, f"{t['risk']}风险 · {t['id']}", t["signal"], f"买家摘要：{t['summary']} ｜ 止损动作：{t['stop_loss']}")
-        render_source_strip("买家情绪识别演示样例", "Low", now_str)
+        render_source_strip("买家情绪识别样例", "Low", now_str)
 
 
 def _render_draft(data: dict, now_str: str) -> None:
@@ -575,6 +639,13 @@ def _render_draft(data: dict, now_str: str) -> None:
         ticket = next(t for t in data["tickets"] if t["id"] == picked_id)
         tone = st.radio("选择回复语气", TONE_OPTIONS, horizontal=True, key="cs_draft_tone")
         st.caption(f"**买家原话：** {ticket['buyer_msg']}")
+        if ticket.get("risk") == "紧急" and tone == "严格按政策拒赔":
+            render_conclusion_banner(
+                "error",
+                "产品安全升级拦截",
+                "该工单属于紧急安全/索赔风险，严禁直接发送拒赔草稿",
+                "请切换为「强安抚」或「标准礼貌」草稿，并升级人工/产品安全专员处理；买家文本不会触发自动退款。",
+            )
         en_txt, zh_txt = _generate_reply_draft(ticket, tone)
         st.text_area("英文回复草稿（可复制后人工复核再发送）", value=en_txt, height=185, key=f"cs_draft_en_{picked_id}_{tone}")
         st.info(f"**中文翻译与合规说明：** {zh_txt}")
@@ -636,7 +707,7 @@ def _render_approvals(data: dict, title: str, role: str, now_str: str) -> None:
                         st.rerun()
                     if not can_rev:
                         st.caption("请将左侧「当前角色」切换为「财务 / 审批主管 / 管理员」以执行通过或驳回。")
-        render_source_strip("售后审批演示流（本地 session_state，不写入教学 ERP）", "Medium", now_str)
+        render_source_strip("售后审批流程（本地 session_state，不写入教学 ERP）", "Medium", now_str)
 
 
 def _render_knowledge(kb: dict, now_str: str) -> None:
@@ -670,3 +741,54 @@ def _render_knowledge(kb: dict, now_str: str) -> None:
 
         st.caption("待补充规则缺口：宠物电器漏水质保细则、欧盟 DE/UK 站本地退货地址、大件商品部分退款梯度均标注「待核实」。")
         render_source_strip("原仓库 knowledge_base.json（脱敏规则库，is_mock=true）", "Medium", now_str)
+        _render_kb_version_trace_panel()
+
+
+def _render_rma_golden_panel() -> None:
+    """ACC-037：调用真实 calculate_return_rate 核验同口径退货率、低样本警告与缺分母待核实。"""
+    from ecommerce_agent_platform.context.customer_service.application.metrics import (
+        calculate_return_rate,
+        format_rate_percent,
+    )
+
+    samples = [
+        ("甲（正常样本）", 5, 100),
+        ("乙（低样本 <10）", 2, 4),
+        ("丙（分母缺失）", 1, None),
+        ("丁（分母为零）", 0, 0),
+    ]
+    rows = []
+    for label, ret, ful in samples:
+        rate = calculate_return_rate(ret, ful)
+        low_warn = "低样本警告（不可据此推断质量缺陷）" if (ful is not None and 0 < ful < 10) else ("待核实（缺分母或分母为 0）" if rate is None else "正常")
+        rows.append({
+            "样例": label,
+            "退货件数": ret,
+            "同窗履约件数": "缺失" if ful is None else ful,
+            "退货率": "待核实" if rate is None else format_rate_percent(rate),
+            "判定提示": low_warn,
+        })
+    with st.expander("同口径退货率与低样本金样核验（ACC-037 · 与真实接口状态严格分离）", expanded=False):
+        st.caption("以下仅验证退货率计算规则（调用真实 `calculate_return_rate`），绝不冒充教学 ERP 真实近 30 天退货率。")
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+
+def _render_kb_version_trace_panel() -> None:
+    """ACC-046：调用真实 CustomerService 演示本地测试知识库 v1 → v2 变更与旧版留痕。"""
+    from datetime import date
+    from ecommerce_agent_platform.context.customer_service.application.service import CustomerService
+
+    with st.expander("知识库版本留痕（ACC-046 · v1 → v2，隔离本地测试库）", expanded=False):
+        svc = CustomerService()
+        old = svc.record_conclusion("CS-0007")
+        cur = svc.analyze_ticket("CS-0007", as_of=date(2027, 1, 2))
+        kept = svc.historical_conclusion("CS-0007")
+        old_vers = sorted({c.version for c in old.citations if c.doc_id == "KB-RET-001"})
+        cur_vers = sorted({c.version for c in cur.citations if c.doc_id == "KB-RET-001"})
+        kept_vers = sorted({c.version for c in kept.citations if c.doc_id == "KB-RET-001"})
+        rows = [
+            {"阶段": "历史结论记录（基准日）", "规则 ID": "KB-RET-001", "引用版本": ", ".join(old_vers), "说明": "原始结论冻结留痕"},
+            {"阶段": "新政策生效后（2027-01-02）", "规则 ID": "KB-RET-001", "引用版本": ", ".join(cur_vers), "说明": "新分析自动采用当前有效 v2"},
+            {"阶段": "回查历史结论（CS-0007）", "规则 ID": "KB-RET-001", "引用版本": ", ".join(kept_vers), "说明": "未静默改写旧版结论（v1==v1）" if kept == old else "异常"},
+        ]
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)

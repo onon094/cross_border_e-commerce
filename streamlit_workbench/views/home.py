@@ -19,31 +19,31 @@ MODULES = [
         "page": "supply_chain",
         "title": "供应链与补货",
         "q": "补多少货、找谁买、批完怎么到货？",
-        "desc": "支持教学 ERP（只读）查商品、库存与生效报价；本地样例覆盖 6 步补货测算与提审。",
+        "desc": "比较供应商报价、核对库存，提交采购申请并跟踪到货。",
         "cta": "进入供应链与补货 →",
-        "status": "只读已接",
+        "status": "已接入",
     },
     {
         "page": "profit",
         "title": "利润与对账",
         "q": "到底赚了没，哪笔款对不上？",
-        "desc": "支持教学 ERP（只读）核对分币种销售、广告与汇率；本地样例含利润拆解与账单对账。",
+        "desc": "登记销售，核对结算、成本和汇率，查看利润变化。",
         "cta": "进入利润与对账 →",
-        "status": "只读已接",
+        "status": "已接入",
     },
     {
         "page": "ads",
         "title": "广告运营",
         "q": "钱花哪了，要不要调预算？",
-        "desc": "支持教学 ERP（只读）按同币种同归因窗口加权分析；仅出可审批实验单，不改线上出价。",
+        "desc": "查看广告支出和归因销售额，比较预算调整前后的表现。",
         "cta": "进入广告运营 →",
-        "status": "只读已接",
+        "status": "已接入",
     },
     {
         "page": "cs",
         "title": "客服与退货",
         "q": "买家消息怎么回才不踩雷？",
-        "desc": "已接入已发布知识库并拦截风险条目；本地样例含工单预警与三语气英文回复草稿。",
+        "desc": "处理退货、跟进工单，查询知识库并生成回复草稿。",
         "cta": "进入客服与退货 →",
         "status": "知识库已接",
     },
@@ -66,11 +66,11 @@ _NAV_FLAG_BY_PAGE = {
 }
 
 
-def render_home() -> None:
+def render_home(store_pending=0) -> None:
     mode = st.session_state.get("data_mode", "本地样例（推荐）")
     render_page_header(
         "今天想解决什么问题？",
-        "不用懂技术或背参数，直接点下方对应模块即可开始。写操作仅生成草稿，不会执行真实付款或调参。",
+        "输入问题或选择下方模块开始分析。店铺操作仅保存在本机，不会执行付款或线上调价。",
         badges=[(mode, "info" if "样例" in mode else "success"), (f"当前角色：{st.session_state.get('user_role', '计划员')}", "neutral")],
     )
     with st.container(border=True):
@@ -85,7 +85,7 @@ def render_home() -> None:
     for start in (0, 3):
         cols = st.columns(3)
         for col, item in zip(cols, MODULES[start : start + 3]):
-            badge_txt = f"待审批 {int(st.session_state.get('pending_approvals', 0))}" if item["page"] == "approvals" else item["status"]
+            badge_txt = f"待审批 {int(st.session_state.get('pending_approvals', 0))+store_pending}" if item["page"] == "approvals" else item["status"]
             with col, st.container(border=True):
                 render_html(
                     f"""

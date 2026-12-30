@@ -1,0 +1,74 @@
+[
+  {
+    "case": "empty_string",
+    "layer": "intent_router",
+    "degraded": true,
+    "reason": "intent_empty_output",
+    "intent_after_fallback": "full_analysis"
+  },
+  {
+    "case": "invalid_json",
+    "layer": "intent_router",
+    "degraded": true,
+    "reason": "intent_invalid_json",
+    "intent_after_fallback": "full_analysis"
+  },
+  {
+    "case": "wrong_schema",
+    "layer": "intent_router",
+    "degraded": true,
+    "reason": "intent_schema_invalid",
+    "intent_after_fallback": "full_analysis"
+  },
+  {
+    "case": "missing_intent",
+    "layer": "intent_router",
+    "degraded": true,
+    "reason": "intent_missing",
+    "intent_after_fallback": "full_analysis"
+  },
+  {
+    "case": "unknown_intent",
+    "layer": "intent_router",
+    "degraded": true,
+    "reason": "intent_unknown:auto_pay_now",
+    "intent_after_fallback": "full_analysis"
+  },
+  {
+    "case": "unsupported_tool",
+    "layer": "intent_router",
+    "degraded": true,
+    "reason": "intent_unsupported_tool:real_erp_write_order",
+    "intent_after_fallback": "clarification"
+  },
+  {
+    "case": "timeout_error",
+    "layer": "intent_router",
+    "degraded": true,
+    "reason": "intent_timeout_or_error:TimeoutError",
+    "intent_after_fallback": "full_analysis"
+  },
+  {
+    "case": "abnormal_amount",
+    "layer": "intent_router",
+    "degraded": true,
+    "reason": "intent_abnormal_amount",
+    "intent_after_fallback": "clarification"
+  },
+  {
+    "case": "unknown_evidence_id",
+    "layer": "ai_gateway",
+    "model_status": "degraded",
+    "reason": "unknown_evidence_id: 无有效引用（已拦截 ['FAKE_EV_999']）",
+    "evidence_ids": [],
+    "conclusion": "规则摘要"
+  },
+  {
+    "case": "numeric_conflict",
+    "layer": "ai_gateway",
+    "model_status": "degraded",
+    "reason": "numeric_conflict: 模型数值与程序真值冲突（88.88）",
+    "evidence_ids": [],
+    "conclusion": "规则摘要"
+  }
+]

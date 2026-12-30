@@ -1,0 +1,17 @@
+{
+  "ok": false,
+  "status": "contract_mismatch",
+  "http_status": null,
+  "total": null,
+  "sample_count": 0,
+  "schema_keys": [],
+  "state_counts": {},
+  "filter_probe_ok": false,
+  "filter_probe_message": "ErpReadOnlyResponseError: ERP 只读请求失败：HTTP 400",
+  "guard_message": "ErpReadOnlyConfigError: sales_returns 数据量较大，必须按 order_sn 精确查询，或提供店铺/SKU 与不超过 31 天的日期范围",
+  "real_return_rate": null,
+  "return_rate_reason": "服务端筛选字段契约与客户端高量级守卫存在冲突（未放宽守卫），真实近 30 天退货率保持未知",
+  "message": "契约阻塞：ErpReadOnlyResponseError: ERP 只读请求失败：HTTP 400",
+  "checked_at": "2026-12-29 10:44:31",
+  "elapsed_ms": 468
+}

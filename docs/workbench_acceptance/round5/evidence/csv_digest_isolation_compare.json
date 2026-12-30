@@ -1,0 +1,402 @@
+{
+  "filename": "multiTimeline.csv",
+  "file_a_rising": {
+    "point_count": 53,
+    "timeframe": "2025-01-05..2026-01-04",
+    "content_digest": "9dfc7501d7d2de1d",
+    "direction": "上行",
+    "cache_tag": "csv:9dfc7501d7d2de1d:2025-01-05..2026-01-04:53",
+    "score_result": {
+      "status": "ok",
+      "total": "74.86",
+      "grade": "B",
+      "recommendation": "谨慎",
+      "weights": {
+        "市场需求": 30,
+        "趋势": 15,
+        "竞争": 25,
+        "利润": 20,
+        "供应链": 10
+      },
+      "dimension_scores": {
+        "市场需求": "83.10",
+        "趋势": "91.68",
+        "竞争": "64.50",
+        "利润": "76.20",
+        "供应链": "48.14"
+      },
+      "dimension_evidence": {
+        "市场需求": "MARKET:sample_18、ASIN:B0TST00000、ASIN:B0TST00001、ASIN:B0TST00002、ASIN:B0TST00003、ASIN:B0TST00004",
+        "趋势": "CSV:2025-01-05..2026-01-04",
+        "竞争": "ASIN:B0TST00000、ASIN:B0TST00001、ASIN:B0TST00002、ASIN:B0TST00003、ASIN:B0TST00004",
+        "利润": "PROFIT:8352ffe9",
+        "供应链": "SUPPLIER:义乌测试厂@6973b50b"
+      },
+      "dimension_details": [
+        {
+          "dimension": "市场需求",
+          "weight": 30,
+          "score": 83.1,
+          "weighted_contribution": 24.93,
+          "raw_metrics": {
+            "sample_size": 18,
+            "price_min": 24.0,
+            "price_max": 42.0,
+            "price_median": 32.0,
+            "avg_rating": 4.4,
+            "median_reviews": 270.0
+          },
+          "formula": "样本覆盖(40) + 评分认可(20) + 评论热度(15) + 价格健康(25)",
+          "steps": [
+            "样本覆盖分 = min(18/20, 1)×40 = 36.00",
+            "评分认可分 = clamp((4.40-3)/2,0,1)×20 = 14.00",
+            "评论热度分 = min(270.0/500, 1)×15 = 8.10",
+            "价格带离散度 spread=(42.00-24.00)/32.00=0.56 → 价格健康分 = 25.00"
+          ],
+          "source": "在线采集/计算",
+          "collected_at": "待核实",
+          "rule_version": "teaching-score-v1.0",
+          "confidence": "Medium",
+          "evidence_refs": [
+            "MARKET:sample_18",
+            "ASIN:B0TST00000",
+            "ASIN:B0TST00001",
+            "ASIN:B0TST00002",
+            "ASIN:B0TST00003",
+            "ASIN:B0TST00004"
+          ],
+          "status": "ok",
+          "missing_reason": null
+        },
+        {
+          "dimension": "趋势",
+          "weight": 15,
+          "score": 91.68,
+          "weighted_contribution": 13.75,
+          "raw_metrics": {
+            "point_count": 53,
+            "direction": "上行",
+            "growth_pct": 128.57,
+            "timeframe": "2025-01-05..2026-01-04",
+            "mean_index": 46.0,
+            "cv": 0.333
+          },
+          "formula": "增长幅度(55) + 序列稳定性(25) + 趋势方向(20)",
+          "steps": [
+            "增长分 = 27.5 + clamp(128.57%, -50, 50)×0.55 = 55.00",
+            "稳定性分 = max(0, 25×(1-min(CV=0.333, 1))) = 16.68",
+            "方向分（上行）= 20.00"
+          ],
+          "source": "Google Trends CSV",
+          "collected_at": "待核实",
+          "rule_version": "teaching-score-v1.0",
+          "confidence": "Medium",
+          "evidence_refs": [
+            "CSV:2025-01-05..2026-01-04"
+          ],
+          "status": "ok",
+          "missing_reason": null
+        },
+        {
+          "dimension": "竞争",
+          "weight": 25,
+          "score": 64.5,
+          "weighted_contribution": 16.13,
+          "raw_metrics": {
+            "competitor_count": 10,
+            "brand_count": 4,
+            "top_brand_share_ratio": 0.3,
+            "median_reviews": 270.0,
+            "avg_rating": 4.4
+          },
+          "formula": "品牌分散度(35) + 评论壁垒(40) + 评分突破空间(25)",
+          "steps": [
+            "品牌分散分 = (1-30.00%)×35 = 24.50",
+            "评论壁垒分（中位评论 270）= 22.00",
+            "评分突破空间（均分 4.40）= 18.00"
+          ],
+          "source": "在线采集/计算",
+          "collected_at": "待核实",
+          "rule_version": "teaching-score-v1.0",
+          "confidence": "Medium",
+          "evidence_refs": [
+            "ASIN:B0TST00000",
+            "ASIN:B0TST00001",
+            "ASIN:B0TST00002",
+            "ASIN:B0TST00003",
+            "ASIN:B0TST00004"
+          ],
+          "status": "ok",
+          "missing_reason": null
+        },
+        {
+          "dimension": "利润",
+          "weight": 20,
+          "score": 76.2,
+          "weighted_contribution": 15.24,
+          "raw_metrics": {
+            "sale_price": 30.0,
+            "purchase_cost": 7.0,
+            "fees": 15.0,
+            "net_profit": 8.0,
+            "margin_pct": 26.67,
+            "target_margin_pct": 25.0,
+            "max_purchase_price": 7.5,
+            "param_version": "8352ffe9"
+          },
+          "formula": "目标利润率偏离(70) + 单件净利缓冲(30)",
+          "steps": [
+            "目标偏离分 = clamp(50 + (26.67-25.00)×2, 0, 70) = 53.34",
+            "单件净利缓冲分 = min(max(8.00,0)/(30.00×0.35), 1)×30 = 22.86"
+          ],
+          "source": "calculate_profit（确定性规则）",
+          "collected_at": "待核实",
+          "rule_version": "teaching-score-v1.0",
+          "confidence": "Medium",
+          "evidence_refs": [
+            "PROFIT:8352ffe9"
+          ],
+          "status": "ok",
+          "missing_reason": null
+        },
+        {
+          "dimension": "供应链",
+          "weight": 10,
+          "score": 48.14,
+          "weighted_contribution": 4.81,
+          "raw_metrics": {
+            "supplier_total": 1,
+            "valid_quote_count": 1,
+            "best_unit_cny": "50.00",
+            "best_moq": 300,
+            "best_first_batch_cny": "15000.00",
+            "has_confirmed_lead_time": false,
+            "max_purchase_cny": "50.17",
+            "best_currency": "CNY"
+          },
+          "formula": "有效供应商数(30) + 报价余量(35) + MOQ门槛(20) + 交期透明度(15)",
+          "steps": [
+            "有效报价供应商分 = min(1/3, 1)×30 = 10.00",
+            "采购价余量分（上限 ¥50.17 vs 最优适用 ¥50.00, 余量 0.34%）= 20.14",
+            "MOQ 资金门槛分（MOQ 300）= 15.00",
+            "交期透明度分（交期缺失）= 3.00"
+          ],
+          "source": "1688 报价线索（未审核，按 MOQ 阶梯价）",
+          "collected_at": "待核实",
+          "rule_version": "teaching-score-v1.0",
+          "confidence": "Low",
+          "evidence_refs": [
+            "SUPPLIER:义乌测试厂@6973b50b"
+          ],
+          "status": "ok",
+          "missing_reason": null
+        }
+      ],
+      "missing": [],
+      "rule_version": "teaching-score-v1.0",
+      "rule_note": "教学评分规则（假设阈值，非行业公认标准；仅作选品筛选起点，不代表销量或盈利保证）",
+      "method": "auto_metrics → score_dimensions (teaching-score-v1.0)",
+      "input_mode": "auto_from_raw_metrics"
+    }
+  },
+  "file_b_falling": {
+    "point_count": 53,
+    "timeframe": "2025-01-05..2026-01-04",
+    "content_digest": "ae60d8fad4f2af68",
+    "direction": "下行",
+    "cache_tag": "csv:ae60d8fad4f2af68:2025-01-05..2026-01-04:53",
+    "score_result": {
+      "status": "ok",
+      "total": "64.77",
+      "grade": "C",
+      "recommendation": "谨慎",
+      "weights": {
+        "市场需求": 30,
+        "趋势": 15,
+        "竞争": 25,
+        "利润": 20,
+        "供应链": 10
+      },
+      "dimension_scores": {
+        "市场需求": "83.10",
+        "趋势": "24.38",
+        "竞争": "64.50",
+        "利润": "76.20",
+        "供应链": "48.14"
+      },
+      "dimension_evidence": {
+        "市场需求": "MARKET:sample_18、ASIN:B0TST00000、ASIN:B0TST00001、ASIN:B0TST00002、ASIN:B0TST00003、ASIN:B0TST00004",
+        "趋势": "CSV:2025-01-05..2026-01-04",
+        "竞争": "ASIN:B0TST00000、ASIN:B0TST00001、ASIN:B0TST00002、ASIN:B0TST00003、ASIN:B0TST00004",
+        "利润": "PROFIT:8352ffe9",
+        "供应链": "SUPPLIER:义乌测试厂@6973b50b"
+      },
+      "dimension_details": [
+        {
+          "dimension": "市场需求",
+          "weight": 30,
+          "score": 83.1,
+          "weighted_contribution": 24.93,
+          "raw_metrics": {
+            "sample_size": 18,
+            "price_min": 24.0,
+            "price_max": 42.0,
+            "price_median": 32.0,
+            "avg_rating": 4.4,
+            "median_reviews": 270.0
+          },
+          "formula": "样本覆盖(40) + 评分认可(20) + 评论热度(15) + 价格健康(25)",
+          "steps": [
+            "样本覆盖分 = min(18/20, 1)×40 = 36.00",
+            "评分认可分 = clamp((4.40-3)/2,0,1)×20 = 14.00",
+            "评论热度分 = min(270.0/500, 1)×15 = 8.10",
+            "价格带离散度 spread=(42.00-24.00)/32.00=0.56 → 价格健康分 = 25.00"
+          ],
+          "source": "在线采集/计算",
+          "collected_at": "待核实",
+          "rule_version": "teaching-score-v1.0",
+          "confidence": "Medium",
+          "evidence_refs": [
+            "MARKET:sample_18",
+            "ASIN:B0TST00000",
+            "ASIN:B0TST00001",
+            "ASIN:B0TST00002",
+            "ASIN:B0TST00003",
+            "ASIN:B0TST00004"
+          ],
+          "status": "ok",
+          "missing_reason": null
+        },
+        {
+          "dimension": "趋势",
+          "weight": 15,
+          "score": 24.38,
+          "weighted_contribution": 3.66,
+          "raw_metrics": {
+            "point_count": 53,
+            "direction": "下行",
+            "growth_pct": -43.9,
+            "timeframe": "2025-01-05..2026-01-04",
+            "mean_index": 64.0,
+            "cv": 0.239
+          },
+          "formula": "增长幅度(55) + 序列稳定性(25) + 趋势方向(20)",
+          "steps": [
+            "增长分 = 27.5 + clamp(-43.90%, -50, 50)×0.55 = 3.35",
+            "稳定性分 = max(0, 25×(1-min(CV=0.239, 1))) = 19.02",
+            "方向分（下行）= 2.00"
+          ],
+          "source": "Google Trends CSV",
+          "collected_at": "待核实",
+          "rule_version": "teaching-score-v1.0",
+          "confidence": "Medium",
+          "evidence_refs": [
+            "CSV:2025-01-05..2026-01-04"
+          ],
+          "status": "ok",
+          "missing_reason": null
+        },
+        {
+          "dimension": "竞争",
+          "weight": 25,
+          "score": 64.5,
+          "weighted_contribution": 16.13,
+          "raw_metrics": {
+            "competitor_count": 10,
+            "brand_count": 4,
+            "top_brand_share_ratio": 0.3,
+            "median_reviews": 270.0,
+            "avg_rating": 4.4
+          },
+          "formula": "品牌分散度(35) + 评论壁垒(40) + 评分突破空间(25)",
+          "steps": [
+            "品牌分散分 = (1-30.00%)×35 = 24.50",
+            "评论壁垒分（中位评论 270）= 22.00",
+            "评分突破空间（均分 4.40）= 18.00"
+          ],
+          "source": "在线采集/计算",
+          "collected_at": "待核实",
+          "rule_version": "teaching-score-v1.0",
+          "confidence": "Medium",
+          "evidence_refs": [
+            "ASIN:B0TST00000",
+            "ASIN:B0TST00001",
+            "ASIN:B0TST00002",
+            "ASIN:B0TST00003",
+            "ASIN:B0TST00004"
+          ],
+          "status": "ok",
+          "missing_reason": null
+        },
+        {
+          "dimension": "利润",
+          "weight": 20,
+          "score": 76.2,
+          "weighted_contribution": 15.24,
+          "raw_metrics": {
+            "sale_price": 30.0,
+            "purchase_cost": 7.0,
+            "fees": 15.0,
+            "net_profit": 8.0,
+            "margin_pct": 26.67,
+            "target_margin_pct": 25.0,
+            "max_purchase_price": 7.5,
+            "param_version": "8352ffe9"
+          },
+          "formula": "目标利润率偏离(70) + 单件净利缓冲(30)",
+          "steps": [
+            "目标偏离分 = clamp(50 + (26.67-25.00)×2, 0, 70) = 53.34",
+            "单件净利缓冲分 = min(max(8.00,0)/(30.00×0.35), 1)×30 = 22.86"
+          ],
+          "source": "calculate_profit（确定性规则）",
+          "collected_at": "待核实",
+          "rule_version": "teaching-score-v1.0",
+          "confidence": "Medium",
+          "evidence_refs": [
+            "PROFIT:8352ffe9"
+          ],
+          "status": "ok",
+          "missing_reason": null
+        },
+        {
+          "dimension": "供应链",
+          "weight": 10,
+          "score": 48.14,
+          "weighted_contribution": 4.81,
+          "raw_metrics": {
+            "supplier_total": 1,
+            "valid_quote_count": 1,
+            "best_unit_cny": "50.00",
+            "best_moq": 300,
+            "best_first_batch_cny": "15000.00",
+            "has_confirmed_lead_time": false,
+            "max_purchase_cny": "50.17",
+            "best_currency": "CNY"
+          },
+          "formula": "有效供应商数(30) + 报价余量(35) + MOQ门槛(20) + 交期透明度(15)",
+          "steps": [
+            "有效报价供应商分 = min(1/3, 1)×30 = 10.00",
+            "采购价余量分（上限 ¥50.17 vs 最优适用 ¥50.00, 余量 0.34%）= 20.14",
+            "MOQ 资金门槛分（MOQ 300）= 15.00",
+            "交期透明度分（交期缺失）= 3.00"
+          ],
+          "source": "1688 报价线索（未审核，按 MOQ 阶梯价）",
+          "collected_at": "待核实",
+          "rule_version": "teaching-score-v1.0",
+          "confidence": "Low",
+          "evidence_refs": [
+            "SUPPLIER:义乌测试厂@6973b50b"
+          ],
+          "status": "ok",
+          "missing_reason": null
+        }
+      ],
+      "missing": [],
+      "rule_version": "teaching-score-v1.0",
+      "rule_note": "教学评分规则（假设阈值，非行业公认标准；仅作选品筛选起点，不代表销量或盈利保证）",
+      "method": "auto_metrics → score_dimensions (teaching-score-v1.0)",
+      "input_mode": "auto_from_raw_metrics"
+    }
+  },
+  "digests_distinct": true
+}

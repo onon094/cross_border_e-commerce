@@ -41,7 +41,7 @@ def test_client_sends_openai_compatible_chat_completion_request():
     assert message["content"] == "ready"
     assert seen["url"] == "https://api.deepseek.com/chat/completions"
     assert seen["authorization"].startswith("Bearer ")
-    assert seen["payload"]["model"] == "deepseek-chat"
+    assert seen["payload"]["model"] == "deepseek-flash"
     assert seen["payload"]["stream"] is False
     assert seen["timeout"] == 30.0
 

@@ -17,6 +17,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from agent_ui import render_agent_panel
 from adapters.ads_adapter import fetch_erp_ads_snapshot
 from ui_components import (
     badge_html,
@@ -27,6 +28,10 @@ from ui_components import (
     render_section_header,
     render_source_strip,
     render_state_card,
+)
+from workbench_core import (
+    review_workbench_approval,
+    submit_workbench_approval,
 )
 
 ADS_STAGES: list[tuple[str, str]] = [
@@ -45,9 +50,9 @@ ERP_SNAP_TTL = 600
 
 SCENARIO_META = {
     "standard": {"title": "标准诊断：SP 主推品", "desc": "常规 USD / 7d 主推品投放诊断。"},
-    "mixed_group": {"title": "混组校验：多币种/多归因窗口", "desc": "模拟 USD/7d、USD/14d、EUR/7d 共存，严格分拆计算绝不混算。"},
-    "stop_loss": {"title": "止损预警：高消耗无转化", "desc": "模拟多条高花费 0 转化词与单日超预算消耗，触发止损实验单。"},
-    "missing": {"title": "异常降级：搜索词报告缺失", "desc": "模拟搜索词明细缺失，诚实标「待核实」，不造假否词建议。"},
+    "mixed_group": {"title": "混组校验：多币种/多归因窗口", "desc": " USD/7d、USD/14d、EUR/7d 共存，严格分拆计算绝不混算。"},
+    "stop_loss": {"title": "止损预警：高消耗无转化", "desc": "多条高花费 0 转化词与单日超预算消耗，触发止损实验单。"},
+    "missing": {"title": "异常降级：搜索词报告缺失", "desc": "搜索词明细缺失，标「待核实」，不造假否词建议。"},
 }
 
 
@@ -200,74 +205,102 @@ def _find_pending_ads_approval(title: str) -> dict | None:
 
 
 def _submit_ads_approval(title: str, exp_count: int, risk_level: str, role: str) -> None:
-    approvals: list[dict] = list(st.session_state.get("ads_approvals", []))
-    oid = f"ADS-EXP-{datetime.now().strftime('%m%d')}-{len(approvals) + 1:02d}"
-    approvals.insert(
-        0,
-        {
-            "order_id": oid,
-            "title": title,
+    submit_workbench_approval(
+        st.session_state,
+        source_module="ads",
+        order_prefix="ADS-EXP",
+        title=title,
+        role=role,
+        idempotency_key=f"ads:{title}:{exp_count}:{risk_level}",
+        risk_level="high" if risk_level == "高" else ("medium" if risk_level == "中" else "low"),
+        amount_display=f"{exp_count} 张实验单",
+        extra_fields={
+            "action_type": "可审批广告实验单（不自动改投放）",
+            "data_source_tag": "教学ERP只读数据" if "教学 ERP" in title else "本地演示样例",
+            "data_source": "教学 ERP 只读（模拟审批）" if "教学 ERP" in title else "本地演示样例（模拟审批）",
+            "data_mode": "模拟审批（本地会话）",
+            "target_ref": title,
+            "submit_reason": f"阈值规则命中 {exp_count} 张优化/止损实验单（风险：{risk_level}），待人工审批",
+            "basis_summary": f"同币种同归因窗口加权指标；固定阈值规则生成 {exp_count} 张实验单（非模型推理）",
+            "evidence_refs": [f"ADS:{title}"],
+            "advice_summary": "规则建议（未调用模型）：高花费无转化拟加否词，低 ACOS 赢家词拟小幅提预算。",
+            "calc_basis": {"exp_count": exp_count, "risk_level": risk_level, "rule": "花费>=30且0单否词 / 订单>=5且ACOS<=20%放量"},
+            "raw_snapshot": {"title": title, "exp_count": exp_count, "risk_level": risk_level},
             "exp_count": exp_count,
             "risk_level": risk_level,
-            "submitted_by": role,
-            "submitted_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "status": "待审批",
-            "reviewed_by": "—",
-            "reviewed_at": "—",
+            "evidence_basis": "固定阈值规则生成（非模型推理）",
         },
-    )
-    st.session_state["ads_approvals"] = approvals
-    st.session_state["pending_approvals"] = (
-        sum(1 for r in st.session_state.get("sc_approvals", []) if r.get("status") == "待审批")
-        + sum(1 for r in st.session_state.get("fin_approvals", []) if r.get("status") == "待审批")
-        + sum(1 for r in approvals if r.get("status") == "待审批")
     )
 
 
 def _review_ads_approval(order_id: str, new_status: str, reviewer: str) -> None:
-    approvals: list[dict] = list(st.session_state.get("ads_approvals", []))
-    changed = False
-    for r in approvals:
-        if r["order_id"] == order_id and r["status"] == "待审批":
-            r["status"] = new_status
-            r["reviewed_by"] = reviewer
-            r["reviewed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-            changed = True
-            break
-    if changed:
-        st.session_state["ads_approvals"] = approvals
-        st.session_state["pending_approvals"] = (
-            sum(1 for r in st.session_state.get("sc_approvals", []) if r.get("status") == "待审批")
-            + sum(1 for r in st.session_state.get("fin_approvals", []) if r.get("status") == "待审批")
-            + sum(1 for r in approvals if r.get("status") == "待审批")
-        )
+    act = "approve" if new_status == "已通过" else "reject"
+    review_workbench_approval(
+        st.session_state,
+        source_module="ads",
+        order_id=order_id,
+        action=act,
+        reviewer_role=reviewer,
+    )
 
 
-def _build_md_report(title: str, groups: list[dict], exps: list[dict], is_erp: bool) -> str:
+def _build_md_report(
+    title: str,
+    groups: list[dict],
+    exps: list[dict],
+    is_erp: bool,
+    *,
+    anomaly_rows: list[dict] | None = None,
+    excluded_count: int = 0,
+    all_invalid: bool = False,
+) -> str:
+    anom = list(anomaly_rows or [])
+    excl = max(int(excluded_count or 0), len(anom))
     lines = [
         f"# 广告诊断报告：{title}",
         "",
         f"- 导出时间：{datetime.now().strftime('%Y-%m-%d %H:%M')}",
-        f"- 数据模式：{'教学 ERP（只读 ad-report / ad-traffic）' if is_erp else '本地演示样例'}",
-        "- 安全声明：仅生成可审批实验单，绝不自动调用广告 API 修改线上投放。",
+        f"- 数据模式：{'教学 ERP（只读 ad-report 全周期汇总 / ad-traffic 选定窗口明细严格分离）' if is_erp else '本地演示样例'}",
+        f"- 异常隔离（ACC-035）：已隔离 {excl} 条缺失币种或归因窗口的异常记录" + ("（当前窗口全部记录无效，已阻断计算）" if all_invalid else "（均未计入有效指标与实验单）"),
+        "- 生成方法：固定阈值规则生成（非模型推理）；绝不自动调用广告 API 修改线上投放。",
         "",
         "## 一、同币种 + 同归因窗口分组加权指标",
         "",
         "| 币种 | 归因窗口 | 曝光 | 点击 | 订单 | 花费 | 广告销售额 | 加权 ACOS | 加权 ROAS |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
-    for g in groups:
-        lines.append(
-            f"| {g['currency']} | {g['window']} | {g['impressions']:,} | {g['clicks']:,} | {g['orders']:,} | "
-            f"{g['spend']:,.2f} | {g['sales']:,.2f} | "
-            f"{_fmt(g['acos_pct'])}% | {_fmt(g['roas'])} |"
-        )
-    lines += ["", "## 二、实验单建议（待人工审批）", ""]
+    if groups:
+        for g in groups:
+            acos_s = f"{g['acos_pct']:.2f}%" if g.get("acos_pct") is not None else "未知"
+            roas_s = f"{g['roas']:.2f}" if g.get("roas") is not None else "未知"
+            lines.append(
+                f"| {g['currency']} | {g['window']} | {g['impressions']:,} | {g['clicks']:,} | {g['orders']:,} | "
+                f"{g['spend']:,.2f} | {g['sales']:,.2f} | "
+                f"{acos_s} | {roas_s} |"
+            )
+    else:
+        lines.append("| — | — | 0 | 0 | 0 | 0.00 | 0.00 | 未知 | 未知 |")
+    if anom:
+        lines += [
+            "",
+            f"## 二、已隔离异常记录（{len(anom)} 条 · 不参与计算与实验）",
+            "",
+            "| 关键词 | 活动 | 原始币种 | 原始窗口 | 隔离原因 | 处置 |",
+            "|---|---|---|---|---|---|",
+        ]
+        for a in anom:
+            lines.append(
+                f"| {a.get('keyword', '待核实')} | {a.get('campaign_name', '未知')} | "
+                f"{a.get('raw_currency', '缺失')} | {a.get('raw_window', '缺失')} | "
+                f"{a.get('anomaly_reason', '缺失必要分组字段')} | {a.get('disposition', '已隔离')} |"
+            )
+    sec_num = "三" if anom else "二"
+    lines += ["", f"## {sec_num}、实验单建议（待人工审批）", ""]
     if exps:
         for e in exps:
             lines.append(f"- **{e['id']}**（{e['risk']}风险 / {e['window']}）：{e['target']} → {e['action']}；预期：{e['impact']}；回滚：{e['rollback']}")
     else:
-        lines.append("- 当前无可执行实验单（报告缺失或暂未命中止损阈值）。")
+        lines.append("- 当前无可执行实验单（报告缺失、全部记录被隔离或暂未命中止损阈值）。")
     return "\n".join(lines) + "\n"
 
 
@@ -288,6 +321,8 @@ def render_ads() -> None:
         "严格按「同币种 + 同归因窗口」独立分组计算加权指标；本模块仅生成可审批实验单，绝不自动改出价或预算。",
         badges=[("教学 ERP（只读）" if is_erp else "本地样例（推荐）", "success" if is_erp else "info"), (f"当前角色：{role}", "neutral")],
     )
+    from linked_store import module_panel
+    module_panel("ads")
 
     erp_snap = None
     if is_erp:
@@ -299,11 +334,13 @@ def render_ads() -> None:
             wc3.button("刷新教学 ERP", on_click=_force_refresh_erp_ads, use_container_width=True, key="ads_erp_refresh")
         erp_snap = _load_erp_ads_snapshot(df_in.strip() or "2026-09-01", dt_in.strip() or "2026-09-30")
         if erp_snap.get("ok"):
+            excl_n = int(erp_snap.get("excluded_count") or 0)
             chips = "".join(
                 [
                     badge_html("教学 ERP 广告只读已连接", "success"),
                     badge_html(f"汇总 {erp_snap['ad_source_count'] or 0:,} 条", "neutral"),
-                    badge_html(f"流量明细 {erp_snap['traffic_count']}/{_fmt(erp_snap['traffic_total'])} 条", "neutral"),
+                    badge_html(f"有效明细 {erp_snap.get('valid_count', erp_snap['traffic_count'])}/{_fmt(erp_snap['traffic_total'])} 条", "neutral"),
+                    badge_html(f"隔离异常 {excl_n} 条", "warning" if excl_n > 0 else "success"),
                 ]
             )
             render_html(
@@ -313,18 +350,35 @@ def render_ads() -> None:
             if erp_snap.get("errors"):
                 st.warning("部分接口异常：" + "；".join(f"{k}: {v}" for k, v in erp_snap["errors"].items()))
         else:
-            render_conclusion_banner("warning", "教学 ERP 读取失败", "回退为本地演示样例展示", erp_snap.get("error") or "未知错误")
+            render_conclusion_banner("warning", "教学 ERP 读取失败", "回退为本地样例展示", erp_snap.get("error") or "未知错误")
             erp_snap = None
 
     if erp_snap is not None:
         groups = erp_snap["grouped_metrics"]
-        exps = _build_erp_experiments(erp_snap["keyword_rows"])
+        anomaly_rows = list(erp_snap.get("anomaly_rows") or [])
+        excl_cnt = int(erp_snap.get("excluded_count") or len(anomaly_rows))
+        all_invalid = bool(erp_snap.get("all_invalid"))
+        exps = [] if all_invalid else _build_erp_experiments(erp_snap["keyword_rows"])
         title_for_export = f"教学 ERP 广告窗口 {erp_snap['date_from']}~{erp_snap['date_to']}"
+        if all_invalid:
+            render_conclusion_banner(
+                "error",
+                "ACC-035 异常阻断",
+                f"当前窗口 {excl_cnt} 条记录全部缺失币种或归因窗口，无法计算有效广告指标与实验单",
+                "已严格隔离全部异常记录，禁止混算或输出虚假 ACOS / ROAS。",
+            )
+        elif excl_cnt > 0:
+            render_conclusion_banner(
+                "warning",
+                "ACC-035 异常隔离",
+                f"已隔离 {excl_cnt} 条缺失币种或归因窗口的记录（未参与有效分组指标与实验单）",
+                "下方仅展示有效分组聚合结果；展开明细表可核查被隔离记录与原因。",
+            )
         sel = st.session_state.get("ads_selected_section", "summary")
         if sel == "summary" or sel not in ADS_STAGE_LABEL:
-            _render_erp_summary(erp_snap, groups, exps, title_for_export, role)
+            _render_erp_summary(erp_snap, groups, exps, title_for_export, role, anomaly_rows=anomaly_rows, excluded_count=excl_cnt, all_invalid=all_invalid)
         elif sel == "groups":
-            _render_groups(groups, "教学 ERP ad-traffic（精确加权）", erp_snap["fetched_at"], is_erp=True)
+            _render_groups(groups, "教学 ERP ad-traffic（精确加权 · 已隔离异常）", erp_snap["fetched_at"], is_erp=True, anomaly_rows=anomaly_rows)
         elif sel == "keywords":
             _render_erp_keywords(erp_snap)
         elif sel == "campaigns":
@@ -334,7 +388,28 @@ def render_ads() -> None:
         elif sel == "alerts":
             _render_erp_alerts(erp_snap)
         elif sel == "approvals":
-            _render_approvals(title_for_export, exps, role, erp_snap["fetched_at"], is_erp=True)
+            _render_approvals(title_for_export, exps, role, erp_snap["fetched_at"], is_erp=True, all_invalid=all_invalid)
+        if anomaly_rows and sel != "groups":
+            with st.expander(f"查看已隔离异常记录（{len(anomaly_rows)} 条 · 未计入指标与实验）", expanded=False):
+                _scroll_hint()
+                st.dataframe(pd.DataFrame(anomaly_rows), use_container_width=True, hide_index=True)
+        render_agent_panel(
+            "ads",
+            page_context={
+                "groups": groups,
+                "exps": exps,
+                "is_erp": True,
+                "excluded_count": excl_cnt,
+                "all_invalid": all_invalid,
+                "data_source": "教学ERP只读数据",
+            },
+            examples=[
+                "哪些关键词花费很多但没有转化？",
+                "当前时间窗口哪些广告浪费最多？",
+                "帮我制定一个单变量竞价实验",
+            ],
+            key_prefix="agent_ui_ads_erp",
+        )
         return
 
     # 本地样例模式：4 个 2×2 快捷场景（无截断）
@@ -369,6 +444,21 @@ def render_ads() -> None:
         _render_mock_alerts(scenario, data, now_str)
     elif sel == "approvals":
         _render_approvals(title_for_export, data["experiments"], role, now_str, is_erp=False)
+
+    render_agent_panel(
+        "ads",
+        page_context={
+            "groups": data["groups"],
+            "exps": data["experiments"],
+            "is_erp": False,
+            "data_source": "本地演示样例",
+        },
+        examples=[
+            "哪些关键词花费很多但没有转化？",
+            "帮我制定一个单变量竞价实验",
+        ],
+        key_prefix="agent_ui_ads",
+    )
 
 
 def _build_erp_experiments(kw_rows: list[dict]) -> list[dict]:
@@ -406,7 +496,17 @@ def _build_erp_experiments(kw_rows: list[dict]) -> list[dict]:
     return exps
 
 
-def _render_erp_summary(snap: dict, groups: list[dict], exps: list[dict], title: str, role: str) -> None:
+def _render_erp_summary(
+    snap: dict,
+    groups: list[dict],
+    exps: list[dict],
+    title: str,
+    role: str,
+    *,
+    anomaly_rows: list[dict] | None = None,
+    excluded_count: int = 0,
+    all_invalid: bool = False,
+) -> None:
     render_conclusion_banner(
         "info",
         "分组口径提示 · 教学 ERP（只读）",
@@ -415,12 +515,21 @@ def _render_erp_summary(snap: dict, groups: list[dict], exps: list[dict], title:
     )
     a_map = {m[0]: m[1] for m in snap.get("ad_metrics", [])}
     pend_exp = sum(1 for r in st.session_state.get("ads_approvals", []) if r.get("status") == "待审批")
+    g_sub = (
+        f"ad-traffic {snap['date_from']}~{snap['date_to']}：0 组（已隔离 {excluded_count} 条异常，无有效数据）"
+        if all_invalid
+        else (
+            f"ad-traffic {snap['date_from']}~{snap['date_to']}：{len(groups)} 组（与上方全周期不混算）"
+            if groups
+            else f"ad-traffic {snap['date_from']}~{snap['date_to']}：0 组"
+        )
+    )
     render_kpi_grid(
         [
-            {"label": "广告花费（ad-report 全周期）", "value": _fmt(a_map.get("广告花费")), "sub": "USD，仅作教学汇总"},
-            {"label": "广告销售额（ad-report 全周期）", "value": _fmt(a_map.get("广告销售额")), "sub": "USD 归因销售"},
-            {"label": "整体 ACOS / ROAS", "value": _fmt(a_map.get("整体 ACOS")), "unit": f"ROAS {_fmt(a_map.get('ROAS'))}", "sub": f"当前明细分组数：{len(groups)} 组"},
-            {"label": "待审批实验单数", "value": f"{pend_exp} 单", "sub": f"当前建议 {len(exps)} 张可审批实验单"},
+            {"label": "广告花费（ad-report 全周期）", "value": _fmt(a_map.get("广告花费")), "sub": "USD 教学汇总（非 9 月窗口花费）"},
+            {"label": "广告销售额（ad-report 全周期）", "value": _fmt(a_map.get("广告销售额")), "sub": "USD 归因销售（非 9 月窗口销售）"},
+            {"label": "整体 ACOS / ROAS（全周期）", "value": _fmt(a_map.get("整体 ACOS")), "unit": f"ROAS {_fmt(a_map.get('ROAS'))}", "sub": g_sub},
+            {"label": "待审批实验单数", "value": f"{pend_exp} 单", "sub": f"规则建议 {len(exps)} 张（非模型推理）"},
         ],
         cols=4,
     )
@@ -434,7 +543,10 @@ def _render_erp_summary(snap: dict, groups: list[dict], exps: list[dict], title:
             st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
             render_source_strip("教学 ERP ad-report（只读）", "Medium", snap["fetched_at"])
 
-    _render_bottom_actions(title, groups, exps, role, is_erp=True)
+    _render_bottom_actions(
+        title, groups, exps, role, is_erp=True,
+        anomaly_rows=anomaly_rows, excluded_count=excluded_count, all_invalid=all_invalid,
+    )
 
 
 def _render_mock_summary(scenario: str, data: dict, title: str, role: str, now_str: str) -> None:
@@ -452,7 +564,7 @@ def _render_mock_summary(scenario: str, data: dict, title: str, role: str, now_s
     elif scenario == "stop_loss":
         render_conclusion_banner("error", "止损预警 · 高消耗无转化", f"主组 ACOS 飙升至 {g0['acos_pct']:.2f}%，检测到多条高花费 0 转化词", "请立即查看「2. 搜索词与否词排查」并提交否词实验单（仅生成待审草稿，不自动改线上投放）。")
     else:
-        render_conclusion_banner("info", "分组口径提示 · 演示样例", f"当前主组：{g0['currency']} / {g0['window']}（{g0['site']}），加权指标已独立核算", "本模块仅生成可审批实验单，绝不自动调用广告 API 修改出价或预算。")
+        render_conclusion_banner("info", "分组口径提示", f"当前主组：{g0['currency']} / {g0['window']}（{g0['site']}），加权指标已独立核算", "本模块仅生成可审批实验单，绝不自动调用广告 API 修改出价或预算。")
 
     render_kpi_grid(
         [
@@ -465,7 +577,7 @@ def _render_mock_summary(scenario: str, data: dict, title: str, role: str, now_s
     )
 
     with st.container(border=True):
-        render_section_header("近 30 天花费 vs 广告销售额 vs ACOS 走势（演示样例）", f"分组：{g0['currency']} / {g0['window']}（同币种同归因窗口）。")
+        render_section_header("近 30 天花费 vs 广告销售额 vs ACOS 走势", f"分组：{g0['currency']} / {g0['window']}（同币种同归因窗口）。")
         fig = go.Figure()
         fig.add_trace(go.Bar(x=data["days"], y=data["sales_s"], name="广告销售额", marker_color="#CBD5E1"))
         fig.add_trace(go.Bar(x=data["days"], y=data["spend_s"], name="广告花费", marker_color="#0F172A"))
@@ -481,24 +593,39 @@ def _render_mock_summary(scenario: str, data: dict, title: str, role: str, now_s
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
         )
         st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
-        render_source_strip("广告诊断演示模型", "Low", now_str)
+        render_source_strip("广告诊断测算模型", "Low", now_str)
 
     _render_bottom_actions(title, data["groups"], data["experiments"], role, is_erp=False)
 
 
-def _render_bottom_actions(title: str, groups: list[dict], exps: list[dict], role: str, is_erp: bool) -> None:
+def _render_bottom_actions(
+    title: str,
+    groups: list[dict],
+    exps: list[dict],
+    role: str,
+    is_erp: bool,
+    *,
+    anomaly_rows: list[dict] | None = None,
+    excluded_count: int = 0,
+    all_invalid: bool = False,
+) -> None:
     with st.container(border=True):
         b1, b2 = st.columns(2)
-        md = _build_md_report(title, groups, exps, is_erp=is_erp)
+        md = _build_md_report(
+            title, groups, exps, is_erp=is_erp,
+            anomaly_rows=anomaly_rows, excluded_count=excluded_count, all_invalid=all_invalid,
+        )
         b1.download_button("导出广告诊断报告 (.md)", data=md.encode("utf-8"), file_name="ads_diagnosis_report.md", mime="text/markdown", use_container_width=True)
         dup = _find_pending_ads_approval(title)
-        can_submit = role in SUBMITTER_ROLES and len(exps) > 0 and dup is None
+        can_submit = role in SUBMITTER_ROLES and len(exps) > 0 and dup is None and not all_invalid
         if b2.button("提交实验单至审批中心", key="ads_sum_submit", type="primary", disabled=not can_submit, use_container_width=True):
             high_risk = "高" if any(e["risk"] == "高" for e in exps) else ("中" if any(e["risk"] == "中" for e in exps) else "低")
             _submit_ads_approval(title, len(exps), high_risk, role)
             st.toast("已提交广告实验单至审批中心，左侧徽章已更新！")
             st.rerun()
-        if dup is not None:
+        if all_invalid:
+            st.caption("数据阻断：当前窗口全部记录非法，禁止生成实验单或提交审批。")
+        elif dup is not None:
             st.caption(f"防重拦截：当前场景已有待审批实验单（{dup['order_id']}），请先处理后再提交。")
         elif not exps:
             st.caption("当前暂无可提交的实验单。")
@@ -506,34 +633,45 @@ def _render_bottom_actions(title: str, groups: list[dict], exps: list[dict], rol
             st.caption(f"当前角色「{role}」不可提交，请切换为「计划员 / 采购员 / 财务 / 管理员」。")
 
 
-def _render_groups(groups: list[dict], source_label: str, updated_at: str, is_erp: bool) -> None:
+def _render_groups(
+    groups: list[dict],
+    source_label: str,
+    updated_at: str,
+    is_erp: bool,
+    *,
+    anomaly_rows: list[dict] | None = None,
+) -> None:
     with st.container(border=True):
-        render_section_header("第 1 步 · 广告分组与加权指标", "严格按「币种 + 归因窗口 + 站点」独立分组；加权公式：ACOS = 总花费/总销售、ROAS = 总销售/总花费。")
+        render_section_header("第 1 步 · 广告分组与加权指标", "严格按「币种 + 归因窗口 + 站点」独立分组；缺失币种或窗口的异常行已隔离，零分母显示「未知」。")
         if not groups:
-            render_state_card("暂无广告分组数据", "当前日期窗口未返回 ad-traffic 分组记录。")
-            return
-        labels = [f"{g['currency']} / {g['window']}（{g['site']}）" for g in groups]
-        picked_lbl = st.selectbox("选择查看单一分组（绝不混算不同组）", ["全部分组并列展示"] + labels, key="ads_grp_filter")
-        show = groups if picked_lbl == "全部分组并列展示" else [groups[labels.index(picked_lbl)]]
-        rows = [
-            {
-                "币种": g["currency"],
-                "归因窗口": g["window"],
-                "站点": g["site"],
-                "曝光": f"{g['impressions']:,}",
-                "点击": f"{g['clicks']:,}",
-                "CTR": f"{g['ctr_pct']:.2f}%" if g["ctr_pct"] is not None else "待核实",
-                "CPC": f"{g['cpc']:.2f}" if g["cpc"] is not None else "待核实",
-                "花费": f"{g['spend']:,.2f}",
-                "订单": f"{g['orders']:,}",
-                "广告销售额": f"{g['sales']:,.2f}",
-                "加权 ACOS": f"{g['acos_pct']:.2f}%" if g["acos_pct"] is not None else "待核实",
-                "加权 ROAS": f"{g['roas']:.2f}" if g["roas"] is not None else "待核实",
-            }
-            for g in show
-        ]
-        _scroll_hint()
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+            render_state_card("暂无有效广告分组数据", "当前日期窗口无同时具备有效币种与归因窗口的记录（全部数据无效时禁止混合计算）。")
+        else:
+            labels = [f"{g['currency']} / {g['window']}（{g['site']}）" for g in groups]
+            picked_lbl = st.selectbox("选择查看单一分组（绝不混算不同组）", ["全部分组并列展示"] + labels, key="ads_grp_filter")
+            show = groups if picked_lbl == "全部分组并列展示" else [groups[labels.index(picked_lbl)]]
+            rows = [
+                {
+                    "币种": g["currency"],
+                    "归因窗口": g["window"],
+                    "站点": g["site"],
+                    "曝光": f"{g['impressions']:,}",
+                    "点击": f"{g['clicks']:,}",
+                    "CTR": f"{g['ctr_pct']:.2f}%" if g["ctr_pct"] is not None else "未知",
+                    "CPC": f"{g['cpc']:.2f}" if g["cpc"] is not None else "未知",
+                    "花费": f"{g['spend']:,.2f}",
+                    "订单": f"{g['orders']:,}",
+                    "广告销售额": f"{g['sales']:,.2f}",
+                    "加权 ACOS": f"{g['acos_pct']:.2f}%" if g["acos_pct"] is not None else "未知",
+                    "加权 ROAS": f"{g['roas']:.2f}" if g["roas"] is not None else "未知",
+                }
+                for g in show
+            ]
+            _scroll_hint()
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        if anomaly_rows:
+            st.warning(f"已隔离异常记录 {len(anomaly_rows)} 条（缺失 currency 或 attribution_window_days，均未计入上方指标与实验单）。")
+            _scroll_hint()
+            st.dataframe(pd.DataFrame(anomaly_rows), use_container_width=True, hide_index=True)
         render_source_strip(source_label, "Medium" if is_erp else "Low", updated_at)
 
 
@@ -573,7 +711,7 @@ def _render_erp_keywords(snap: dict) -> None:
 
 def _render_mock_keywords(data: dict, now_str: str) -> None:
     with st.container(border=True):
-        render_section_header("第 2 步 · 搜索词与否词排查（演示样例）", "判断阈值：花费 ≥30 且 0 订单 → 否词；ACOS ≤20% 且订单 ≥10 → 放量；点击 <15 → 样本不足待观察。")
+        render_section_header("第 2 步 · 搜索词与否词排查", "判断阈值：花费 ≥30 且 0 订单 → 否词；ACOS ≤20% 且订单 ≥10 → 放量；点击 <15 → 样本不足待观察。")
         if data["missing_kw"]:
             render_state_card("搜索词报告缺失", "当前未获取到搜索词明细，保持为空（不编造否词列表）。")
         else:
@@ -594,7 +732,7 @@ def _render_mock_keywords(data: dict, now_str: str) -> None:
             ]
             _scroll_hint()
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-        render_source_strip("搜索词排查演示样例", "Low", now_str)
+        render_source_strip("搜索词排查样例", "Low", now_str)
 
 
 def _render_erp_campaigns(snap: dict) -> None:
@@ -627,7 +765,7 @@ def _render_erp_campaigns(snap: dict) -> None:
 
 def _render_mock_campaigns(data: dict, now_str: str) -> None:
     with st.container(border=True):
-        render_section_header("第 3 步 · 活动与投放结构（演示样例）", "按 SP 自动 / SP 手动精准 / SP 手动广泛 / SB 展示预算、日均消耗与预算利用率。")
+        render_section_header("第 3 步 · 活动与投放结构", "按 SP 自动 / SP 手动精准 / SP 手动广泛 / SB 展示预算、日均消耗与预算利用率。")
         rows = [
             {
                 "类型": c["type"],
@@ -643,7 +781,7 @@ def _render_mock_campaigns(data: dict, now_str: str) -> None:
         ]
         _scroll_hint()
         st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-        render_source_strip("活动结构演示样例", "Low", now_str)
+        render_source_strip("活动结构样例", "Low", now_str)
 
 
 def _render_experiments(exps: list[dict], title: str, role: str, updated_at: str, is_erp: bool) -> None:
@@ -684,7 +822,7 @@ def _render_erp_alerts(snap: dict) -> None:
 
 def _render_mock_alerts(scenario: str, data: dict, now_str: str) -> None:
     with st.container(border=True):
-        render_section_header("第 5 步 · 异常预警与止损（演示样例）", "自动识别 ACOS 连续超标、单日烧超预算、CPC 异常飙升与报告缺失降级。")
+        render_section_header("第 5 步 · 异常预警与止损", "自动识别 ACOS 连续超标、单日烧超预算、CPC 异常飙升与报告缺失降级。")
         if scenario == "missing":
             render_conclusion_banner("warning", "数据缺失降级", "搜索词明细缺失，暂无法执行词级止损扫描", "已安全降级，未伪造异常词。")
         elif scenario == "stop_loss":
@@ -692,14 +830,14 @@ def _render_mock_alerts(scenario: str, data: dict, now_str: str) -> None:
             render_conclusion_banner("error", "ACOS 连续超标", "主组 ACOS 50.4% > 35% 警戒线", "建议先停掉泛词无转化流量，再评估详情页转化。")
         else:
             render_conclusion_banner("warning", "轻度预警", "SP-手动广泛-拓展 ACOS 31.4% 略高", "建议适度下调广泛匹配出价并补充否定词。")
-        render_source_strip("异常预警演示样例", "Low", now_str)
+        render_source_strip("异常预警样例", "Low", now_str)
 
 
-def _render_approvals(title: str, exps: list[dict], role: str, updated_at: str, is_erp: bool) -> None:
+def _render_approvals(title: str, exps: list[dict], role: str, updated_at: str, is_erp: bool, *, all_invalid: bool = False) -> None:
     with st.container(border=True):
         render_section_header("第 6 步 · 审批与操作记录（角色权限联动）", f"当前角色：{role} ｜ 计划员/采购员/财务/管理员可提交实验单；财务/审批主管/管理员可通过或驳回；查看者仅只读。")
         dup = _find_pending_ads_approval(title)
-        can_submit = role in SUBMITTER_ROLES and len(exps) > 0 and dup is None
+        can_submit = role in SUBMITTER_ROLES and len(exps) > 0 and dup is None and not all_invalid
         c1, c2 = st.columns([3, 1.4])
         c1.write(f"当前批次：**{title}** ｜ 可审批实验单：**{len(exps)} 张**（仅本地演示队列，不调用线上广告 API）")
         if c2.button("提交实验单至审批中心", key="ads_risk_submit", type="primary", disabled=not can_submit, use_container_width=True):
@@ -708,7 +846,9 @@ def _render_approvals(title: str, exps: list[dict], role: str, updated_at: str, 
             st.toast("已提交广告实验单至审批中心，左侧徽章已更新！")
             st.rerun()
 
-        if dup is not None:
+        if all_invalid:
+            st.caption("数据阻断：当前窗口全部记录非法，禁止提交异常数据审批。")
+        elif dup is not None:
             st.caption(f"防重拦截：当前批次已有待审批实验单（{dup['order_id']}），请先处理后再提交。")
         elif role == "查看者":
             st.caption("当前角色为「查看者」（只读），已拦截提交与审批按钮。")

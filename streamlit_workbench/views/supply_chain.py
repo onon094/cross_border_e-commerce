@@ -10,6 +10,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from agent_ui import render_agent_panel
 from ui_components import (
     badge_html,
     esc,
@@ -20,6 +21,18 @@ from ui_components import (
     render_section_header,
     render_source_strip,
     render_state_card,
+)
+from workbench_core import (
+    SKU_SPECS,
+    StaleResearchHandoffError,
+    build_quote_version,
+    check_sku_spec_compatibility,
+    compute_research_profit,
+    find_compatible_skus,
+    resolve_supplier_moq_pricing,
+    review_workbench_approval,
+    submit_workbench_approval,
+    validate_handoff_binding,
 )
 
 SUPPLY_STAGES: list[tuple[str, str]] = [
@@ -84,7 +97,7 @@ SCENARIO_META = {
         "default_channel": "ocean_fast",
         "default_lead": 18,
         "default_safety": 12,
-        "desc": "模拟大促旺季流量翻倍，需提前锁定产能与预算。",
+        "desc": "大促旺季流量翻倍，需提前锁定产能与预算。",
     },
     "missing": {
         "title": "异常降级：销量数据缺失",
@@ -92,7 +105,7 @@ SCENARIO_META = {
         "default_channel": "ocean_fast",
         "default_lead": 15,
         "default_safety": 10,
-        "desc": "模拟销售订单接口异常缺失，诚实标「待核实」、不硬算补货量。",
+        "desc": "销售订单接口异常缺失，标「待核实」、不硬算补货量。",
     },
 }
 
@@ -109,21 +122,10 @@ def _fmt(value: object, fallback: str = "待核实") -> str:
 
 
 def _build_skus(scenario: str, handoff: dict | None) -> list[dict]:
-    """按场景生成演示 SKU 清单（若存在选品调研带入信息，则联动商品名与参考单价）。"""
+    """按场景生成演示 SKU 清单（仅在选品交接有效、binding_mode=='applied' 且规格兼容时才应用其阶梯报价）。"""
     kw = (handoff or {}).get("keyword") or "宠物饮水机"
-    h_cost_raw = (handoff or {}).get("suggested_cost_cny")
-    h_moq_raw = (handoff or {}).get("moq")
-    try:
-        main_cost = float(h_cost_raw) if h_cost_raw else 68.00
-    except Exception:
-        main_cost = 68.00
-    try:
-        main_moq = int(h_moq_raw) if h_moq_raw else 300
-    except Exception:
-        main_moq = 300
-
     if scenario == "urgent":
-        return [
+        skus = [
             {
                 "sku": "PF-FLT-08",
                 "name": "专用活性炭滤芯（8片装）",
@@ -134,8 +136,14 @@ def _build_skus(scenario: str, handoff: dict | None) -> list[dict]:
                 "d7": 34.0,
                 "weight_kg": 0.25,
                 "unit_cny": 12.50,
+                "currency": "CNY",
+                "price_min": 12.50,
+                "price_max": 12.50,
+                "price_tiers": [],
+                "quote_is_independent": True,
                 "moq": 500,
                 "supplier": "东莞静水科技实业",
+                "spec": "专用活性炭滤芯 8片装",
                 "lead_time_note": "待核实",
             },
             {
@@ -147,9 +155,15 @@ def _build_skus(scenario: str, handoff: dict | None) -> list[dict]:
                 "d14": 24.0,
                 "d7": 26.0,
                 "weight_kg": 0.95,
-                "unit_cny": main_cost,
-                "moq": main_moq,
+                "unit_cny": 68.00,
+                "currency": "CNY",
+                "price_min": 68.00,
+                "price_max": 68.00,
+                "price_tiers": [],
+                "quote_is_independent": True,
+                "moq": 300,
                 "supplier": "义乌洁宠电器工厂",
+                "spec": "2.4L 白色标准款",
                 "lead_time_note": "待核实",
             },
             {
@@ -162,14 +176,19 @@ def _build_skus(scenario: str, handoff: dict | None) -> list[dict]:
                 "d7": 8.0,
                 "weight_kg": 0.18,
                 "unit_cny": 16.00,
+                "currency": "CNY",
+                "price_min": 16.00,
+                "price_max": 16.00,
+                "price_tiers": [],
+                "quote_is_independent": True,
                 "moq": 200,
                 "supplier": "宁波美艾斯宠物用品有限公司",
+                "spec": "备用静音水泵",
                 "lead_time_note": "待核实",
             },
         ]
-
-    if scenario == "peak":
-        return [
+    elif scenario == "peak":
+        skus = [
             {
                 "sku": "PF-24L-WHT",
                 "name": f"2.4L 超静音{kw}（白色）",
@@ -179,9 +198,15 @@ def _build_skus(scenario: str, handoff: dict | None) -> list[dict]:
                 "d14": 31.0,
                 "d7": 35.0,
                 "weight_kg": 0.95,
-                "unit_cny": main_cost,
-                "moq": main_moq,
+                "unit_cny": 68.00,
+                "currency": "CNY",
+                "price_min": 68.00,
+                "price_max": 68.00,
+                "price_tiers": [],
+                "quote_is_independent": True,
+                "moq": 300,
                 "supplier": "义乌洁宠电器工厂",
+                "spec": "2.4L 白色标准款",
                 "lead_time_note": "待核实",
             },
             {
@@ -194,8 +219,14 @@ def _build_skus(scenario: str, handoff: dict | None) -> list[dict]:
                 "d7": 22.0,
                 "weight_kg": 1.25,
                 "unit_cny": 99.00,
+                "currency": "CNY",
+                "price_min": 99.00,
+                "price_max": 99.00,
+                "price_tiers": [],
+                "quote_is_independent": True,
                 "moq": 200,
                 "supplier": "宁波美艾斯宠物用品有限公司",
+                "spec": "3.2L 不锈钢款",
                 "lead_time_note": "待核实",
             },
             {
@@ -208,14 +239,19 @@ def _build_skus(scenario: str, handoff: dict | None) -> list[dict]:
                 "d7": 33.0,
                 "weight_kg": 0.25,
                 "unit_cny": 12.50,
+                "currency": "CNY",
+                "price_min": 12.50,
+                "price_max": 12.50,
+                "price_tiers": [],
+                "quote_is_independent": True,
                 "moq": 500,
                 "supplier": "东莞静水科技实业",
+                "spec": "专用活性炭滤芯 8片装",
                 "lead_time_note": "待核实",
             },
         ]
-
-    if scenario == "missing":
-        return [
+    elif scenario == "missing":
+        skus = [
             {
                 "sku": "PF-24L-WHT",
                 "name": f"2.4L 超静音{kw}（白色）",
@@ -225,9 +261,15 @@ def _build_skus(scenario: str, handoff: dict | None) -> list[dict]:
                 "d14": None,
                 "d7": None,
                 "weight_kg": 0.95,
-                "unit_cny": main_cost,
-                "moq": main_moq,
+                "unit_cny": 68.00,
+                "currency": "CNY",
+                "price_min": 68.00,
+                "price_max": 68.00,
+                "price_tiers": [],
+                "quote_is_independent": True,
+                "moq": 300,
                 "supplier": "义乌洁宠电器工厂",
+                "spec": "2.4L 白色标准款",
                 "lead_time_note": "待核实",
             },
             {
@@ -240,8 +282,14 @@ def _build_skus(scenario: str, handoff: dict | None) -> list[dict]:
                 "d7": None,
                 "weight_kg": 1.25,
                 "unit_cny": 99.00,
+                "currency": "CNY",
+                "price_min": 99.00,
+                "price_max": 99.00,
+                "price_tiers": [],
+                "quote_is_independent": True,
                 "moq": 200,
                 "supplier": "宁波美艾斯宠物用品有限公司",
+                "spec": "3.2L 不锈钢款",
                 "lead_time_note": "待核实",
             },
             {
@@ -254,57 +302,114 @@ def _build_skus(scenario: str, handoff: dict | None) -> list[dict]:
                 "d7": 27.0,
                 "weight_kg": 0.25,
                 "unit_cny": 12.50,
+                "currency": "CNY",
+                "price_min": 12.50,
+                "price_max": 12.50,
+                "price_tiers": [],
+                "quote_is_independent": True,
                 "moq": 500,
                 "supplier": "东莞静水科技实业",
+                "spec": "专用活性炭滤芯 8片装",
+                "lead_time_note": "待核实",
+            },
+        ]
+    else:
+        skus = [
+            {
+                "sku": "PF-24L-WHT",
+                "name": f"2.4L 超静音{kw}（白色）",
+                "stock": 580,
+                "transit": 320,
+                "d30": 24.0,
+                "d14": 26.0,
+                "d7": 28.0,
+                "weight_kg": 0.95,
+                "unit_cny": 68.00,
+                "currency": "CNY",
+                "price_min": 68.00,
+                "price_max": 68.00,
+                "price_tiers": [],
+                "quote_is_independent": True,
+                "moq": 300,
+                "supplier": "义乌洁宠电器工厂",
+                "spec": "2.4L 白色标准款",
+                "lead_time_note": "待核实",
+            },
+            {
+                "sku": "PF-32L-SS",
+                "name": f"3.2L 不锈钢{kw}",
+                "stock": 520,
+                "transit": 180,
+                "d30": 14.0,
+                "d14": 15.5,
+                "d7": 16.0,
+                "weight_kg": 1.25,
+                "unit_cny": 99.00,
+                "currency": "CNY",
+                "price_min": 99.00,
+                "price_max": 99.00,
+                "price_tiers": [],
+                "quote_is_independent": True,
+                "moq": 200,
+                "supplier": "宁波美艾斯宠物用品有限公司",
+                "spec": "3.2L 不锈钢款",
+                "lead_time_note": "待核实",
+            },
+            {
+                "sku": "PF-FLT-08",
+                "name": "专用活性炭滤芯（8片装）",
+                "stock": 190,
+                "transit": 0,
+                "d30": 22.0,
+                "d14": 24.0,
+                "d7": 27.0,
+                "weight_kg": 0.25,
+                "unit_cny": 12.50,
+                "currency": "CNY",
+                "price_min": 12.50,
+                "price_max": 12.50,
+                "price_tiers": [],
+                "quote_is_independent": True,
+                "moq": 500,
+                "supplier": "东莞静水科技实业",
+                "spec": "专用活性炭滤芯 8片装",
                 "lead_time_note": "待核实",
             },
         ]
 
-    # standard 默认场景
-    return [
-        {
-            "sku": "PF-24L-WHT",
-            "name": f"2.4L 超静音{kw}（白色）",
-            "stock": 580,
-            "transit": 320,
-            "d30": 24.0,
-            "d14": 26.0,
-            "d7": 28.0,
-            "weight_kg": 0.95,
-            "unit_cny": main_cost,
-            "moq": main_moq,
-            "supplier": "义乌洁宠电器工厂",
-            "lead_time_note": "待核实",
-        },
-        {
-            "sku": "PF-32L-SS",
-            "name": f"3.2L 不锈钢{kw}",
-            "stock": 520,
-            "transit": 180,
-            "d30": 14.0,
-            "d14": 15.5,
-            "d7": 16.0,
-            "weight_kg": 1.25,
-            "unit_cny": 99.00,
-            "moq": 200,
-            "supplier": "宁波美艾斯宠物用品有限公司",
-            "lead_time_note": "待核实",
-        },
-        {
-            "sku": "PF-FLT-08",
-            "name": "专用活性炭滤芯（8片装）",
-            "stock": 190,
-            "transit": 0,
-            "d30": 22.0,
-            "d14": 24.0,
-            "d7": 27.0,
-            "weight_kg": 0.25,
-            "unit_cny": 12.50,
-            "moq": 500,
-            "supplier": "东莞静水科技实业",
-            "lead_time_note": "待核实",
-        },
-    ]
+    # 动态匹配任意规格兼容 SKU，仅在 valid + binding_mode=='applied' 时注入完整阶梯报价
+    if handoff and handoff.get("valid") is not False and handoff.get("binding_mode") == "applied":
+        target_sku = handoff.get("matched_sku")
+        sup_spec = handoff.get("supplier_spec")
+        if target_sku and check_sku_spec_compatibility(target_sku, sup_spec)[0]:
+            for item in skus:
+                if item["sku"] == target_sku:
+                    if handoff.get("supplier_name"):
+                        item["supplier"] = handoff["supplier_name"]
+                    if sup_spec:
+                        item["spec"] = sup_spec
+                    if handoff.get("moq"):
+                        item["moq"] = int(handoff["moq"])
+                    if handoff.get("supplier_currency"):
+                        item["currency"] = handoff["supplier_currency"]
+                    if handoff.get("price_tiers"):
+                        item["price_tiers"] = list(handoff["price_tiers"])
+                    if handoff.get("price_min") is not None:
+                        item["price_min"] = handoff["price_min"]
+                    if handoff.get("price_max") is not None:
+                        item["price_max"] = handoff["price_max"]
+                    item["quote_is_independent"] = handoff.get("quote_is_independent")
+                    if handoff.get("suggested_cost_cny") is not None:
+                        item["unit_cny"] = float(handoff["suggested_cost_cny"])
+                    item["quote_version"] = handoff.get("quote_version") or build_quote_version(item)
+                    item["handoff_applied"] = True
+                    item["research_param_version"] = handoff.get("param_version")
+                    item["research_id"] = handoff.get("research_id")
+                    break
+    for item in skus:
+        item.setdefault("quote_version", build_quote_version(item))
+        item.setdefault("handoff_applied", False)
+    return skus
 
 
 def _compute_plan(
@@ -314,18 +419,21 @@ def _compute_plan(
     lead_days: int,
     ship_days: int,
     safety_days: int,
+    handoff: dict | None = None,
 ) -> dict:
-    """精确计算安全库存、补货点、建议补货量、下单日与风险等级（缺字段返回 None，不填假 0）。"""
+    """精确计算安全库存、补货点、建议补货量、最终数量阶梯定价与利润复算。"""
     today = date.today()
     total_lead = lead_days + ship_days
     rows: list[dict] = []
     valid_dos: list[float] = []
     total_order_qty = 0
-    total_budget_cny = 0.0
+    total_budget_dec = Decimal("0.00")
     total_weight_kg = 0.0
     risk_count = 0
     urgent_count = 0
     missing_count = 0
+    pricing_blocked_count = 0
+    profit_fail_count = 0
 
     for item in skus:
         stock = item["stock"]
@@ -345,6 +453,10 @@ def _compute_plan(
                     "rop": None,
                     "order_qty": None,
                     "order_date": None,
+                    "applied_tier_basis": "缺销量/在途字段（待核实）",
+                    "pricing_status": "missing_demand",
+                    "below_moq": False,
+                    "final_qty_profit": None,
                     "subtotal_cny": None,
                     "weight_total_kg": None,
                     "risk": "待核实",
@@ -361,7 +473,6 @@ def _compute_plan(
         dos_on_hand = round(stock / forecast_daily, 1) if forecast_daily > 0 else 999.0
         safety_stock = int(math.ceil(forecast_daily * safety_days))
         rop = int(math.ceil(forecast_daily * total_lead + safety_stock))
-        # 目标覆盖周期：交期 + 头程 + 30 天销售 + 安全缓冲
         raw_need = max(0, int(math.ceil(forecast_daily * (total_lead + 30) + safety_stock - total_avail)))
         if raw_need == 0:
             order_qty = 0
@@ -388,16 +499,66 @@ def _compute_plan(
             order_type = "无需补货" if order_qty == 0 else "常规计划补货"
             stockout = False
 
-        subtotal = round(order_qty * float(item["unit_cny"]), 2)
+        applied_unit_cny: float | None = float(item["unit_cny"]) if item.get("unit_cny") is not None else None
+        subtotal_cny: float | None = 0.0
+        tier_basis = "无需采购"
+        pricing_status = "ok"
+        below_moq = False
+        quote_ver = str(item.get("quote_version") or build_quote_version(item))
+        final_qty_profit: dict | None = None
+
+        if order_qty > 0:
+            pricing = resolve_supplier_moq_pricing(item, qty=order_qty)
+            tier_basis = pricing["basis"]
+            below_moq = bool(pricing.get("below_moq"))
+            quote_ver = pricing.get("quote_version") or quote_ver
+            if pricing["applicable_unit_price"] is None or pricing["first_batch_amount"] is None:
+                applied_unit_cny = None
+                subtotal_cny = None
+                pricing_status = "below_moq" if below_moq else "pending_verification"
+                pricing_blocked_count += 1
+            else:
+                applied_unit_cny = float(pricing["applicable_unit_price"])
+                subtotal_dec = Decimal(str(pricing["first_batch_amount"]))
+                subtotal_cny = float(subtotal_dec)
+                total_budget_dec += subtotal_dec
+                if item.get("handoff_applied") and handoff and handoff.get("sale_price_usd"):
+                    unit_usd = Decimal(str(pricing["applicable_unit_price"])) / REF_FX
+                    pr_final = compute_research_profit(
+                        sale_price=handoff["sale_price_usd"],
+                        purchase_cost=unit_usd,
+                        tier=handoff.get("tier_name") or "大号标准件 (1~3 lb)",
+                        storage_fee=handoff.get("storage_fee") or "0.50",
+                        freight_fee=handoff.get("freight_fee") or "3.50",
+                        duty_fee=handoff.get("duty_fee") or "1.00",
+                        other_fee=handoff.get("other_fee") or "0.00",
+                        currency="USD",
+                        target_margin_pct=handoff.get("target_margin_pct") or "25",
+                    )
+                    final_qty_profit = {
+                        "unit_usd": float(unit_usd),
+                        "net": pr_final.get("net"),
+                        "margin": pr_final.get("margin"),
+                        "target_margin_pct": pr_final.get("target_margin_pct"),
+                        "passes_target": bool(pr_final.get("passes_target")),
+                    }
+                    if not pr_final.get("passes_target"):
+                        profit_fail_count += 1
+
         wt = round(order_qty * float(item["weight_kg"]), 2)
         valid_dos.append(dos)
         total_order_qty += order_qty
-        total_budget_cny = round(total_budget_cny + subtotal, 2)
         total_weight_kg = round(total_weight_kg + wt, 2)
 
         rows.append(
             {
                 **item,
+                "unit_cny": applied_unit_cny,
+                "quote_version": quote_ver,
+                "applied_tier_basis": tier_basis,
+                "pricing_status": pricing_status,
+                "below_moq": below_moq,
+                "final_qty_profit": final_qty_profit,
                 "weighted_base": weighted_base,
                 "forecast_daily": forecast_daily,
                 "dos": dos,
@@ -406,7 +567,7 @@ def _compute_plan(
                 "rop": rop,
                 "order_qty": order_qty,
                 "order_date": order_date if order_qty > 0 else "暂无需下单",
-                "subtotal_cny": subtotal,
+                "subtotal_cny": subtotal_cny,
                 "weight_total_kg": wt,
                 "risk": risk,
                 "order_type": order_type,
@@ -419,11 +580,13 @@ def _compute_plan(
         "min_dos": min(valid_dos) if valid_dos else None,
         "avg_dos": round(sum(valid_dos) / len(valid_dos), 1) if valid_dos else None,
         "total_order_qty": total_order_qty,
-        "total_budget_cny": total_budget_cny,
+        "total_budget_cny": float(total_budget_dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
         "total_weight_kg": total_weight_kg,
         "risk_count": risk_count,
         "urgent_count": urgent_count,
         "missing_count": missing_count,
+        "pricing_blocked_count": pricing_blocked_count,
+        "profit_fail_count": profit_fail_count,
         "total_lead": total_lead,
         "eta_date": (today + timedelta(days=total_lead)).strftime("%Y-%m-%d"),
         "ship_eta_date": (today + timedelta(days=ship_days)).strftime("%Y-%m-%d"),
@@ -515,7 +678,7 @@ def _render_inventory_chart(plan: dict, sku_filter: str = "ALL") -> None:
 
 def _render_forecast_chart(row: dict, season_factor: float) -> None:
     if row["forecast_daily"] is None:
-        render_state_card("销量数据缺失，无法生成预测曲线", "该 SKU 近 30/14/7 天日均销量存在缺失，系统未填入模拟值。")
+        render_state_card("销量数据缺失，无法生成预测曲线", "该 SKU 近 30/14/7 天日均销量存在缺失。")
         return
 
     base_hist = row["d30"]
@@ -597,41 +760,111 @@ def _build_markdown_export(scenario: str, plan: dict, ch_info: dict, season_fact
     return "\n".join(lines) + "\n"
 
 
-def _submit_approval(scenario: str, plan: dict, ch_info: dict, role: str) -> None:
-    approvals: list[dict] = list(st.session_state.get("sc_approvals", []))
-    order_id = f"SC-PO-{datetime.now().strftime('%m%d')}-{len(approvals) + 1:02d}"
-    record = {
-        "order_id": order_id,
-        "title": SCENARIO_META[scenario]["title"],
-        "total_qty": plan["total_order_qty"],
-        "budget_cny": plan["total_budget_cny"],
-        "channel": ch_info["name"],
-        "eta_date": plan["eta_date"],
-        "risk_count": plan["risk_count"],
-        "submitted_by": role,
-        "submitted_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "status": "待审批",
-        "reviewed_by": "—",
-        "reviewed_at": "—",
-    }
-    approvals.insert(0, record)
-    st.session_state["sc_approvals"] = approvals
-    st.session_state["pending_approvals"] = int(st.session_state.get("pending_approvals", 0)) + 1
+def _build_line_items_snapshot(plan: dict, handoff: dict | None) -> list[dict]:
+    items: list[dict] = []
+    for r in plan["rows"]:
+        if not r["order_qty"]:
+            continue
+        fqp = r.get("final_qty_profit")
+        items.append(
+            {
+                "SKU": r["sku"],
+                "商品名称": r["name"],
+                "供应商": r["supplier"],
+                "规格": r.get("spec") or "待核实",
+                "MOQ": r["moq"],
+                "采购数量": r["order_qty"],
+                "命中档位与口径": r.get("applied_tier_basis") or "—",
+                "单价(CNY)": f"¥{r['unit_cny']:.2f}" if r.get("unit_cny") is not None else "待核实",
+                "小计(CNY)": f"¥{r['subtotal_cny']:,.2f}" if r.get("subtotal_cny") is not None else "待核实",
+                "报价版本": r.get("quote_version") or "—",
+                "调研版本": (handoff or {}).get("param_version") if r.get("handoff_applied") else "独立补货",
+                "最终量利润复算": (
+                    f"{fqp['margin']:.2f}% ({'达标' if fqp['passes_target'] else '未达标'})"
+                    if fqp and fqp.get("margin") is not None
+                    else "—"
+                ),
+                "风险": r["risk"],
+            }
+        )
+    return items
+
+
+def _active_linked_handoff(handoff: dict | None) -> dict | None:
+    if isinstance(handoff, dict) and handoff.get("binding_mode") == "applied":
+        return handoff
+    return None
+
+
+def _submit_approval(scenario: str, plan: dict, ch_info: dict, role: str, handoff: dict | None = None) -> None:
+    goods_total = Decimal(str(plan["total_budget_cny"]))
+    deposit_30 = (goods_total * Decimal("0.30")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    balance_70 = (goods_total - deposit_30).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    linked = _active_linked_handoff(handoff)
+    p_ver = linked.get("param_version") if linked else "independent"
+    q_ver = linked.get("quote_version") if linked else "default"
+    idem_key = f"sc:{scenario}:{plan['total_order_qty']}:{plan['total_budget_cny']:.2f}:{ch_info['name']}:{p_ver}:{q_ver}"
+    risk_lv = "high" if plan["total_budget_cny"] > 500000 or plan.get("profit_fail_count", 0) > 0 else ("medium" if plan["total_budget_cny"] >= 10000 else "low")
+    submit_workbench_approval(
+        st.session_state,
+        source_module="supply_chain",
+        order_prefix="SC-PO",
+        title=SCENARIO_META[scenario]["title"],
+        role=role,
+        idempotency_key=idem_key,
+        risk_level=risk_lv,
+        amount_display=f"¥{plan['total_budget_cny']:,.2f}",
+        handoff_ref=linked,
+        extra_fields={
+            "action_type": "模拟补货采购单（不写真实 ERP）",
+            "data_source_tag": "混合数据" if linked and linked.get("mode") == "real" else "本地演示样例",
+            "data_source": "本地演示样例（模拟采购审批，不写入 ERP）",
+            "data_mode": "模拟审批（本地会话）",
+            "target_ref": "、".join(r["sku"] for r in plan["rows"] if r.get("order_qty")) or SCENARIO_META[scenario]["title"],
+            "submit_reason": f"风险 SKU {plan['risk_count']} 个，渠道 {ch_info['name']} 预计 {plan['eta_date']} 到仓",
+            "basis_summary": f"采购 {plan['total_order_qty']:,} 件 / 货款 ¥{plan['total_budget_cny']:,.2f} / 定金 ¥{deposit_30:,.2f} / 尾款 ¥{balance_70:,.2f}",
+            "param_version": p_ver,
+            "evidence_refs": [f"SCENARIO:{scenario}", f"QUOTE:{q_ver}"] + ([f"RESEARCH:{linked.get('research_id')}"] if linked else []),
+            "advice_summary": "规则建议（未调用模型）：按包装取整与阶梯价核定预算，人工复核交期后批准。",
+            "calc_basis": {
+                "scenario": scenario,
+                "channel": ch_info["name"],
+                "total_order_qty": plan["total_order_qty"],
+                "total_budget_cny": f"{plan['total_budget_cny']:.2f}",
+                "deposit_30_cny": f"{deposit_30:.2f}",
+                "balance_70_cny": f"{balance_70:.2f}",
+                "pricing_blocked_count": plan.get("pricing_blocked_count", 0),
+                "profit_fail_count": plan.get("profit_fail_count", 0),
+            },
+            "raw_snapshot": {
+                "scenario": scenario,
+                "channel": ch_info["name"],
+                "eta_date": plan["eta_date"],
+                "line_items": _build_line_items_snapshot(plan, handoff),
+            },
+            "total_qty": plan["total_order_qty"],
+            "budget_cny": plan["total_budget_cny"],
+            "deposit_30_cny": f"¥{deposit_30:,.2f}",
+            "balance_70_cny": f"¥{balance_70:,.2f}",
+            "channel": ch_info["name"],
+            "eta_date": plan["eta_date"],
+            "risk_count": plan["risk_count"],
+            "research_ref": f"{linked.get('research_id', '—')} / {linked.get('param_version', '—')}" if linked else "独立补货（无关联调研）",
+            "quote_version": q_ver,
+            "line_items": _build_line_items_snapshot(plan, handoff),
+        },
+    )
 
 
 def _review_approval(order_id: str, new_status: str, reviewer: str) -> None:
-    approvals: list[dict] = list(st.session_state.get("sc_approvals", []))
-    changed = False
-    for r in approvals:
-        if r["order_id"] == order_id and r["status"] == "待审批":
-            r["status"] = new_status
-            r["reviewed_by"] = reviewer
-            r["reviewed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-            changed = True
-            break
-    if changed:
-        st.session_state["sc_approvals"] = approvals
-        st.session_state["pending_approvals"] = max(0, int(st.session_state.get("pending_approvals", 0)) - 1)
+    act = "approve" if new_status == "已通过" else "reject"
+    review_workbench_approval(
+        st.session_state,
+        source_module="supply_chain",
+        order_id=order_id,
+        action=act,
+        reviewer_role=reviewer,
+    )
 
 
 def _render_plan_table(rows: list[dict]) -> None:
@@ -706,6 +939,8 @@ def render_supply_chain() -> None:
         "围绕「预测 → 安全库存 → 排产 → 头程 → 采购单 → 审批」完成闭环规划，通过左侧子菜单逐项查看。",
         badges=[(mode, "info" if "样例" in mode else "warning"), (f"当前角色：{role}", "neutral")],
     )
+    from linked_store import module_panel
+    module_panel("supply_chain")
 
     if "真实" in mode:
         render_conclusion_banner(
@@ -715,28 +950,98 @@ def render_supply_chain() -> None:
             "选品调研的参考价与 MOQ 会自动联动带入；后续可按相同适配层模式接入真实 ERP 只读接口。",
         )
 
-    # ① 承接选品调研带入提示条
+    # ① 承接选品调研带入提示条（实时校验版本有效性 + 绑定前强核验 SKU 规格）
+    handoff_valid, handoff_invalid_msg = validate_handoff_binding(st.session_state, _active_linked_handoff(handoff))
+    if handoff and handoff.get("valid") is False:
+        handoff_valid = False
+        handoff_invalid_msg = str(handoff.get("invalid_reason") or "选品交接已失效")
+
     if handoff:
         h_kw = _fmt(handoff.get("keyword"))
         h_mp = _fmt(handoff.get("marketplace"))
-        h_usd = handoff.get("ref_price_usd")
+        h_max_usd = handoff.get("ref_price_usd")
+        h_conf_cost = handoff.get("confirmed_cost_usd")
         h_cny = handoff.get("suggested_cost_cny")
         h_moq = handoff.get("moq")
-        usd_txt = f"${h_usd}" if h_usd else "待核实"
-        cny_txt = f"¥{h_cny}" if h_cny else "待核实"
+        h_sup = _fmt(handoff.get("supplier_name"), "未指定供应商")
+        h_spec = _fmt(handoff.get("supplier_spec"), "规格待核实")
+        h_fx_note = _fmt(handoff.get("fx_note"), "非结算参考汇率")
+        h_ver = _fmt(handoff.get("param_version"), "—")
+        h_qver = _fmt(handoff.get("quote_version"), "—")
+        h_rid = _fmt(handoff.get("research_id"), "—")
+        b_mode = handoff.get("binding_mode") or ("applied" if handoff.get("matched_sku") else "unbound")
+        max_txt = f"${h_max_usd} USD" if h_max_usd else "待核实"
+        conf_txt = f"${h_conf_cost} USD" if h_conf_cost else "待核实"
+        cny_txt = f"¥{h_cny} CNY" if h_cny else "待核实"
         moq_txt = f" · MOQ {h_moq}" if h_moq else ""
         with st.container(border=True):
+            if not handoff_valid:
+                render_conclusion_banner(
+                    "error",
+                    "旧交接已失效",
+                    f"「{h_kw}」（{h_mp} 站 · 版本 {h_ver}）旧选品交接已拦截",
+                    handoff_invalid_msg + " 历史信息仅作只读保留，请回选品调研重新达标并显式交接，或清空旧交接做独立补货。",
+                )
             hc1, hc2 = st.columns([4.4, 1])
             with hc1:
+                if not handoff_valid:
+                    badge = badge_html("交接已失效（只读）", "error")
+                elif b_mode == "applied":
+                    badge = badge_html("已绑定并采用报价", "success")
+                elif b_mode == "reference_only":
+                    badge = badge_html("仅关联，报价未采用", "warning")
+                else:
+                    badge = badge_html("待核验规格并绑定", "info")
                 render_html(
                     f'<div style="display:flex;align-items:center;flex-wrap:wrap;gap:0.45rem;">'
-                    f'{badge_html("已承接选品调研", "success")}'
-                    f'<span style="font-size:0.84rem;color:#0F172A;">已带入选品调研结果：<b>{esc(h_kw)}</b> · {esc(h_mp)} 站 · 参考采购价 <b>{esc(usd_txt)} / {esc(cny_txt)}</b>{esc(moq_txt)}</span>'
+                    f'{badge}'
+                    f'<span style="font-size:0.84rem;color:#0F172A;"><b>{esc(h_kw)}</b> · {esc(h_mp)} 站'
+                    f' ｜ 最高采购上限 <b>{esc(max_txt)}</b>'
+                    f' ｜ 已确认成本 <b>{esc(conf_txt)}</b>'
+                    f' ｜ 候选报价（{esc(h_sup)} · <b>{esc(h_spec)}</b>，{esc(h_fx_note)}）<b>{esc(cny_txt)}</b>{esc(moq_txt)}'
+                    f' ｜ 调研 <code>{esc(h_rid)}</code> / 参数 <code>{esc(h_ver)}</code> / 报价 <code>{esc(h_qver)}</code></span>'
                     f'</div>'
                 )
             if hc2.button("清空带入", key="sc_clear_handoff", use_container_width=True):
                 st.session_state["handoff_research"] = None
                 st.rerun()
+
+            if handoff_valid:
+                if b_mode == "unbound":
+                    sku_opts = ["（请选择要关联的补货 SKU，不自动落到默认商品）"] + list(SKU_SPECS.keys())
+                    compat_skus = find_compatible_skus(handoff.get("supplier_spec"))
+                    if compat_skus:
+                        st.caption(f"ⓘ 系统检测到规格兼容 SKU：{'、'.join(compat_skus)}")
+                    picked_sku = st.selectbox("确认关联补货 SKU", sku_opts, key="sc_handoff_sku_pick")
+                    if picked_sku != sku_opts[0]:
+                        spec_ok, spec_msg = check_sku_spec_compatibility(picked_sku, handoff.get("supplier_spec"))
+                        if spec_ok:
+                            st.success(spec_msg)
+                        else:
+                            st.error(spec_msg)
+                        bc1, bc2 = st.columns(2)
+                        if bc1.button("确认绑定并采用报价", key="sc_handoff_bind_btn", type="primary", disabled=not spec_ok, use_container_width=True):
+                            updated = dict(handoff)
+                            updated["matched_sku"] = picked_sku
+                            updated["binding_mode"] = "applied"
+                            st.session_state["handoff_research"] = updated
+                            st.rerun()
+                        if bc2.button("仅关联参考（报价未采用）", key="sc_handoff_ref_btn", type="secondary", use_container_width=True):
+                            updated = dict(handoff)
+                            updated["matched_sku"] = picked_sku
+                            updated["binding_mode"] = "reference_only"
+                            st.session_state["handoff_research"] = updated
+                            st.rerun()
+                else:
+                    mode_desc = "已采用该供应商阶梯报价并按最终采购量重算" if b_mode == "applied" else "仅关联参考，报价未采用，目标 SKU 维持原供应商与单价"
+                    c_desc, c_unbind = st.columns([4.4, 1])
+                    c_desc.caption(f"当前绑定 SKU：**{handoff.get('matched_sku')}**（{mode_desc}）")
+                    if c_unbind.button("解除绑定", key="sc_handoff_unbind_btn", use_container_width=True):
+                        updated = dict(handoff)
+                        updated["matched_sku"] = None
+                        updated["binding_mode"] = "unbound"
+                        st.session_state["handoff_research"] = updated
+                        st.rerun()
 
     # ② 顶部场景与核心参数控制条（2 行快捷体验，防截断）
     with st.container(border=True):
@@ -783,13 +1088,14 @@ def render_supply_chain() -> None:
         lead_days=lead_days,
         ship_days=int(ch_info["days"]),
         safety_days=safety_days,
+        handoff=handoff,
     )
     est_freight = round(plan["total_weight_kg"] * float(ch_info["rate_cny_kg"]), 2)
     sel = st.session_state.get("sc_selected_section", "summary")
 
     # ③ 主工作区 100% 全宽
     if sel == "summary" or sel not in SUPPLY_STAGE_LABEL:
-        _render_summary(scenario, plan, ch_info, est_freight, season_factor, lead_days, safety_days, role, now_str)
+        _render_summary(scenario, plan, ch_info, est_freight, season_factor, lead_days, safety_days, role, now_str, handoff=handoff)
     elif sel == "forecast":
         _render_forecast(plan, season_factor, now_str)
     elif sel == "safety":
@@ -801,7 +1107,28 @@ def render_supply_chain() -> None:
     elif sel == "po":
         _render_po(plan, ch_info, est_freight, handoff, now_str)
     elif sel == "risk":
-        _render_risk_and_approval(scenario, plan, ch_info, est_freight, role, now_str)
+        _render_risk_and_approval(scenario, plan, ch_info, est_freight, role, now_str, handoff=handoff)
+
+    from views.supply_course_panel import render_supply_course_sandbox
+    render_supply_course_sandbox()
+
+    render_agent_panel(
+        "supply_chain",
+        page_context={
+            "plan": plan,
+            "lead_days": lead_days,
+            "ship_days": int(ch_info["days"]),
+            "is_erp": False,
+            "data_source": "本地演示样例",
+        },
+        examples=[
+            "哪些SKU存在断货风险？优先补货哪些？",
+            "如果改走空运，是否能赶上断货日？",
+            "如果交期延长7天会怎样？",
+            "帮我生成采购审批草稿",
+        ],
+        key_prefix="agent_ui_supply",
+    )
 
 
 def _render_summary(
@@ -814,6 +1141,8 @@ def _render_summary(
     safety_days: int,
     role: str,
     now_str: str,
+    *,
+    handoff: dict | None = None,
 ) -> None:
     if plan["missing_count"] > 0 and plan["min_dos"] is None:
         lv, btag = "error", "异常降级 · 数据缺失"
@@ -853,10 +1182,10 @@ def _render_summary(
     with st.container(border=True):
         render_section_header("未来 60 天库存水位 vs 安全库存线", f"按当前渠道「{ch_info['name']}」预计 {plan['eta_date']} 补货到仓，红色虚线为安全库存线。")
         _render_inventory_chart(plan)
-        render_source_strip("供应链补货测算模型（演示样例）", "Medium" if plan["missing_count"] == 0 else "Low", now_str)
+        render_source_strip("供应链补货测算模型", "Medium" if plan["missing_count"] == 0 else "Low", now_str)
 
     with st.container(border=True):
-        render_section_header("SKU 风险与补货摘要（本地演示估算）", f"起算日 {date.today().isoformat()}；缺字段统一显示「待核实」，不出现 None / NaN。")
+        render_section_header("SKU 风险与补货摘要（估算）", f"起算日 {date.today().isoformat()}；缺字段统一显示「待核实」，不出现 None / NaN。")
         _render_plan_table(plan["rows"])
         st.caption("公式与取整规则：建议补货量 = max(MOQ, 向上取整至 50 的倍数(max(0, 日均预测 × (生产交期 + 头程 + 30天覆盖) + 安全库存 − 当前库存 − 在途库存)))；预计断货日 = 起算日 + floor(含在途可售天数)。")
 
@@ -872,7 +1201,16 @@ def _render_summary(
             use_container_width=True,
         )
         dup_pending = _find_pending_approval(scenario)
-        can_submit = role in SUBMITTER_ROLES and plan["total_order_qty"] > 0 and dup_pending is None
+        linked_h = _active_linked_handoff(handoff)
+        h_ok, h_msg = validate_handoff_binding(st.session_state, linked_h)
+        block_reason = ""
+        if not h_ok:
+            block_reason = f"交接失效拦截：{h_msg}"
+        elif plan.get("pricing_blocked_count", 0) > 0:
+            block_reason = "存在低于 MOQ 或待核实报价的采购行，禁止直接送审。"
+        elif plan.get("profit_fail_count", 0) > 0:
+            block_reason = "绑定 SKU 按最终采购数量复算的利润率未达目标线，禁止送审。"
+        can_submit = role in SUBMITTER_ROLES and plan["total_order_qty"] > 0 and dup_pending is None and not block_reason
         if b2.button(
             "提交至审批中心",
             key="sc_sum_submit",
@@ -880,10 +1218,15 @@ def _render_summary(
             disabled=not can_submit,
             use_container_width=True,
         ):
-            _submit_approval(scenario, plan, ch_info, role)
-            st.toast("已提交至审批中心，左侧待审批数量已更新！")
-            st.rerun()
-        if dup_pending is not None:
+            try:
+                _submit_approval(scenario, plan, ch_info, role, handoff=handoff)
+                st.toast("已提交至审批中心，左侧待审批数量已更新！")
+                st.rerun()
+            except StaleResearchHandoffError as exc:
+                st.error(str(exc))
+        if block_reason:
+            st.caption(f"ⓘ {block_reason}")
+        elif dup_pending is not None:
             st.caption(f"防重拦截：当前场景已有待审批单（{dup_pending['order_id']}），请先在「6. 风险预警与审批」或「审批中心」处理后再提交。")
         elif role not in SUBMITTER_ROLES:
             st.caption(f"当前角色「{role}」不可提交补货审批，请在左侧切换为「计划员 / 采购员 / 管理员」。")
@@ -923,7 +1266,7 @@ def _render_forecast(plan: dict, season_factor: float, now_str: str) -> None:
             for r in plan["rows"]
         ]
         st.dataframe(pd.DataFrame(tbl), use_container_width=True, hide_index=True)
-        render_source_strip("销量预测模型（演示样例）", "Medium" if row["forecast_daily"] is not None else "Low", now_str)
+        render_source_strip("销量预测模型", "Medium" if row["forecast_daily"] is not None else "Low", now_str)
 
 
 def _render_safety(plan: dict, lead_days: int, ch_info: dict, safety_days: int, now_str: str) -> None:
@@ -984,7 +1327,7 @@ def _render_plan_detail(plan: dict, now_str: str) -> None:
             render_html('<div style="height:0.45rem"></div>')
             st.markdown("**数据缺失（待核实）**")
             _render_plan_table(missing_rows)
-        render_source_strip("补货排产计划（演示样例）", "Medium" if not missing_rows else "Low", now_str)
+        render_source_strip("补货排产计划", "Medium" if not missing_rows else "Low", now_str)
 
 
 def _set_logistics_channel(channel_key: str) -> None:
@@ -1030,28 +1373,43 @@ def _render_logistics(plan: dict, active_channel: str, now_str: str) -> None:
                     args=(ckey,),
                     use_container_width=True,
                 )
-        render_source_strip("头程运费参考报价（演示样例）", "Medium", now_str)
+        render_source_strip("头程运费参考报价", "Medium", now_str)
 
 
 def _render_po(plan: dict, ch_info: dict, est_freight: float, handoff: dict | None, now_str: str) -> None:
     with st.container(border=True):
-        render_section_header("第 5 步 · 采购单与供应商", "推荐采购单草稿（未正式下单）；承诺发货时间 ≠ 大货采购总交期，均已注明「待核实」。")
-        if handoff and handoff.get("suggested_cost_cny"):
-            st.caption(f"ⓘ 首款 SKU 单价已优先承接选品调研参考成本 ¥{handoff['suggested_cost_cny']}（MOQ {_fmt(handoff.get('moq'))}）。")
+        render_section_header("第 5 步 · 采购单与供应商", "推荐采购单草稿（按最终包装取整后采购量重新匹配阶梯报价）；大货采购总交期标「待核实」。")
+        if handoff:
+            bm = handoff.get("binding_mode")
+            if handoff.get("valid") is False:
+                st.warning(f"ⓘ 选品交接已失效：{handoff.get('invalid_reason')}")
+            elif bm == "applied":
+                st.caption(f"ⓘ 已绑定 **{handoff.get('matched_sku')}** 并采用供应商「{handoff.get('supplier_name')}」阶梯报价（按最终采购量重算单价与利润）。")
+            elif bm == "reference_only":
+                st.caption(f"ⓘ SKU **{handoff.get('matched_sku')}**：仅关联，报价未采用（维持原供应商与单价）。")
+            else:
+                st.caption("ⓘ 选品交接尚未确认绑定 SKU，当前采购草稿维持原演示单价，不会自动覆盖。")
 
         po_rows = []
         for r in plan["rows"]:
             if r["order_qty"] is None or r["order_qty"] == 0:
                 continue
+            fqp = r.get("final_qty_profit")
             po_rows.append(
                 {
                     "SKU": r["sku"],
                     "商品名称": r["name"],
                     "1688 供应商（未审核）": r["supplier"],
                     "MOQ": f"{r['moq']} 件",
-                    "单价 (CNY)": f"¥{r['unit_cny']:.2f}",
+                    "单价 (CNY)": f"¥{r['unit_cny']:.2f}" if r.get("unit_cny") is not None else "待核实",
                     "采购数量": f"{r['order_qty']:,} 件",
-                    "小计金额 (CNY)": f"¥{r['subtotal_cny']:,.2f}",
+                    "小计金额 (CNY)": f"¥{r['subtotal_cny']:,.2f}" if r.get("subtotal_cny") is not None else "待核实",
+                    "计价依据": r.get("applied_tier_basis") or "—",
+                    "利润复算": (
+                        f"{fqp['margin']:.2f}% ({'达标' if fqp['passes_target'] else '未达标'})"
+                        if fqp and fqp.get("margin") is not None
+                        else "—"
+                    ),
                     "大货总交期": r["lead_time_note"],
                 }
             )
@@ -1073,7 +1431,7 @@ def _render_po(plan: dict, ch_info: dict, est_freight: float, handoff: dict | No
             ],
             cols=4,
         )
-        render_source_strip("1688 货源与采购草稿（演示样例）", "Medium", now_str)
+        render_source_strip("1688 货源与采购草稿", "Medium", now_str)
 
 
 def _render_risk_and_approval(
@@ -1083,12 +1441,18 @@ def _render_risk_and_approval(
     est_freight: float,
     role: str,
     now_str: str,
+    *,
+    handoff: dict | None = None,
 ) -> None:
     with st.container(border=True):
-        render_section_header("第 6 步 · 风险预警与审批", "汇总当前触发的供应链风险，并配合左侧「当前角色（权限体验）」演示提审 / 审批权限校验。")
+        render_section_header("第 6 步 · 风险预警与审批", "汇总当前触发的供应链风险，并配合左侧「演示角色」校验提审 / 审批权限与交接版本。")
         risks: list[tuple[str, str, str]] = []
         if plan["missing_count"] > 0:
             risks.append(("error", "销量/在途字段缺失", f"有 {plan['missing_count']} 个 SKU 缺少预测所需字段，已暂停自动算量（禁止编造补 0）。"))
+        if plan.get("pricing_blocked_count", 0) > 0:
+            risks.append(("error", "报价受阻 / 低于 MOQ", f"有 {plan['pricing_blocked_count']} 个 SKU 未达 MOQ 或缺少有效阶梯报价，已阻止送审。"))
+        if plan.get("profit_fail_count", 0) > 0:
+            risks.append(("error", "最终数量利润未达标", "绑定 SKU 按最终采购数量阶梯价复算利润率低于目标线，请调整售价、数量或供应商。"))
         if plan["urgent_count"] > 0:
             risks.append(("error", "断货倒计时预警", f"{plan['urgent_count']} 个 SKU 当前可售天数低于合计交期 {plan['total_lead']} 天，按「{ch_info['name']}」存在断货风险。"))
         risks.append(("warning", "大货采购总交期未知", "所有 1688 货源线索均仅含发货参考，大货生产总交期标「待核实」，须工厂书面确认。"))
@@ -1100,14 +1464,28 @@ def _render_risk_and_approval(
     with st.container(border=True):
         render_section_header("审批操作（角色权限联动）", f"当前角色：{role} ｜ 计划员/采购员可提审；财务/审批主管/管理员可通过或驳回；查看者仅只读。")
         dup_pending = _find_pending_approval(scenario)
-        can_submit = role in SUBMITTER_ROLES and plan["total_order_qty"] > 0 and dup_pending is None
+        linked_h = _active_linked_handoff(handoff)
+        h_ok, h_msg = validate_handoff_binding(st.session_state, linked_h)
+        block_reason = ""
+        if not h_ok:
+            block_reason = f"交接失效拦截：{h_msg}"
+        elif plan.get("pricing_blocked_count", 0) > 0:
+            block_reason = "存在低于 MOQ 或待核实报价的采购行，禁止直接送审。"
+        elif plan.get("profit_fail_count", 0) > 0:
+            block_reason = "绑定 SKU 按最终采购数量复算的利润率未达目标线，禁止送审。"
+        can_submit = role in SUBMITTER_ROLES and plan["total_order_qty"] > 0 and dup_pending is None and not block_reason
         c1, c2 = st.columns([3, 1.4])
         c1.write(f"本批待提审采购：**{plan['total_order_qty']:,} 件** ｜ 货款预算：**¥{plan['total_budget_cny']:,.2f}** ｜ 渠道：**{ch_info['name']}**")
         if c2.button("提交补货审批", key="sc_risk_submit", type="primary", disabled=not can_submit, use_container_width=True):
-            _submit_approval(scenario, plan, ch_info, role)
-            st.toast("已提交补货审批，左侧「审批中心」徽章已 +1！")
-            st.rerun()
-        if dup_pending is not None:
+            try:
+                _submit_approval(scenario, plan, ch_info, role, handoff=handoff)
+                st.toast("已提交补货审批，左侧「审批中心」徽章已 +1！")
+                st.rerun()
+            except StaleResearchHandoffError as exc:
+                st.error(str(exc))
+        if block_reason:
+            st.caption(f"ⓘ {block_reason}")
+        elif dup_pending is not None:
             st.caption(f"防重拦截：当前场景已有待审批单（{dup_pending['order_id']}），请先处理后再提交。")
 
         if role == "查看者":
@@ -1148,4 +1526,4 @@ def _render_risk_and_approval(
                         st.rerun()
                     if not can_review:
                         st.caption("请将左侧「当前角色」切换为「财务 / 审批主管 / 管理员」以执行通过或驳回。")
-        render_source_strip("审批流演示（本地 session_state）", "Medium", now_str)
+        render_source_strip("审批流程（本地 session_state）", "Medium", now_str)

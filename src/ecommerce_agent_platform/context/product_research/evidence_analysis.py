@@ -1344,7 +1344,7 @@ def verify_online_chat_reply(
             "model_called": bool(model_called),
             "answer_verified": False,
             "answer_source": "program_facts_model_rejected",
-            "model_name": model_name or "deepseek-chat",
+            "model_name": model_name or "deepseek-flash",
             "model_error_code": "unverified_model_answer",
             "verification_errors": violations,
             "verification_error_categories": categories,
@@ -1373,7 +1373,7 @@ def verify_online_chat_reply(
         "model_called": bool(model_called),
         "answer_verified": True,
         "answer_source": "verified_model_with_program_facts",
-        "model_name": model_name or "deepseek-chat",
+        "model_name": model_name or "deepseek-flash",
         "model_error_code": None,
         "verification_errors": [],
         "verification_error_categories": [],
@@ -1443,7 +1443,7 @@ def analyze_online_research(
         raw_answer = assistant_msg.get("content") if isinstance(assistant_msg, dict) else None
         if not isinstance(raw_answer, str) or not raw_answer.strip():
             raise ValueError("模型返回空内容")
-        model_name = getattr(llm, "model", None) or "deepseek-chat"
+        model_name = getattr(llm, "model", None) or "deepseek-flash"
         return verify_online_chat_reply(
             research_payload,
             clean_q,

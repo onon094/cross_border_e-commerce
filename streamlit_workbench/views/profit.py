@@ -17,6 +17,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from agent_ui import render_agent_panel
 from adapters.finance_adapter import fetch_erp_finance_snapshot
 from ui_components import (
     badge_html,
@@ -27,6 +28,10 @@ from ui_components import (
     render_section_header,
     render_source_strip,
     render_state_card,
+)
+from workbench_core import (
+    review_workbench_approval,
+    submit_workbench_approval,
 )
 
 PROFIT_STAGES: list[tuple[str, str]] = [
@@ -53,21 +58,21 @@ SCENARIO_META = {
     },
     "big_diff": {
         "title": "异常场景：存在大额差异",
-        "desc": "模拟平台结算与 ERP 内部应收出现大额 FBA 多扣、退款未同步与重复扣费。",
+        "desc": "平台结算与 ERP 内部应收出现大额 FBA 多扣、退款未同步与重复扣费。",
         "default_refund": 6.8,
         "default_ad_pct": 15.0,
         "default_fx": 7.12,
     },
     "high_ad": {
         "title": "亏损预警：高广告费 SKU",
-        "desc": "模拟主力品 ACOS 飙升至 28%，触发多个贴线/亏损 SKU 预警。",
+        "desc": "主力品 ACOS 飙升至 28%，触发多个贴线/亏损 SKU 预警。",
         "default_refund": 5.5,
         "default_ad_pct": 28.0,
         "default_fx": 7.12,
     },
     "missing": {
         "title": "异常降级：账单缺失",
-        "desc": "模拟平台结算账单未上传/接口缺回款字段，诚实标「待核实」，不造假差异。",
+        "desc": "平台结算账单未上传/接口缺回款字段，标「待核实」，不造假差异。",
         "default_refund": 4.5,
         "default_ad_pct": 14.0,
         "default_fx": 7.12,
@@ -242,39 +247,160 @@ def _find_pending_fin_approval(title: str) -> dict | None:
 
 
 def _submit_fin_approval(title: str, diff_cnt: int, diff_total: float | None, role: str) -> None:
-    approvals: list[dict] = list(st.session_state.get("fin_approvals", []))
-    oid = f"FIN-REV-{datetime.now().strftime('%m%d')}-{len(approvals) + 1:02d}"
-    approvals.insert(
-        0,
-        {
-            "order_id": oid,
-            "title": title,
+    diff_str = f"${diff_total:,.2f}" if diff_total is not None else "待核实"
+    submit_workbench_approval(
+        st.session_state,
+        source_module="profit",
+        order_prefix="FIN-REV",
+        title=title,
+        role=role,
+        idempotency_key=f"fin:{title}:{diff_cnt}:{diff_str}",
+        risk_level="high" if (diff_total is not None and abs(diff_total) >= 1000) else "medium",
+        amount_display=diff_str,
+        extra_fields={
+            "action_type": "异常差异复核（模拟财务审批）",
+            "data_source_tag": "混合数据" if ("教学" in str(st.session_state.get("data_mode", "")) or "在线" in str(st.session_state.get("data_mode", ""))) else "本地演示样例",
+            "data_source": "本地演示样例（月度回款/差异为演示测算，非教学 ERP 真实账单）",
+            "data_mode": "模拟审批（本地会话）",
+            "target_ref": f"差异 {diff_cnt} 笔",
+            "submit_reason": f"发现 {diff_cnt} 笔待核对账单差异，合计 {diff_str}，申请人工复核",
+            "basis_summary": f"月度对账演示测算：待核对 {diff_cnt} 笔 / 差异 {diff_str}（无真实结算账单）",
+            "evidence_refs": [f"FIN_DEMO:{title}"],
+            "advice_summary": "规则建议（未调用模型）：核查平台结算单与 ERP 差异明细后再做账务处理。",
+            "calc_basis": {"diff_count": diff_cnt, "diff_amount": diff_str, "note": "演示测算，非真实结算单"},
+            "raw_snapshot": {"title": title, "diff_count": diff_cnt, "diff_amount": diff_str, "data_mode": st.session_state.get("data_mode")},
             "diff_count": diff_cnt,
-            "diff_amount": f"${diff_total:,.2f}" if diff_total is not None else "待核实",
-            "submitted_by": role,
-            "submitted_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "status": "待审批",
-            "reviewed_by": "—",
-            "reviewed_at": "—",
+            "diff_amount": diff_str,
         },
     )
-    st.session_state["fin_approvals"] = approvals
-    st.session_state["pending_approvals"] = int(st.session_state.get("pending_approvals", 0)) + 1
 
 
 def _review_fin_approval(order_id: str, new_status: str, reviewer: str) -> None:
-    approvals: list[dict] = list(st.session_state.get("fin_approvals", []))
-    changed = False
-    for r in approvals:
-        if r["order_id"] == order_id and r["status"] == "待审批":
-            r["status"] = new_status
-            r["reviewed_by"] = reviewer
-            r["reviewed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-            changed = True
-            break
-    if changed:
-        st.session_state["fin_approvals"] = approvals
-        st.session_state["pending_approvals"] = max(0, int(st.session_state.get("pending_approvals", 0)) - 1)
+    act = "approve" if new_status == "已通过" else "reject"
+    review_workbench_approval(
+        st.session_state,
+        source_module="profit",
+        order_id=order_id,
+        action=act,
+        reviewer_role=reviewer,
+    )
+
+
+def _build_four_scope_rows(period_label: str = "演示周期 / 课堂金样") -> list[dict]:
+    """ACC-027 / FR-042 统一四类财务口径与扣费范围对照表（页面、导出报告与 Agent 回答同源）。"""
+    return [
+        {
+            "口径": "订单额",
+            "业务含义": "标价下单总额（未扣折扣/退款/费用）",
+            "计算公式": "Σ(商品标价 × 下单数量)",
+            "数据来源": "订单明细（演示样例 / ERP sales-report 原始额）",
+            "统计期间": period_label,
+            "退款": "未扣",
+            "平台佣金": "未扣",
+            "FBA配送费": "未扣",
+            "广告费": "未扣",
+            "采购成本": "未扣",
+            "物流成本": "未扣",
+            "预留金": "未扣",
+            "缺失字段及限制": "不可直接作为现金回款或利润使用",
+        },
+        {
+            "口径": "净实收",
+            "业务含义": "扣除折扣与已发生退款后的净销售收入",
+            "计算公式": "订单额 − 折扣 − 退款（退款仅扣一次）",
+            "数据来源": "订单与退款记录（演示样例 / 课堂金样）",
+            "统计期间": period_label,
+            "退款": "已扣",
+            "平台佣金": "未扣",
+            "FBA配送费": "未扣",
+            "广告费": "未扣",
+            "采购成本": "未扣",
+            "物流成本": "未扣",
+            "预留金": "未扣",
+            "缺失字段及限制": "未扣平台费/履约费/采购成本；退款缺明细时标「待核实」",
+        },
+        {
+            "口径": "贡献利润",
+            "业务含义": "净销售扣除直接成本与平台/履约/广告费后的经营贡献",
+            "计算公式": "净销售 − 商品采购成本 − 平台佣金 − FBA/履约费 − 广告费",
+            "数据来源": "profit_reconciliation.profit_bridge（Decimal 定点数）",
+            "统计期间": period_label,
+            "退款": "已扣",
+            "平台佣金": "已扣",
+            "FBA配送费": "已扣",
+            "广告费": "已扣",
+            "采购成本": "已扣",
+            "物流成本": "未知（视是否单列头程，不按 0）",
+            "预留金": "未扣",
+            "缺失字段及限制": "缺采购成本或汇率来源即停止，严禁按 0 计算完整利润",
+        },
+        {
+            "口径": "平台结算金额",
+            "业务含义": "平台结算账单实际打款/净回款金额（与经营利润独立核算）",
+            "计算公式": "结算期销售收款 − 退款 − 佣金 − FBA/仓储 − 广告扣款 − 预留金",
+            "数据来源": "平台结算账单（教学 ERP 暂缺结算明细接口）",
+            "统计期间": period_label,
+            "退款": "已扣",
+            "平台佣金": "已扣",
+            "FBA配送费": "已扣",
+            "广告费": "已扣（账单扣款口径）",
+            "采购成本": "未扣",
+            "物流成本": "未扣",
+            "预留金": "已扣",
+            "缺失字段及限制": "缺少结算明细时保持「待核实」，禁止虚构实际结算金额",
+        },
+    ]
+
+
+def _compute_classroom_goldens() -> dict:
+    """复用原后端领域函数复算 ACC-028（850 / 300 / 35.29%）与 ACC-030（82.73%）。"""
+    from ecommerce_agent_platform.context.profit_reconciliation.application.service import (
+        classroom_two_sku_rows,
+    )
+    from ecommerce_agent_platform.context.profit_reconciliation.domain.money import (
+        format_amount,
+        format_rate_percent,
+    )
+    from ecommerce_agent_platform.context.profit_reconciliation.domain.profit_bridge import (
+        aggregate_sku_profits,
+        classroom_sample_bridge,
+    )
+
+    single = classroom_sample_bridge()
+    multi = aggregate_sku_profits(classroom_two_sku_rows())
+    return {
+        "order_amount": format_amount(single.order_amount),
+        "discount": format_amount(single.discount),
+        "refund": format_amount(single.refund),
+        "net_sales": format_amount(single.net_sales),
+        "contribution_profit": format_amount(single.contribution_profit),
+        "contribution_rate": format_rate_percent(single.contribution_rate),
+        "multi_net_sales": format_amount(multi.net_sales),
+        "multi_profit": format_amount(multi.contribution_profit),
+        "multi_rate": format_rate_percent(multi.contribution_rate),
+    }
+
+
+def _render_four_scope_section(now_str: str) -> None:
+    g = _compute_classroom_goldens()
+    scope_rows = _build_four_scope_rows()
+    with st.container(border=True):
+        render_section_header(
+            "财务口径与扣费范围对照表（FR-042 · 四类口径）",
+            "任何涉及「利润」的汇总必须附本对照表；未知项严禁按 0 处理，缺结算明细严禁虚构实际结算金额，缺采购成本严禁按 0 计算完整利润。",
+        )
+        _scroll_hint()
+        st.dataframe(pd.DataFrame(scope_rows), use_container_width=True, hide_index=True)
+        render_kpi_grid(
+            [
+                {"label": "课堂金样净销售 (ACC-028)", "value": g["net_sales"], "sub": f"订单额 {g['order_amount']} − 折扣 {g['discount']} − 退款 {g['refund']}"},
+                {"label": "课堂贡献利润", "value": g["contribution_profit"], "sub": "已扣采购成本/平台费/履约费/广告费"},
+                {"label": "课堂贡献利润率", "value": g["contribution_rate"], "sub": "Decimal 定点数精确核算", "tone": "success"},
+                {"label": "多 SKU 合计贡献率 (ACC-030)", "value": g["multi_rate"], "sub": f"先合计再相除（{g['multi_profit']} / {g['multi_net_sales']}），非行均值 50%", "tone": "info"},
+            ],
+            cols=4,
+        )
+        render_source_strip("profit_reconciliation.domain.profit_bridge（课堂金样 · 非真实结算）", "High", now_str)
 
 
 def _build_md_report(scenario: str, model: dict, refund_pct: float, ad_pct: float, fx_rate: float, erp_snap: dict | None) -> str:
@@ -285,16 +411,28 @@ def _build_md_report(scenario: str, model: dict, refund_pct: float, ad_pct: floa
         "",
         f"- 导出时间：{datetime.now().strftime('%Y-%m-%d %H:%M')}",
         f"- 参数假设：退款率 {refund_pct:.1f}% ｜ 广告占比 {ad_pct:.1f}% ｜ 参考汇率 1 USD = {fx_rate:.2f} CNY",
-        f"- 数据口径：{'教学 ERP（只读汇总） + 本地演示样例补齐结算/成本拆解' if erp_snap else '本地演示样例'}",
+        f"- 数据口径：{'教学 ERP（只读汇总，分币种）与本地演示样例严格分区展示，禁止混加' if erp_snap else '仅本地演示样例（未连接教学 ERP）'}",
         "",
-        "## 一、核心损益（演示测算，USD）",
-        f"- 总销售额：${model['sales_usd']:,.2f}",
-        f"- 综合净回款：{payout_md}",
-        f"- 总成本与费用：${model['total_cost_usd']:,.2f}",
-        f"- 估算净利润：${model['net_profit_usd']:,.2f}（净利率 {model['net_margin']:.2f}%）",
-        f"- 对账差异：{model['pending_cnt']} 笔待核对（差异合计 {diff_md}）",
+    ]
+    if erp_snap and erp_snap.get("ok"):
+        lines += [
+            "## 一、教学 ERP（只读汇总 · 分币种，非演示）",
+            f"- 销售订单数：{erp_snap.get('sales_source_count', '待核实')}｜汇率：{erp_snap.get('fx_rate') or '待核实'}（生效 {erp_snap.get('fx_date') or '待核实'}）",
+        ]
+        for m in erp_snap.get("sales_metrics") or []:
+            lines.append(f"- 销售汇总 · {m[0]}：{m[1]}（{m[2] if len(m) > 2 else '—'}）")
+        for m in erp_snap.get("ad_metrics") or []:
+            lines.append(f"- 广告全周期汇总 · {m[0]}：{m[1]}（{m[2] if len(m) > 2 else '—'}）")
+        lines.append("")
+    lines += [
+        "## 二、月度损益与对账测算（本地演示样例，USD，非 ERP 真实结算）",
+        f"- 总销售额（演示）：${model['sales_usd']:,.2f}",
+        f"- 综合净回款（演示）：{payout_md}",
+        f"- 总成本与费用（演示）：${model['total_cost_usd']:,.2f}",
+        f"- 估算净利润（演示）：${model['net_profit_usd']:,.2f}（净利率 {model['net_margin']:.2f}%）",
+        f"- 对账差异（演示）：{model['pending_cnt']} 笔待核对（差异合计 {diff_md}）",
         "",
-        "## 二、异常差异清单",
+        "## 三、异常差异清单（本地演示样例）",
         "",
         "| 类型 | 关联单号 | 金额(USD) | 严重度 | 处理建议 |",
         "|---|---|---:|---|---|",
@@ -304,7 +442,25 @@ def _build_md_report(scenario: str, model: dict, refund_pct: float, ad_pct: floa
             lines.append(f"| {d['类型']} | {d['关联单号']} | {d['金额(USD)']:,.2f} | {d['严重度']} | {d['处理建议']} |")
     else:
         lines.append("| — | — | 待核实 | — | 账单缺失或暂无差异 |")
-    lines += ["", "> 说明：以上为只读演示与测算结果，不直接修改 ERP 账务或发起真实核销。"]
+    g = _compute_classroom_goldens()
+    lines += [
+        "",
+        "## 四、财务口径与扣费范围对照表（FR-042）",
+        "",
+        "| 口径 | 业务含义 | 计算公式 | 退款 | 平台佣金 | FBA配送费 | 广告费 | 采购成本 | 物流成本 | 预留金 | 缺失字段及限制 |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for sr in _build_four_scope_rows():
+        lines.append(
+            f"| {sr['口径']} | {sr['业务含义']} | {sr['计算公式']} | {sr['退款']} | {sr['平台佣金']} | {sr['FBA配送费']} | {sr['广告费']} | {sr['采购成本']} | {sr['物流成本']} | {sr['预留金']} | {sr['缺失字段及限制']} |"
+        )
+    lines += [
+        "",
+        f"- 课堂金样核验（ACC-028）：订单额 {g['order_amount']} − {g['discount']} − {g['refund']} = 净销售 {g['net_sales']}，贡献利润 {g['contribution_profit']}，贡献利润率 {g['contribution_rate']}。",
+        f"- 多 SKU 合计核验（ACC-030）：合计净销售 {g['multi_net_sales']}，贡献利润 {g['multi_profit']}，合计贡献率 {g['multi_rate']}（先合计再相除，非行均值 50%）。",
+        "",
+        "> 说明：演示测算部分绝不代表教学 ERP 或真实店铺结算数据；全程只读，不修改 ERP 账务或发起真实核销。",
+    ]
     return "\n".join(lines) + "\n"
 
 
@@ -326,9 +482,13 @@ def render_profit() -> None:
         "围绕「营收回款 → 成本费用拆解 → SKU 毛利 → 平台对账 → 异常排查 → 财务复核审批」形成财务闭环。",
         badges=[("教学 ERP（只读）+ 演示补齐" if is_erp else "本地样例（推荐）", "success" if is_erp else "info"), (f"当前角色：{role}", "neutral")],
     )
+    from linked_store import module_panel
+    module_panel("profit")
 
     erp_snap = None
     if is_erp:
+        from ui_components import render_online_handoff
+        render_online_handoff()
         erp_snap = _load_erp_fin_snapshot()
         if erp_snap.get("ok"):
             bl, br = st.columns([4.4, 1.1])
@@ -350,7 +510,7 @@ def render_profit() -> None:
             if erp_snap.get("errors"):
                 st.warning("部分接口异常（其余正常）：" + "；".join(f"{k}: {v}" for k, v in erp_snap["errors"].items()))
         else:
-            render_conclusion_banner("warning", "教学 ERP 读取失败", "回退为本地演示样例展示", erp_snap.get("error") or "未知错误")
+            render_conclusion_banner("warning", "教学 ERP 读取失败", "回退为本地样例展示", erp_snap.get("error") or "未知错误")
             erp_snap = None
 
     # 快捷体验按钮（2×2 两行排布，防截断）+ 交互参数
@@ -394,6 +554,25 @@ def render_profit() -> None:
     elif sel == "report":
         _render_report_and_approval(scenario, model, refund_pct, ad_pct, fx_rate, erp_snap, role, now_str)
 
+    _render_fx_guard_sandbox()
+
+    render_agent_panel(
+        "profit",
+        page_context={
+            "model": model,
+            "erp_snap": erp_snap,
+            "ad_pct": ad_pct,
+            "data_source": "混合数据" if erp_snap else "本地演示样例",
+        },
+        examples=[
+            "这个月到底赚了多少钱？",
+            "哪些SKU净利率低于15%？",
+            "如果广告费下降10%，净利润变成多少？",
+            "是不是广告费太高了？",
+        ],
+        key_prefix="agent_ui_profit",
+    )
+
 
 def _render_summary(
     scenario: str,
@@ -432,14 +611,14 @@ def _render_summary(
         btitle = f"月度利润与对账总体可控（已匹配 {model['matched_cnt']} 批 · 待核对 {model['pending_cnt']} 批）"
         bdesc = f"当前为演示样例（汇率假设 1 USD = {fx_rate:.2f} CNY）；微调上方滑块可实时重算。"
 
-    render_conclusion_banner(lv, btag, btitle, bdesc, right_note="演示样例口径")
+    render_conclusion_banner(lv, btag, btitle, bdesc, right_note="测算口径")
 
     payout_txt = f"${model['net_payout_usd']:,.0f}" if model["net_payout_usd"] is not None else "待核实"
     diff_txt = f"{model['pending_cnt']} 笔" if not model["missing_bill"] else "待核实"
     diff_sub = f"差异合计 ${model['diff_total']:,.0f}" if model["diff_total"] is not None else "账单缺失未计算"
     render_kpi_grid(
         [
-            {"label": "总销售额（演示样例）", "value": f"${model['sales_usd']:,.0f}", "unit": "USD", "sub": f"退款率 {refund_pct:.1f}%"},
+            {"label": "总销售额", "value": f"${model['sales_usd']:,.0f}", "unit": "USD", "sub": f"退款率 {refund_pct:.1f}%"},
             {"label": "综合净回款", "value": payout_txt, "unit": "USD" if payout_txt != "待核实" else "", "sub": "扣除佣金/FBA/广告/退款/预留金"},
             {"label": "估算净利润 / 净利率", "value": f"${model['net_profit_usd']:,.0f}", "unit": f"({model['net_margin']:.2f}%)", "sub": f"参考汇率 {fx_rate:.2f}", "tone": "error" if model["net_profit_usd"] < 0 else ("warning" if model["net_margin"] < 15 else "success")},
             {"label": "对账差异笔数", "value": diff_txt, "sub": diff_sub, "tone": "error" if scenario == "big_diff" else ("warning" if model["pending_cnt"] > 0 or model["missing_bill"] else "success")},
@@ -448,7 +627,7 @@ def _render_summary(
     )
 
     with st.container(border=True):
-        render_section_header("营收 vs 费用 vs 净利润趋势（近 6 个月 · 演示样例）", "单位：USD；随上方退款率、广告占比、汇率实时联动。")
+        render_section_header("营收 vs 费用 vs 净利润趋势（近 6 个月）", "单位：USD；随上方退款率、广告占比、汇率实时联动。")
         fig = go.Figure()
         fig.add_trace(go.Bar(x=model["months"], y=model["rev_series"], name="总销售额", marker_color="#CBD5E1"))
         fig.add_trace(go.Bar(x=model["months"], y=model["cost_series"], name="总成本与费用", marker_color="#64748B"))
@@ -463,7 +642,9 @@ def _render_summary(
             yaxis_title="USD",
         )
         st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
-        render_source_strip("月度损益演示模型", "Low", now_str)
+        render_source_strip("月度损益测算模型", "Low", now_str)
+
+    _render_four_scope_section(now_str)
 
     with st.container(border=True):
         b1, b2 = st.columns(2)
@@ -512,7 +693,7 @@ def _render_revenue(model: dict, fx_rate: float, erp_snap: dict | None, now_str:
             render_source_strip("教学 ERP sales-report / exchange-rates", "Medium", erp_snap["fetched_at"])
 
     with st.container(border=True):
-        render_section_header("第 1 步 · 营收与回款概览（演示样例）", f"汇率假设：1 USD = {fx_rate:.2f} CNY（非实时结算牌价）；账单缺失时预留金与净回款标「待核实」。")
+        render_section_header("第 1 步 · 营收与回款概览", f"汇率假设：1 USD = {fx_rate:.2f} CNY（非实时结算牌价）；账单缺失时预留金与净回款标「待核实」。")
         rows = []
         for r in model["period_rows"]:
             rows.append(
@@ -528,12 +709,14 @@ def _render_revenue(model: dict, fx_rate: float, erp_snap: dict | None, now_str:
             )
         _scroll_hint()
         st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-        render_source_strip("月度回款演示样例（平台结算未接入）", "Low", now_str)
+        render_source_strip("月度回款样例（平台结算未接入）", "Low", now_str)
+
+    _render_four_scope_section(now_str)
 
 
 def _render_costs(model: dict, refund_pct: float, ad_pct: float, fx_rate: float, erp_snap: dict | None, now_str: str) -> None:
     with st.container(border=True):
-        render_section_header("第 2 步 · 成本与费用拆解（演示样例 · 实时联动）", f"当前参数：退款率 {refund_pct:.1f}% · 广告占比 {ad_pct:.1f}% · 汇率 {fx_rate:.2f}（在顶部滑块调整）。")
+        render_section_header("第 2 步 · 成本与费用拆解（实时联动）", f"当前参数：退款率 {refund_pct:.1f}% · 广告占比 {ad_pct:.1f}% · 汇率 {fx_rate:.2f}（在顶部滑块调整）。")
         items = [
             ("采购成本 (COGS)", model["cogs_usd"], f"¥{model['cogs_cny']:,.0f} ÷ {fx_rate:.2f}"),
             ("头程运费", model["freight_usd"], "演示估算"),
@@ -575,12 +758,12 @@ def _render_costs(model: dict, refund_pct: float, ad_pct: float, fx_rate: float,
         if erp_snap and erp_snap.get("ad_metrics"):
             a_map = {m[0]: m[1] for m in erp_snap["ad_metrics"]}
             st.caption(f"ⓘ 参考教学 ERP ad-report 全周期汇总：广告花费 {_fmt(a_map.get('广告花费'))}、整体 ACOS {_fmt(a_map.get('整体 ACOS'))}、ROAS {_fmt(a_map.get('ROAS'))}。")
-        render_source_strip("成本费用演示模型（FBA/仓储/头程实付未接入 ERP）", "Low", now_str)
+        render_source_strip("成本费用测算模型（FBA/仓储/头程实付未接入 ERP）", "Low", now_str)
 
 
 def _render_sku_margin(model: dict, now_str: str) -> None:
     with st.container(border=True):
-        render_section_header("第 3 步 · SKU 毛利排行（演示样例）", "按净利率升序排列，亏损（<0%）或贴线（<15%）SKU 排在最前便于优先排查。")
+        render_section_header("第 3 步 · SKU 毛利排行", "按净利率升序排列，亏损（<0%）或贴线（<15%）SKU 排在最前便于优先排查。")
         target_line = st.number_input("目标净利率警戒线 (%)", 5.0, 50.0, 25.0, 1.0, key="fin_margin_line")
         rows = []
         low_cnt = 0
@@ -616,12 +799,12 @@ def _render_sku_margin(model: dict, now_str: str) -> None:
             render_conclusion_banner("warning", "贴线提示", f"有 {low_cnt} 个 SKU 低于 {target_line:.0f}% 目标净利率", "可尝试优化投放或压低采购报价。")
         _scroll_hint()
         st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-        render_source_strip("SKU 毛利测算演示样例（教学 ERP 暂无 SKU 级净利接口）", "Low", now_str)
+        render_source_strip("SKU 毛利测算样例（教学 ERP 暂无 SKU 级净利接口）", "Low", now_str)
 
 
 def _render_recon(model: dict, erp_snap: dict | None, now_str: str) -> None:
     with st.container(border=True):
-        render_section_header("第 4 步 · 平台账单对账（演示样例）", "对比「平台结算单金额」vs「ERP / 内部应收金额」。教学 ERP 暂无 Amazon 结算账单与全量 AR 接口。")
+        render_section_header("第 4 步 · 平台账单对账", "对比「平台结算单金额」vs「ERP / 内部应收金额」。教学 ERP 暂无 Amazon 结算账单与全量 AR 接口。")
         if model["missing_bill"]:
             render_state_card("账单缺失，无法执行对账", "未收到平台结算单，已匹配笔数、待核对笔数与差异总额均保持「待核实」，不填入 0 冒充平账。")
         else:
@@ -636,7 +819,7 @@ def _render_recon(model: dict, erp_snap: dict | None, now_str: str) -> None:
             )
             _scroll_hint()
             st.dataframe(pd.DataFrame(model["recon_rows"]), use_container_width=True, hide_index=True)
-        render_source_strip("平台结算对账演示样例", "Low", now_str)
+        render_source_strip("平台结算对账样例", "Low", now_str)
 
     if erp_snap and (erp_snap.get("ap_rows") or erp_snap.get("inv_rows")):
         with st.container(border=True):
@@ -681,7 +864,7 @@ def _render_recon(model: dict, erp_snap: dict | None, now_str: str) -> None:
 
 def _render_diff(model: dict, now_str: str) -> None:
     with st.container(border=True):
-        render_section_header("第 5 步 · 异常差异与排查（演示样例）", "自动归类退款未同步、FBA 运费多扣、汇损偏差与重复扣费，并给出排查建议。")
+        render_section_header("第 5 步 · 异常差异与排查", "自动归类退款未同步、FBA 运费多扣、汇损偏差与重复扣费，并给出排查建议。")
         if model["missing_bill"]:
             render_state_card("账单缺失，暂无可归类差异", "待上传平台结算账单后重新执行差异归类。")
         elif not model["diff_rows"]:
@@ -695,7 +878,7 @@ def _render_diff(model: dict, now_str: str) -> None:
                     f"{d['关联单号']} 差异 ${d['金额(USD)']:,.2f}",
                     d["处理建议"],
                 )
-        render_source_strip("差异归类演示样例", "Low", now_str)
+        render_source_strip("差异归类样例", "Low", now_str)
 
 
 def _render_report_and_approval(
@@ -760,4 +943,48 @@ def _render_report_and_approval(
                         st.rerun()
                     if not can_rev:
                         st.caption("请将左侧「当前角色」切换为「财务 / 审批主管 / 管理员」以执行通过或驳回。")
-        render_source_strip("财务审批演示流（本地 session_state，不写入教学 ERP）", "Medium", now_str)
+        render_source_strip("财务审批流程（本地 session_state，不写入教学 ERP）", "Medium", now_str)
+
+
+def _render_fx_guard_sandbox() -> None:
+    """ACC-029 / ACC-040：调用真实 domain.fx.convert_amount 核验缺来源/缺日期/缺汇率即停及 1400÷7=200。"""
+    from datetime import date
+    from decimal import Decimal
+    from ecommerce_agent_platform.context.profit_reconciliation.domain.fx import convert_amount
+    from ecommerce_agent_platform.context.profit_reconciliation.domain.models import FxQuote
+
+    with st.expander("汇率来源与缺失阻断校验（ACC-029 / ACC-040 · 独立校验）", expanded=False):
+        st.caption("直接调用 `profit_reconciliation.domain.fx.convert_amount`；缺来源/日期/汇率立即停止，绝不使用今天汇率或默认按 `1`。")
+        c1, c2, c3 = st.columns(3)
+        use_src = c1.checkbox("提供 fx_source", value=True, key="fin_fx_chk_src")
+        use_dt = c2.checkbox("提供 fx_date", value=True, key="fin_fx_chk_dt")
+        use_rate = c3.checkbox("提供 fx_rate (7.0)", value=True, key="fin_fx_chk_rate")
+
+        def _eval(src_val: str | None, dt_val: date | None, rate_val: Decimal | None) -> dict:
+            q = FxQuote(
+                record_id="FX-SAMPLE-1", order_id=None, from_currency="USD", to_currency="CNY",
+                fx_rate=rate_val, fx_direction="1 USD = rate CNY",
+                fx_source=src_val, fx_date=dt_val, source="classroom_fx", is_mock=True,
+            )
+            r = convert_amount(Decimal("1400"), "CNY", "USD", q, source="classroom_fx", is_mock=True)
+            return {
+                "状态": r.status.value,
+                "原币": "1400 CNY",
+                "折算结果": f"{r.converted_amount:.2f} USD" if r.converted_amount is not None else "已停止（未按 1 折算）",
+                "原因码": r.reason_code or "ok",
+                "说明": r.message,
+            }
+
+        cur_res = _eval(
+            "ECB_CLASSROOM" if use_src else None,
+            date(2026, 12, 1) if use_dt else None,
+            Decimal("7") if use_rate else None,
+        )
+        rows = [
+            {"场景": "当前勾选项实时复算", **cur_res},
+            {"场景": "金样：缺 fx_source", **_eval(None, date(2026, 12, 1), Decimal("7"))},
+            {"场景": "金样：缺 fx_date", **_eval("ECB_CLASSROOM", None, Decimal("7"))},
+            {"场景": "金样：缺 fx_rate", **_eval("ECB_CLASSROOM", date(2026, 12, 1), None)},
+            {"场景": "金样：完整恢复（1400÷7=200）", **_eval("ECB_CLASSROOM", date(2026, 12, 1), Decimal("7"))},
+        ]
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)

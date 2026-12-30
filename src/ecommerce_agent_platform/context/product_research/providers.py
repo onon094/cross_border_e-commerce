@@ -215,9 +215,27 @@ class AmazonSearchCrawler:
         if self._opener is not None:
             return self._opener(req, timeout=self.timeout)
         opener, _proxies = build_proxy_opener(self._proxy_mode)
-        return opener(req, timeout=self.timeout)
+        try:
+            return opener(req, timeout=self.timeout)
+        except urllib.error.URLError as exc:
+            # Only recover from a refused local proxy before any HTTP response.
+            from .online_controls import resolve_proxies, _proxy_endpoint
+            mode, source, env = resolve_proxies(self._proxy_mode)
+            if (mode != "auto" or source != "env"
+                    or not isinstance(exc.reason, ConnectionRefusedError)):
+                raise
+            system = resolve_proxies("system")[2]
+            old = _proxy_endpoint(env.get("https"))
+            new = _proxy_endpoint(system.get("https"))
+            local = {"127.0.0.1", "localhost", "::1"}
+            if not (old and new and old != new and old[1] in local and new[1] in local):
+                raise
+            fallback, _ = build_proxy_opener("system")
+            # urllib mutates the request when attaching a proxy.
+            fresh = urllib.request.Request(req.full_url, headers=req.headers)
+            return fallback(fresh, timeout=self.timeout)
 
-    def search(self, keyword: str, marketplace: str = "US", limit: int = 10) -> list[dict]:
+    def search(self, keyword: str, marketplace: str = "US", limit: int = 10, *, refresh: bool = False) -> list[dict]:
         self._reset_last()
         started = time.perf_counter()
         mp = (marketplace or "").strip().upper()
@@ -228,7 +246,7 @@ class AmazonSearchCrawler:
             self.last_elapsed_ms = int((time.perf_counter() - started) * 1000)
             return []
 
-        if self._cache is not None:
+        if self._cache is not None and not refresh:
             hit = self._cache.get("amazon", mp, keyword, timeframe="")
             if hit is not None:
                 cached_items, collected_at = hit

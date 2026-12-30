@@ -1,20 +1,34 @@
 # 跨境电商 AI Agent 平台
 
+[打开统一工作台](http://127.0.0.1:8502/) · [项目总结](跨境电商平台项目总结.md)
+
+第一次看项目，先读[从一个商品看懂工作台](项目说明_从一个商品看懂工作台.md)，跟着一笔采购试算了解数据来源、计算过程和模拟操作。
+
 > **当前默认入口（2026-12 更新）**：全新统一前端位于 [`streamlit_workbench/`](streamlit_workbench/README.md)（shadcn-admin 极简风格，集成「选品调研 / 供应链与补货 / 利润与对账 / 广告运营 / 客服与退货 / 审批中心」）。
 > 早期 `run_web_demo.py`（原 8519/8529/8530 演示服务）与旧版 `streamlit_app.py` 已**停运**，仅保留底层代码供适配器与回归测试复用。
 >
 > **快速启动当前工作台**：
 > ```powershell
+> python -X utf8 -m pip install -r streamlit_workbench/requirements.txt
 > Set-Location streamlit_workbench
 > $env:NO_PROXY = "localhost,127.0.0.1,::1"
-> python -X utf8 -m streamlit run app.py --server.port 8501 --browser.gatherUsageStats false
+> python -X utf8 -m streamlit run app.py --server.address 127.0.0.1 --server.port 8502 --browser.gatherUsageStats false
 > ```
 >
-> **数据口径说明**：支持「本地样例（推荐）」离线演示与「教学 ERP / 在线」只读接入；所有写操作仅在本地演示队列中生成草稿/审批单，不会向真实 ERP 或电商平台下单、发信或调价。
+> **数据口径说明**：支持「本地样例（推荐）」离线演示与「教学 ERP / 在线」只读接入；分析草稿保存在会话中，店铺经营记录写入本地模拟库，不会向真实 ERP 或电商平台下单、发信或调价。
 
 ---
 
-## 历史说明（原任务 01 架构与测试指南）
+## 代码与验收
+
+- [统一工作台](streamlit_workbench/) 包含页面、数据适配器和本地店铺账本。
+- [业务模块](src/ecommerce_agent_platform/context/) 包含选品、供应链、财务、广告和客服规则。
+- [工作台测试](tests/workbench/) 覆盖试算、数据隔离、审批和店铺联动。安装步骤和测试命令见[项目总结](跨境电商平台项目总结.md)。
+- [历史验收矩阵](docs/workbench_acceptance/round6_fix/05_统一46项验收矩阵.md) 与配套证据保留用于回归校验。
+
+<details>
+<summary>历史版本说明与测试指南（旧入口，仅供参考）</summary>
+
 
 本工程遵循领域驱动设计（DDD）分层架构，采用 Python + Streamlit 一体化实现。周二联演统一入口按顺序接入三页：选品调研、供应链与模拟采购、利润与对账；三页仍可按独立端口分别启动。
 
@@ -24,16 +38,15 @@
 
 ## 一、环境准备与启动方式
 
-工程根目录：`C:\Users\Windows\Desktop\跨境电商\ecommerce_agent_platform`
+以下命令均在仓库根目录执行。
 
 ### 1. 使用独立 Conda 环境运行
 
-本工程使用独立 Conda 虚拟环境 `ecommerce_agent`（Python 3.10，位于 `D:\Anaconda\Anaconda3\envs\ecommerce_agent`）。
+本工程使用独立 Conda 虚拟环境 `ecommerce_agent`（Python 3.10）。
 
 在终端进入工程根目录并激活环境：
 
 ```powershell
-cd C:\Users\Windows\Desktop\跨境电商\ecommerce_agent_platform
 conda activate ecommerce_agent
 ```
 
@@ -53,10 +66,9 @@ pip install --no-deps -e .
 **统一入口（默认端口 `8501`，三页导航）**：
 
 ```powershell
-cd C:\Users\Windows\Desktop\跨境电商\ecommerce_agent_platform
 conda activate ecommerce_agent
 $env:PYTHONPATH = "src"
-python -X utf8 -m streamlit run streamlit_app.py --server.port 8501
+python -X utf8 -m streamlit run streamlit_app.py --server.port 8502
 ```
 
 启动后默认本地访问地址：`http://localhost:8501`。导航顺序为：选品调研 → 供应链与模拟采购 → 利润与对账。公共入口默认仍打开供应链页，以保持既有补货工作台行为。
@@ -157,3 +169,5 @@ ecommerce_agent_platform/
 - **查重与草稿范围限制**：模拟草稿与请求标识查重仅保存在当前进程及对应 Streamlit 会话内存中（不同会话互相隔离），服务重启或新开会话后清空，不支持跨进程持久化。
 - **外部系统未接入**：本轮不接真实 ERP、不接 MySQL、不调用大模型。
 - **后续任务留待开发**：审批路由、控制面（权限/风险分级/审批状态机/审计账本）、供应商合规过滤与加权评分、采购订单执行及到货跟踪均留待后续任务实现。
+
+</details>

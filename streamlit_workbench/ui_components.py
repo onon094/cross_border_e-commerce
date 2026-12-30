@@ -485,6 +485,25 @@ def apply_shadcn_theme() -> None:
           min-width: 140px !important;
         }}
       }}
+      @media (max-width: 640px) {{
+        .stApp {{
+          overflow-x: hidden !important;
+        }}
+        .block-container,
+        [data-testid="stMainBlockContainer"] {{
+          padding: 1.2rem 0.7rem 3rem 0.7rem !important;
+        }}
+        .sa-kpi-grid,
+        .sa-kpi-grid.sa-kpi-cols-2 {{
+          grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)) !important;
+        }}
+        .sa-sup-grid {{
+          grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+        }}
+        [data-testid="stDataFrame"] {{
+          overflow-x: auto !important;
+        }}
+      }}
       /* 主工作区纵向滚动保持畅通且滚动条清晰可见 */
       section[data-testid="stMain"] {{
         overflow-y: auto !important;
@@ -518,6 +537,35 @@ def apply_shadcn_theme() -> None:
 def badge_html(text: str, variant: str = "neutral") -> str:
     cls = "" if variant == "neutral" else f"sa-badge-{variant}"
     return f'<span class="sa-badge {cls}">{esc(text)}</span>'
+
+
+def render_online_handoff() -> None:
+    from datetime import datetime
+    from workbench_core import validate_handoff_binding
+
+    h = st.session_state.get("handoff_research") or {}
+    if h.get("mode") != "real":
+        return
+    valid, reason = validate_handoff_binding(st.session_state, h)
+    if not valid:
+        st.warning(reason)
+        return
+    with st.container(border=True):
+        st.write("选品试算 · " + h["keyword"] + " · " + h["marketplace"])
+        st.caption("选品页确认的单件估算，不计入 ERP 账目，不自动绑定 SKU 或下采购单。")
+        for col, (label, key) in zip(st.columns(4), [
+            ("售价", "sale_price_usd"), ("成本", "confirmed_cost_usd"),
+            ("采购上限", "ref_price_usd"), ("预计净利", "net_profit_usd")]):
+            col.metric(label, "$" + str(h[key]))
+        if h.get("supplier_name"):
+            try:
+                age = datetime.now().timestamp() - datetime.fromisoformat(h["supplier_at"]).timestamp()
+            except (KeyError, TypeError, ValueError):
+                age = 3600
+            if 0 <= age < 3600:
+                st.text(f"1688 线索 · {h['supplier_name']} · 起订量 {h.get('moq') or '待核实'} · 参考单价 ¥{h.get('suggested_cost_cny') or '待核实'}")
+            else:
+                st.warning("1688 报价已过期或缺少时间，请重新核价。")
 
 
 def render_page_header(title: str, subtitle: str = "", badges: Sequence[tuple[str, str]] | None = None) -> None:

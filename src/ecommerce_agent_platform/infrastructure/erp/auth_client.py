@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import hmac
 import http.client
@@ -282,6 +283,41 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_factory, req)
 
 
+@lru_cache(maxsize=8)
+def _use_system_loopback(old, new, time_bucket: int) -> bool:
+    """Probe only local TCP listeners, once per 30 seconds across ERP pages."""
+    try:
+        with socket.create_connection(old, timeout=0.25):
+            return False
+    except (ConnectionRefusedError, socket.timeout):
+        try:
+            with socket.create_connection(new, timeout=0.25):
+                return True
+        except OSError:
+            return False
+    except OSError:
+        return False
+
+
+def _erp_proxy_handler():
+    proxies = urllib.request.getproxies()
+    registry = getattr(urllib.request, "getproxies_registry", None)
+    if registry and proxies.get("https"):
+        try:
+            system = registry().get("https")
+            old, new = (urllib.parse.urlsplit(url or "") for url in (proxies["https"], system))
+            if (old.hostname == new.hostname and old.hostname in {"127.0.0.1", "::1"}
+                    and old.scheme == new.scheme == "http"
+                    and old.username is None and new.username is None
+                    and old.port and new.port and old.port != new.port
+                    and _use_system_loopback((old.hostname, old.port), (new.hostname, new.port),
+                                             int(time.monotonic() // 30))):
+                proxies = {**proxies, "https": system}
+        except (ValueError, OSError):
+            pass
+    return urllib.request.ProxyHandler(proxies)
+
+
 def _build_https_opener(
     ssl_context: ssl.SSLContext,
     redirect_handler: urllib.request.HTTPRedirectHandler,
@@ -291,10 +327,12 @@ def _build_https_opener(
     norm_pin = _normalize_cert_sha256(pinned_cert_sha256)
     if norm_pin is not None:
         return urllib.request.build_opener(
+            _erp_proxy_handler(),
             _PinnedHTTPSHandler(context=ssl_context, pinned_sha256=norm_pin),
             redirect_handler,
         )
     return urllib.request.build_opener(
+        _erp_proxy_handler(),
         urllib.request.HTTPSHandler(context=ssl_context),
         redirect_handler,
     )

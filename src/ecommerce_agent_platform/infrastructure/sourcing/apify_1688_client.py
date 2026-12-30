@@ -600,8 +600,28 @@ class Apify1688Client:
     def _open_url(self, request: urllib.request.Request, timeout: float):
         if self._opener is not None:
             return self._opener(request, timeout=timeout)
+        # Select the proxy before sending a billable request. Never replay the POST.
+        import socket
+        from ecommerce_agent_platform.context.product_research.online_controls import (
+            resolve_proxies, _proxy_endpoint,
+        )
+        mode, source, proxies = resolve_proxies()
+        if mode == "auto" and source == "env":
+            system = resolve_proxies("system")[2]
+            old = _proxy_endpoint(proxies.get("https"))
+            new = _proxy_endpoint(system.get("https"))
+            local = {"127.0.0.1", "::1"}
+            if old and new and old[1] in local and new[1] in local and old[2] and new[2] and old != new:
+                try:
+                    with socket.create_connection(old[1:], timeout=0.5):
+                        pass
+                except ConnectionRefusedError:
+                    proxies = system
+                except OSError:
+                    pass
         ctx = ssl.create_default_context()
         opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler(proxies),
             urllib.request.HTTPSHandler(context=ctx),
             _NoRedirectHandler(),
         )
@@ -732,8 +752,8 @@ class Apify1688Client:
             )
         return [item for item in payload if isinstance(item, dict)], None
 
-    def lookup_cached_items(self, keyword: str, *, max_results: int = 10) -> Apify1688Result:
-        """只读查询本地 SQLite 未过期 1688 真实缓存；绝不发起网络请求或消耗 Apify 额度。"""
+    def lookup_cached_items(self, keyword: str, *, max_results: int = 10, history_only: bool = False) -> Apify1688Result:
+        """只读查询本地 SQLite 1688 缓存，默认仅有效记录，history_only 仅过期记录；绝不发起网络请求或消耗 Apify 额度。"""
         clean_kw = str(keyword or "").strip()
         if not clean_kw:
             return Apify1688Result(
@@ -767,7 +787,7 @@ class Apify1688Client:
             )
 
         cache_tf = json.dumps({"actor": actor_id, "limit": safe_limit}, sort_keys=True)
-        hit = self._cache.get(APIFY_SOURCE, "CN", clean_kw, timeframe=cache_tf)
+        hit = None if history_only else self._cache.get(APIFY_SOURCE, "CN", clean_kw, timeframe=cache_tf)
         if hit is not None:
             cached_data, collected_at = hit
             if isinstance(cached_data, dict):
@@ -807,7 +827,7 @@ class Apify1688Client:
                 finally:
                     conn.close()
                 for tf_raw, payload_json, collected_at, stored_at, ttl_seconds in rows:
-                    if now - float(stored_at) > float(ttl_seconds):
+                    if (now - float(stored_at) > float(ttl_seconds)) != history_only:
                         continue
                     try:
                         tf_obj = json.loads(tf_raw) if tf_raw else {}
@@ -825,16 +845,16 @@ class Apify1688Client:
                         continue
                     missing = sorted({m for it in items for m in (it.get("missing_fields") or [])})
                     return Apify1688Result(
-                        status="ok",
+                        status="pending_verification" if history_only else "ok",
                         items=items,
                         total_results=cached_data.get("total_results") or len(items),
                         keyword=clean_kw,
                         actor_id=actor_id,
                         cached=True,
                         collected_at=str(collected_at),
-                        error_code=ERROR_OK,
+                        error_code="expired" if history_only else ERROR_OK,
                         http_status=200,
-                        message=f"命中本地 Apify 1688 真实缓存（{len(items)} 条，未消耗额度）。",
+                        message="历史报价已过期，仅供参考。" if history_only else f"命中本地 Apify 1688 真实缓存（{len(items)} 条，未消耗额度）。",
                         missing_fields=missing,
                     )
             except Exception:
